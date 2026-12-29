@@ -35,6 +35,7 @@ page lists every merged pull request.
 - After a Quark Cluster was restored to an earlier point, an open conversation or worker transcript did not load again until the page was reloaded. It now does.
 - Quark now also cleans up secrets of Projects deleted earlier.
 - Deleting a Quark Cluster now finishes completely, its Projects' secrets included, also when it is interrupted half-way.
+- An OpenCode worker whose own server stopped (its screen frozen, still looking alive) is now noticed within about half a minute and restarted on the same conversation, instead of messages being typed into a dead screen. If its conversation is claimed by another OpenCode server, Quark waits instead of starting a second worker in the same worktree; a claim that cannot be told apart from this worker's own last turn is held briefly first, and the coordinator is told only once it is proven live elsewhere.
 - A message left unanswered when a worker is replaced no longer blocks its pull request's automatic merge for good: the new worker gets the message again, and the merge waits only until the new worker answers it.
 - A subagent can no longer finish a worker's task by calling Quark's `done` tool (or its other tools) on the worker's token: for OpenCode and Claude Code, only the main session may use them (except the read-only `recall`), and every worker is told to make its subagents return their result instead of reporting themselves.
 - The locked `pin-project-lite` and `async-executor` versions are no longer ones their authors withdrew over memory-safety bugs.

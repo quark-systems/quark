@@ -132,6 +132,18 @@ pub enum BackgroundJobs {
     Unknown,
 }
 
+/// Whether a worker's own `opencode serve --stdio` child is there.
+/// `Unknown` means the process table could not be told (no pid, the
+/// root process is unreadable, the scan failed): never taken as gone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerState {
+    Present,
+    Gone,
+    #[default]
+    Unknown,
+}
+
 /// Whether `id` has a `job` row still `running` created at or after
 /// `since_ms` (Unix milliseconds, the table's own clock): a shell command
 /// OpenCode moved to the background, or a subagent job. Rows are keyed by
@@ -161,6 +173,290 @@ pub fn running_jobs(db: &Path, id: &str, since_ms: i64) -> BackgroundJobs {
         Ok(false) => BackgroundJobs::None,
         Err(_) => BackgroundJobs::Unknown,
     }
+}
+
+/// One process-table row: `(pid, ppid, argv)`.
+pub type ProcRow = (u32, u32, Vec<String>);
+
+/// `Present` when some descendant of `root` runs `opencode serve --stdio`;
+/// `Gone` when `root` itself is in the table but no descendant does;
+/// `Unknown` when `root` is not in the table, or a descendant looks
+/// like a `serve --stdio` run under another executable name (a
+/// wrapper or a renamed binary), which cannot be told apart from a
+/// real server from its arguments alone.
+pub fn server_state_from_procs(root: u32, procs: &[ProcRow]) -> ServerState {
+    if !procs.iter().any(|(pid, _, _)| *pid == root) {
+        return ServerState::Unknown;
+    }
+    let mut descendants: Vec<&Vec<String>> = Vec::new();
+    let mut stack = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        for (child, _ppid, argv) in procs.iter().filter(|(_, ppid, _)| *ppid == pid) {
+            descendants.push(argv);
+            stack.push(*child);
+        }
+    }
+    if descendants.iter().any(|argv| {
+        argv.first().is_some_and(|a| a.ends_with("opencode"))
+            && argv.get(1).is_some_and(|a| a == "serve")
+            && argv.iter().any(|a| a == "--stdio")
+    }) {
+        return ServerState::Present;
+    }
+    if descendants.iter().any(|argv| {
+        !argv.first().is_some_and(|a| a.ends_with("opencode"))
+            && argv.get(1).is_some_and(|a| a == "serve")
+            && argv.iter().any(|a| a == "--stdio")
+    }) {
+        return ServerState::Unknown;
+    }
+    ServerState::Gone
+}
+
+/// Parse `ps -eo pid=,ppid=,command=` output: runs of whitespace
+/// separate the columns (macOS pads them), and a line that cannot be
+/// read is skipped instead of dropping the whole table. The command
+/// text has no argument borders, so when `serve` is the first
+/// argument and the text before it looks like an executable path
+/// (it contains `/`, or is `opencode`), that whole text is one
+/// argument: a path with a space in it, such as
+/// `/Users/x/My Apps/opencode serve --stdio`, must not split into
+/// `/Users/x/My` and `Apps/opencode`. Anything else is split on
+/// whitespace as before.
+pub fn parse_ps(text: &str) -> Vec<ProcRow> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(ppid)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else {
+            continue;
+        };
+        // The command text, after the two numeric columns: take it
+        // from the line itself, so the text before `serve` can be
+        // recognised as one path.
+        let mut rest = line;
+        for _ in 0..2 {
+            rest = match rest.trim_start().split_once(char::is_whitespace) {
+                Some((_, after)) => after,
+                None => "",
+            };
+        }
+        let cmd = rest.trim();
+        let argv = match split_serve(cmd) {
+            Some((head, tail)) if head == "opencode" || head.contains('/') => {
+                let mut argv = vec![head.to_string(), "serve".to_string()];
+                argv.extend(tail.split_whitespace().map(str::to_string));
+                argv
+            }
+            _ => cmd.split_whitespace().map(str::to_string).collect(),
+        };
+        out.push((pid, ppid, argv));
+    }
+    out
+}
+
+/// Split `cmd` at a whitespace-delimited `serve`: the text before it
+/// (trimmed) and the text after it. `None` when `serve` is not a
+/// whole word in `cmd`.
+fn split_serve(cmd: &str) -> Option<(&str, &str)> {
+    let mut from = 0;
+    while let Some(rel) = cmd[from..].find("serve") {
+        let start = from + rel;
+        let before_ok = start == 0 || cmd.as_bytes()[start - 1].is_ascii_whitespace();
+        let after = &cmd[start + "serve".len()..];
+        let after_ok = after.is_empty() || after.as_bytes()[0].is_ascii_whitespace();
+        if before_ok && after_ok {
+            return Some((cmd[..start].trim_end(), after.trim_start()));
+        }
+        from = start + "serve".len();
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn scan_procs() -> Option<Vec<ProcRow>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir("/proc").ok()? {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // `comm` may contain spaces/parens: fields after the last `)`.
+        let Some(rest) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let Some(ppid) = rest
+            .1
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+        else {
+            continue;
+        };
+        let argv = std::fs::read(entry.path().join("cmdline"))
+            .ok()
+            .map(|b| {
+                b.split(|x| *x == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push((pid, ppid, argv));
+    }
+    Some(out)
+}
+
+#[cfg(target_os = "macos")]
+fn scan_procs() -> Option<Vec<ProcRow>> {
+    let out = std::process::Command::new("ps")
+        .args(["-eo", "pid=,ppid=,command="])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_ps(&String::from_utf8_lossy(&out.stdout)))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn scan_procs() -> Option<Vec<ProcRow>> {
+    None
+}
+
+/// This machine's process table, when it can be read.
+pub fn procs() -> Option<Vec<ProcRow>> {
+    scan_procs()
+}
+
+/// The [`ServerState`] of the worker screen process `root`, by its
+/// descendant process table only: never a name pattern, never the
+/// environment of any process.
+pub fn server_state(root: u32) -> ServerState {
+    scan_procs().map_or(ServerState::Unknown, |procs| {
+        server_state_from_procs(root, &procs)
+    })
+}
+
+/// How a session's claim says about another server running it.
+/// `Unknown` means the database could not be told: never taken as
+/// either way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Claimed {
+    /// Another server claimed the session after this worker's
+    /// server was known gone (or after its last own turn started).
+    Live,
+    /// The claim is this worker's own, or no run is marked.
+    NotLive,
+    #[default]
+    Unknown,
+}
+
+/// How far a claim may sit after this generation's last `busy`
+/// signal and still be its own server's claim. Measured with a
+/// real OpenCode 2.6.7 in a temporary home over five turns: the
+/// busy hook arrived 9-12 ms after `time_busy` every time.
+pub const CLAIM_BUSY_TOLERANCE_MS: i64 = 250;
+
+/// Decide from the session's claim and suspended mark, shared by
+/// the supervisor and the relay. `Live` only on a claim (with the
+/// mark set) newer than `gone_since_ms` — the first moment this
+/// server was known gone, in the claim's own clock — which this
+/// worker's own server cannot produce. Otherwise a claim later
+/// than the lower anchor `last_turn_ms` by more than
+/// [`CLAIM_BUSY_TOLERANCE_MS`] is "cannot tell": it may be a
+/// takeover in the gap between the last Present and the first
+/// Gone check, or this worker's own next turn, whose busy hook
+/// arrives after the claim. A claim at or before the anchor is
+/// this worker's own, however many turns it had.
+pub fn claimed(
+    db: &Path,
+    id: &str,
+    gone_since_ms: Option<i64>,
+    last_turn_ms: Option<i64>,
+) -> (Claimed, Option<i64>) {
+    if session_state(db, id) == SessionState::Absent {
+        return (Claimed::NotLive, None);
+    }
+    let Some((claim, mark)) = claim_and_suspended(db, id) else {
+        return (Claimed::Unknown, None);
+    };
+    if mark != SuspendedMark::Marked {
+        return (Claimed::NotLive, Some(claim));
+    }
+    if gone_since_ms.is_some_and(|gone| claim > gone) {
+        return (Claimed::Live, Some(claim));
+    }
+    if last_turn_ms.is_some_and(|busy| claim > busy + CLAIM_BUSY_TOLERANCE_MS) {
+        return (Claimed::Unknown, Some(claim));
+    }
+    if gone_since_ms.is_none() && last_turn_ms.is_none() {
+        // No anchor at all, but the mark is set: the claim may be
+        // another server's. Cannot tell, not "not live".
+        return (Claimed::Unknown, Some(claim));
+    }
+    (Claimed::NotLive, Some(claim))
+}
+
+/// Whether the session's suspended mark is still set, for a
+/// worker already proven live elsewhere: set → still held,
+/// cleared → recover. An unreadable database cannot tell.
+/// Used when the proof is in the event log, so a restart of
+/// quarkd forgets nothing.
+pub fn claimed_by_mark(db: &Path, id: &str) -> Claimed {
+    match claim_and_suspended(db, id) {
+        Some((_, mark)) => {
+            if mark == SuspendedMark::Marked {
+                Claimed::Live
+            } else {
+                Claimed::NotLive
+            }
+        }
+        None => {
+            if session_state(db, id) == SessionState::Absent {
+                Claimed::NotLive
+            } else {
+                Claimed::Unknown
+            }
+        }
+    }
+}
+
+/// The session's last claim (`time_busy`) and suspended mark, read
+/// together, or `None` when the session is not there or the database
+/// cannot be told.
+pub fn claim_and_suspended(db: &Path, id: &str) -> Option<(i64, SuspendedMark)> {
+    if !well_formed_session_id(id) {
+        return None;
+    }
+    read_only(db, |con| {
+        let mut stmt =
+            con.prepare("SELECT time_busy, time_suspended FROM session_v2 WHERE id = ?1")?;
+        let mut rows = stmt.query(rusqlite::params![id])?;
+        Ok(match rows.next()? {
+            Some(row) => Some((
+                row.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                match row.get::<_, Option<i64>>(1)? {
+                    Some(_) => SuspendedMark::Marked,
+                    None => SuspendedMark::Unmarked,
+                },
+            )),
+            None => None,
+        })
+    })
+    .ok()
+    .flatten()
 }
 
 /// Whether `id` is the shape of an OpenCode session id Quark gives a
@@ -748,6 +1044,204 @@ mod tests {
         assert!(well_formed_session_id(
             "ses_0123456789abcdef0123456789abcdef"
         ));
+    }
+
+    #[test]
+    fn server_state_needs_a_serve_stdio_descendant() {
+        let root: ProcRow = (
+            1,
+            0,
+            vec!["opencode".into(), "mini".into(), "--standalone".into()],
+        );
+        let serve: ProcRow = (
+            2,
+            1,
+            vec![
+                "/x/opencode".into(),
+                "serve".into(),
+                "--stdio".into(),
+                "--port".into(),
+                "0".into(),
+            ],
+        );
+        let other: ProcRow = (3, 1, vec!["sh".into()]);
+        let unrelated: ProcRow = (4, 99, serve.2.clone());
+        assert_eq!(
+            server_state_from_procs(1, &[root.clone(), serve.clone()]),
+            ServerState::Present
+        );
+        assert_eq!(
+            server_state_from_procs(1, &[root.clone(), other]),
+            ServerState::Gone
+        );
+        assert_eq!(
+            server_state_from_procs(1, &[root, unrelated]),
+            ServerState::Gone
+        );
+        // A missing root cannot be told, never "gone".
+        assert_eq!(server_state_from_procs(1, &[]), ServerState::Unknown);
+        assert_eq!(server_state_from_procs(1, &[serve]), ServerState::Unknown);
+    }
+
+    #[test]
+    fn ps_output_parses_padded_columns_and_skips_bad_lines() {
+        // macOS pads pid/ppid columns with spaces.
+        let rows = parse_ps(
+            "  100     1 opencode mini --standalone\n\
+             101   100 /home/u/.opencode/bin/opencode serve --stdio --port 0\n\
+             garbage line\n\
+             103 102 sh -c echo hi\n",
+        );
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].0, 100);
+        assert_eq!(rows[0].1, 1);
+        assert_eq!(rows[1].0, 101);
+        assert_eq!(rows[1].1, 100);
+        assert_eq!(
+            rows[1].2,
+            [
+                "/home/u/.opencode/bin/opencode",
+                "serve",
+                "--stdio",
+                "--port",
+                "0"
+            ]
+        );
+        assert_eq!(server_state_from_procs(100, &rows), ServerState::Present);
+    }
+
+    #[test]
+    fn ps_output_with_a_space_in_the_server_path() {
+        // macOS has no argument borders: the executable path with a
+        // space in it must stay one argument, or a healthy server
+        // looks gone.
+        let rows = parse_ps(
+            "  100     1 opencode mini --standalone\n\
+             101   100 /Users/x/My Apps/opencode serve --stdio\n",
+        );
+        assert_eq!(rows[1].2, ["/Users/x/My Apps/opencode", "serve", "--stdio"]);
+        assert_eq!(server_state_from_procs(100, &rows), ServerState::Present);
+    }
+
+    #[test]
+    fn ps_output_wrapper_and_unrelated_processes() {
+        // A `serve --stdio` run under another executable name cannot
+        // be told apart from a real server: cannot tell, never gone.
+        let rows = parse_ps(
+            "  100     1 opencode mini --standalone\n\
+             101   100 /usr/local/bin/wrapper serve --stdio\n",
+        );
+        assert_eq!(server_state_from_procs(100, &rows), ServerState::Unknown);
+        // The same, from exact (Linux) argv.
+        let root: ProcRow = (1, 0, vec!["opencode".into(), "mini".into()]);
+        let wrapper: ProcRow = (
+            2,
+            1,
+            vec!["/usr/bin/renamed".into(), "serve".into(), "--stdio".into()],
+        );
+        assert_eq!(
+            server_state_from_procs(1, &[root.clone(), wrapper]),
+            ServerState::Unknown
+        );
+        // Words inside another process's arguments are no match.
+        let rows = parse_ps(
+            "  100     1 opencode mini --standalone\n\
+             101   100 sh -c opencode serve --stdio\n\
+             102   100 echo opencode serve --stdio\n",
+        );
+        assert_eq!(server_state_from_procs(100, &rows), ServerState::Gone);
+        let unrelated: ProcRow = (
+            2,
+            1,
+            vec!["sh".into(), "-c".into(), "opencode serve --stdio".into()],
+        );
+        assert_eq!(
+            server_state_from_procs(1, &[root, unrelated]),
+            ServerState::Gone
+        );
+        // No descendant at all: gone.
+        let rows = parse_ps("  100     1 opencode mini --standalone\n");
+        assert_eq!(server_state_from_procs(100, &rows), ServerState::Gone);
+    }
+
+    #[test]
+    fn claimed_needs_a_claim_newer_than_the_first_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let set = |claim: i64, suspended: Option<i64>| {
+            let con = rusqlite::Connection::open(&db).unwrap();
+            con.execute_batch(
+                "CREATE TABLE IF NOT EXISTS session_v2 (id TEXT PRIMARY KEY, time_busy INTEGER, time_suspended INTEGER);",
+            )
+            .unwrap();
+            con.execute(
+                "INSERT OR REPLACE INTO session_v2 VALUES ('ses_1', ?1, ?2)",
+                rusqlite::params![claim, suspended],
+            )
+            .unwrap();
+            drop(con);
+        };
+        // Death in the middle of a second turn: the claim moved
+        // with the worker's own turn, but predates the first Gone.
+        set(5_000, Some(5_000));
+        assert_eq!(
+            claimed(&db, "ses_1", Some(6_000), Some(5_000)),
+            (Claimed::NotLive, Some(5_000))
+        );
+        // Another server claimed after the server was known gone.
+        set(7_000, Some(7_000));
+        assert_eq!(
+            claimed(&db, "ses_1", Some(6_000), Some(5_000)),
+            (Claimed::Live, Some(7_000))
+        );
+        // A claim at or before the first Gone but past the last
+        // busy is "cannot tell": it may be a takeover in the gap.
+        set(4_500, Some(4_500));
+        assert_eq!(
+            claimed(&db, "ses_1", Some(5_000), Some(1_000)),
+            (Claimed::Unknown, Some(4_500))
+        );
+        // At the last busy it is this worker's own turn, whatever
+        // the first-Gone anchor says.
+        set(1_000, Some(1_000));
+        assert_eq!(
+            claimed(&db, "ses_1", Some(5_000), Some(1_000)),
+            (Claimed::NotLive, Some(1_000))
+        );
+        set(5_500, Some(5_500));
+        assert_eq!(
+            claimed(&db, "ses_1", Some(5_000), Some(9_999)),
+            (Claimed::Live, Some(5_500))
+        );
+        // No first-Gone time: a claim after the last busy is only
+        // "cannot tell"; a claim at the last busy is this worker's.
+        set(7_000, Some(7_000));
+        assert_eq!(
+            claimed(&db, "ses_1", None, Some(5_000)),
+            (Claimed::Unknown, Some(7_000))
+        );
+        set(5_000, Some(5_000));
+        assert_eq!(
+            claimed(&db, "ses_1", None, Some(5_000)),
+            (Claimed::NotLive, Some(5_000))
+        );
+        // A clear mark ends the run, whatever the claim says.
+        set(7_000, None);
+        assert_eq!(
+            claimed(&db, "ses_1", Some(6_000), None),
+            (Claimed::NotLive, Some(7_000))
+        );
+        // Absent is not live; an unreadable database cannot tell.
+        assert_eq!(
+            claimed(&db, "ses_other", Some(6_000), None),
+            (Claimed::NotLive, None)
+        );
+        let plain = dir.path().join("plain.db");
+        std::fs::write(&plain, b"not a database").unwrap();
+        assert_eq!(
+            claimed(&plain, "ses_1", Some(6_000), None),
+            (Claimed::Unknown, None)
+        );
     }
 
     #[test]

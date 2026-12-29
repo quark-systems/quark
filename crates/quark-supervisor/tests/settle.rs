@@ -2418,3 +2418,1178 @@ async fn a_second_failure_waits_longer_than_the_first() {
     quark_supervisor::RESUME_RETRY_BASE_MS.store(30 * 1000, std::sync::atomic::Ordering::Relaxed);
     result
 }
+
+/// A settle that, like the real one, only clears the mark when the
+/// claim is accepted for the deadline it was given: a settle asked
+/// with a deadline later than another server's claim would clear
+/// that server's mark.
+type SettleCall = (String, Option<std::time::SystemTime>, bool);
+
+struct ClaimSettle {
+    db: std::path::PathBuf,
+    calls: Arc<Mutex<Vec<SettleCall>>>,
+}
+
+#[async_trait]
+impl OpencodeSettle for ClaimSettle {
+    async fn settle(
+        &self,
+        session: &str,
+        deadline: Option<std::time::SystemTime>,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> SettleOutcome {
+        let claim = {
+            let Ok(con) = rusqlite::Connection::open(&self.db) else {
+                return SettleOutcome::Settled;
+            };
+            con.query_row(
+                "SELECT time_busy FROM session_v2 WHERE id = ?1",
+                rusqlite::params![session],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten()
+        };
+        let accepted =
+            quark_supervisor::opencode_settle::claim_accepted(claim, deadline, None, None);
+        self.calls
+            .lock()
+            .unwrap()
+            .push((session.to_string(), deadline, accepted));
+        if accepted {
+            if let Ok(con) = rusqlite::Connection::open(&self.db) {
+                let _ = con.execute(
+                    "UPDATE session_v2 SET time_suspended = NULL WHERE id = ?1",
+                    rusqlite::params![session],
+                );
+            }
+        }
+        SettleOutcome::Settled
+    }
+}
+
+async fn held_sup(
+    env: &Env,
+) -> (
+    Supervisor,
+    Arc<Mutex<Vec<SettleCall>>>,
+    std::sync::Arc<std::sync::Mutex<quark_harness::opencode::ServerState>>,
+    std::path::PathBuf,
+) {
+    use std::sync::Mutex as StdMutex;
+    let db = env.dir.path().join("opencode.db");
+    let probe = std::sync::Arc::new(StdMutex::new(quark_harness::opencode::ServerState::Present));
+    let mut config = env.config();
+    config.opencode_db = Some(db.clone());
+    config.server_check_every = std::time::Duration::ZERO;
+    config.unknown_hold = std::time::Duration::from_secs(2);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(AlwaysConversations))
+        .with_settle(Arc::new(ClaimSettle {
+            db: db.clone(),
+            calls: calls.clone(),
+        }))
+        .with_server_probe({
+            let probe = probe.clone();
+            Arc::new(move |_| *probe.lock().unwrap())
+        });
+    (sup, calls, probe, db)
+}
+
+fn seed_claim(db: &std::path::Path, session: &str, claim: i64) {
+    let con = rusqlite::Connection::open(db).unwrap();
+    con.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_v2 (id TEXT PRIMARY KEY, directory TEXT, time_busy INTEGER, time_suspended INTEGER);",
+    )
+    .unwrap();
+    con.execute(
+        "INSERT OR REPLACE INTO session_v2 VALUES (?1, '/w', ?2, ?2)",
+        rusqlite::params![session, claim],
+    )
+    .unwrap();
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// A settle that blocks until `gate` opens (or is cancelled), so a
+/// test can hold one running while another entry waits behind it.
+/// With `fail_once_for`, the first call for that session fails
+/// instead, leaving an entry waiting for its retry.
+struct Gate {
+    started: Mutex<Vec<String>>,
+    calls: Mutex<Vec<(String, Option<std::time::SystemTime>)>>,
+    cancelled: Mutex<Vec<String>>,
+    gate: std::sync::atomic::AtomicBool,
+    fail_once_for: Option<String>,
+    failed: Mutex<std::collections::HashSet<String>>,
+}
+
+impl Gate {
+    fn new(fail_once_for: Option<String>) -> Arc<Gate> {
+        Arc::new(Gate {
+            started: Mutex::new(Vec::new()),
+            calls: Mutex::new(Vec::new()),
+            cancelled: Mutex::new(Vec::new()),
+            gate: std::sync::atomic::AtomicBool::new(false),
+            fail_once_for,
+            failed: Mutex::new(std::collections::HashSet::new()),
+        })
+    }
+}
+
+struct GatedSettle(Arc<Gate>);
+
+#[async_trait]
+impl OpencodeSettle for GatedSettle {
+    async fn settle(
+        &self,
+        session: &str,
+        deadline: Option<std::time::SystemTime>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> SettleOutcome {
+        self.0.started.lock().unwrap().push(session.to_string());
+        if self.0.fail_once_for.as_deref() == Some(session)
+            && self.0.failed.lock().unwrap().insert(session.to_string())
+        {
+            self.0
+                .calls
+                .lock()
+                .unwrap()
+                .push((session.to_string(), deadline));
+            return SettleOutcome::Failed;
+        }
+        while !self.0.gate.load(std::sync::atomic::Ordering::SeqCst) {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                self.0.cancelled.lock().unwrap().push(session.to_string());
+                return SettleOutcome::Cancelled;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        self.0
+            .calls
+            .lock()
+            .unwrap()
+            .push((session.to_string(), deadline));
+        SettleOutcome::Settled
+    }
+}
+
+async fn gated_sup(
+    env: &Env,
+    pty: &Arc<PtySupervisor>,
+    probe: &std::sync::Arc<std::sync::Mutex<quark_harness::opencode::ServerState>>,
+    unknown_hold: std::time::Duration,
+    fail_once_for: Option<String>,
+) -> (Supervisor, Arc<Gate>) {
+    let db = env.dir.path().join("opencode.db");
+    let mut config = env.config();
+    config.opencode_db = Some(db.clone());
+    config.server_check_every = std::time::Duration::ZERO;
+    config.unknown_hold = unknown_hold;
+    let gate = Gate::new(fail_once_for);
+    let sup = env
+        .supervisor_with(pty.clone(), config)
+        .await
+        .with_conversations(Arc::new(AlwaysConversations))
+        .with_settle(Arc::new(GatedSettle(gate.clone())))
+        .with_server_probe({
+            let probe = probe.clone();
+            Arc::new(move |_| *probe.lock().unwrap())
+        });
+    (sup, gate)
+}
+
+/// Spawn a worker, read a steer into `InReview`, and kill its
+/// session out from under the supervisor, so a fresh supervisor's
+/// start sweep queues the session for settling.
+async fn killed_in_review_worker(
+    env: &Env,
+    pty: &Arc<PtySupervisor>,
+) -> (ProjectId, TaskId, quark_supervisor::Generation, i64) {
+    let sup = env.supervisor_with(pty.clone(), env.config()).await;
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(oc_request(env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
+    })
+    .await;
+    let last_turn = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .last_turn_at
+        .unwrap()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    pty.kill(&first.session).await.unwrap();
+    drop(sup);
+    (p, t, first, last_turn)
+}
+
+async fn wait_exited(sup: &Supervisor, p: &ProjectId, t: &TaskId) {
+    eventually("exit recorded", async || {
+        sup.tick().await.unwrap();
+        sup.task(p, t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some())
+    })
+    .await;
+}
+
+/// A settle entry queued before the hold is not run while held,
+/// and runs once after the release, with the end of the run as
+/// its deadline.
+#[tokio::test]
+async fn a_pending_settle_is_not_run_while_live_held() {
+    use std::sync::Mutex as StdMutex;
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let probe = std::sync::Arc::new(StdMutex::new(quark_harness::opencode::ServerState::Present));
+    let (p, t, first, last_turn) = killed_in_review_worker(&env, &pty).await;
+    let session = first.agent_session.clone().unwrap();
+    let db = env.dir.path().join("opencode.db");
+    // Claim in between the last turn and the exit: "cannot tell".
+    seed_claim(&db, &session, last_turn + 1000);
+    // Let the claim fall before the exit is recorded, so the
+    // decision is "cannot tell", not live.
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    // Long enough to outlast the sweep wait below, so the entry
+    // is still held when it is picked.
+    let (sup, gate) = gated_sup(&env, &pty, &probe, std::time::Duration::from_secs(5), None).await;
+    // Occupy the settle loop with another session first, so the
+    // sweep's entry for `session` waits behind it.
+    sup.queue_settle("other-session", None);
+    eventually("other settle running", async || {
+        gate.started
+            .lock()
+            .unwrap()
+            .contains(&"other-session".to_string())
+    })
+    .await;
+    sup.recover().await.unwrap();
+    // Let the start sweep queue the session behind the running
+    // settle before any tick records the exit and sets the hold,
+    // or the queue itself refuses it.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    wait_exited(&sup, &p, &t).await;
+    // The hold is set at the exit; the pending entry must not run.
+    gate.gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    eventually("other settle done", async || {
+        sup.tick().await.unwrap();
+        gate.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(s, _)| s == "other-session")
+    })
+    .await;
+    for _ in 0..4 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        !gate.started.lock().unwrap().contains(&session),
+        "pending settle started while live-held: {:?}",
+        gate.started.lock().unwrap()
+    );
+    let run_end = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .exited_at;
+    eventually("settled after the release", async || {
+        sup.tick().await.unwrap();
+        gate.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(s, _)| s == &session)
+    })
+    .await;
+    let call = gate
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(s, _)| s == &session)
+        .cloned()
+        .expect("no settle call for the session");
+    assert_eq!(call.1, run_end, "deadline is not the run end");
+    assert_eq!(
+        gate.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(s, _)| s == &session)
+            .count(),
+        1,
+        "settled more than once"
+    );
+}
+
+/// A settle already running when the hold is set is cancelled,
+/// and the session is settled once after the release, with the
+/// end of the run as its deadline.
+#[tokio::test]
+async fn a_running_settle_is_cancelled_when_live_held() {
+    use std::sync::Mutex as StdMutex;
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let probe = std::sync::Arc::new(StdMutex::new(quark_harness::opencode::ServerState::Present));
+    let (p, t, first, last_turn) = killed_in_review_worker(&env, &pty).await;
+    let session = first.agent_session.clone().unwrap();
+    let db = env.dir.path().join("opencode.db");
+    seed_claim(&db, &session, last_turn + 1000);
+    // Let the claim fall before the exit is recorded, so the
+    // decision is "cannot tell", not live.
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let (sup, gate) = gated_sup(&env, &pty, &probe, std::time::Duration::from_secs(2), None).await;
+    sup.recover().await.unwrap();
+    eventually("settle running", async || {
+        sup.tick().await.unwrap();
+        gate.started.lock().unwrap().contains(&session)
+    })
+    .await;
+    wait_exited(&sup, &p, &t).await;
+    eventually("running settle cancelled", async || {
+        sup.tick().await.unwrap();
+        gate.cancelled.lock().unwrap().contains(&session)
+    })
+    .await;
+    assert!(
+        !gate
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(s, _)| s == &session),
+        "settled while live-held"
+    );
+    gate.gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    let run_end = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .exited_at;
+    eventually("settled after the release", async || {
+        sup.tick().await.unwrap();
+        gate.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(s, _)| s == &session)
+    })
+    .await;
+    let call = gate
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(s, _)| s == &session)
+        .cloned()
+        .expect("no settle call for the session");
+    assert_eq!(call.1, run_end, "deadline is not the run end");
+    assert_eq!(
+        gate.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(s, _)| s == &session)
+            .count(),
+        1,
+        "settled more than once"
+    );
+}
+
+/// A settle waiting for its retry is not run while held, and is
+/// settled once after the release, with the end of the run as
+/// its deadline. The hold outlasts the retry wait.
+#[tokio::test]
+async fn a_retry_waiting_settle_is_not_run_while_live_held() {
+    use std::sync::Mutex as StdMutex;
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let probe = std::sync::Arc::new(StdMutex::new(quark_harness::opencode::ServerState::Present));
+    let (p, t, first, last_turn) = killed_in_review_worker(&env, &pty).await;
+    let session = first.agent_session.clone().unwrap();
+    let db = env.dir.path().join("opencode.db");
+    seed_claim(&db, &session, last_turn + 1000);
+    // Let the claim fall before the exit is recorded, so the
+    // decision is "cannot tell", not live.
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let (sup, gate) = gated_sup(
+        &env,
+        &pty,
+        &probe,
+        std::time::Duration::from_secs(65),
+        Some(session.clone()),
+    )
+    .await;
+    gate.gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    sup.recover().await.unwrap();
+    eventually("first settle failed", async || {
+        sup.tick().await.unwrap();
+        gate.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(s, _)| s == &session)
+    })
+    .await;
+    let started_at = std::time::Instant::now();
+    wait_exited(&sup, &p, &t).await;
+    // The retry wait is 60 s; wait past it, still inside the hold.
+    while started_at.elapsed() < std::time::Duration::from_secs(61) {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        gate.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(s, _)| s == &session)
+            .count(),
+        1,
+        "retry ran while live-held"
+    );
+    let run_end = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .exited_at;
+    // The hold runs out at 65 s from its start; poll until then.
+    // Snapshot the calls once per pass: taking the lock twice
+    // inside one `if let` would deadlock on the first guard.
+    let mut settled = None;
+    for _ in 0..100 {
+        sup.tick().await.unwrap();
+        let calls = gate.calls.lock().unwrap().clone();
+        if calls.iter().filter(|(s, _)| s == &session).count() == 2 {
+            // The second call: the first was the failed attempt,
+            // queued by the sweep before the exit was recorded.
+            settled = calls.into_iter().filter(|(s, _)| s == &session).nth(1);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let call = settled.expect("not settled after the hold ran out");
+    assert_eq!(call.1, run_end, "deadline is not the run end");
+}
+
+#[tokio::test]
+async fn a_proven_live_elsewhere_session_is_not_settled() {
+    let env = Env::new();
+    let (sup, calls, probe, db) = held_sup(&env).await;
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(oc_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let session = first.agent_session.clone().unwrap();
+    seed_claim(&db, &session, now_ms() + 60_000);
+    sup.tick().await.unwrap(); // Present baseline.
+    *probe.lock().unwrap() = quark_harness::opencode::ServerState::Gone;
+    eventually("reported live elsewhere", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .health()
+            .is_some_and(|u| u.reason == quark_supervisor::Supervisor::LIVE_REASON)
+    })
+    .await;
+    for _ in 0..4 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "settled while live elsewhere: {:?}",
+        calls.lock().unwrap()
+    );
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+}
+
+#[tokio::test]
+async fn a_cannot_tell_session_is_settled_only_after_the_hold() {
+    let env = Env::new();
+    let (sup, calls, probe, db) = held_sup(&env).await;
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(oc_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let session = first.agent_session.clone().unwrap();
+    sup.steer(&p, &t, "resume now").await.unwrap();
+    eventually("the steer read", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .steers
+            .iter()
+            .any(|s| s.read_at.is_some())
+    })
+    .await;
+    let last_turn = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .last_turn_at
+        .unwrap()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    // Claim after the last turn but before the first Gone: cannot tell.
+    seed_claim(&db, &session, last_turn + 1000);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    *probe.lock().unwrap() = quark_harness::opencode::ServerState::Gone;
+    for _ in 0..5 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .exited
+        .is_some());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(calls.lock().unwrap().is_empty(), "settled during the hold");
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+    // The mark the other server relies on is still set.
+    let con = rusqlite::Connection::open(&db).unwrap();
+    let suspended: Option<i64> = con
+        .query_row(
+            "SELECT time_suspended FROM session_v2 WHERE id = ?1",
+            rusqlite::params![session],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(suspended.is_some(), "the hold's mark was cleared");
+    // After the hold the worker recovers; the settle queued then
+    // is taken over by the resume job, as at a normal exit. The
+    // hold is over, so cancelling the new worker settles again.
+    eventually("recovered after the hold", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.id != first.id)
+    })
+    .await;
+    sup.cancel(&p, &t).await.unwrap();
+    eventually("settled once the hold is over", async || {
+        !calls.lock().unwrap().is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_held_session_is_not_settled_after_a_restart() {
+    let env = Env::new();
+    let (sup, calls, probe, db) = held_sup(&env).await;
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(oc_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let session = first.agent_session.clone().unwrap();
+    seed_claim(&db, &session, now_ms() + 60_000);
+    sup.tick().await.unwrap();
+    *probe.lock().unwrap() = quark_harness::opencode::ServerState::Gone;
+    eventually("reported live elsewhere", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .health()
+            .is_some_and(|u| u.reason == quark_supervisor::Supervisor::LIVE_REASON)
+    })
+    .await;
+    // quarkd restarts during the hold, with the exit already recorded.
+    let (sup2, calls2, probe2, _) = held_sup(&env).await;
+    *probe2.lock().unwrap() = quark_harness::opencode::ServerState::Gone;
+    let _ = probe;
+    let _ = db;
+    sup2.recover().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    for _ in 0..3 {
+        sup2.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "settled after a restart during the hold"
+    );
+    assert!(
+        calls2.lock().unwrap().is_empty(),
+        "settled by the restarted supervisor during the hold"
+    );
+    assert_eq!(
+        sup2.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+}
+
+#[tokio::test]
+async fn a_held_session_is_not_settled_when_cancelled() {
+    let env = Env::new();
+    let (sup, calls, probe, db) = held_sup(&env).await;
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(oc_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let session = first.agent_session.clone().unwrap();
+    seed_claim(&db, &session, now_ms() + 60_000);
+    sup.tick().await.unwrap();
+    *probe.lock().unwrap() = quark_harness::opencode::ServerState::Gone;
+    eventually("reported live elsewhere", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .health()
+            .is_some_and(|u| u.reason == quark_supervisor::Supervisor::LIVE_REASON)
+    })
+    .await;
+    sup.cancel(&p, &t).await.unwrap();
+    for _ in 0..4 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "settled while cancelled and live elsewhere"
+    );
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+}
+
+/// In review with an "cannot tell" exit: not settled during the
+/// hold, settled after it, and no new worker is started.
+#[tokio::test]
+async fn an_in_review_unknown_exit_is_settled_after_the_hold() {
+    let env = Env::new();
+    let (sup, calls, probe, db) = held_sup(&env).await;
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(oc_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let session = first.agent_session.clone().unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
+    })
+    .await;
+    let last_turn = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .last_turn_at
+        .unwrap()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    seed_claim(&db, &session, last_turn + 1000);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    *probe.lock().unwrap() = quark_harness::opencode::ServerState::Gone;
+    for _ in 0..5 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .exited
+        .is_some());
+    assert_eq!(
+        sup.task(&p, &t).unwrap().0.state,
+        quark_systems::TaskState::InReview
+    );
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+    assert!(calls.lock().unwrap().is_empty(), "settled during the hold");
+    eventually("settled after the hold", async || {
+        sup.tick().await.unwrap();
+        !calls.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        sup.task(&p, &t).unwrap().0.state,
+        quark_systems::TaskState::InReview
+    );
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+}
+
+/// Held as "cannot tell" by the server check, then the exit
+/// decides `NotLive`: the settle is queued at the exit.
+#[tokio::test]
+async fn an_in_review_exit_decided_not_live_after_a_cannot_tell_hold_is_settled() {
+    let env = Env::new();
+    let (sup, calls, probe, db) = held_sup(&env).await;
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(oc_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let session = first.agent_session.clone().unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
+    })
+    .await;
+    let last_turn = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .last_turn_at
+        .unwrap()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    seed_claim(&db, &session, last_turn + 1000);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    *probe.lock().unwrap() = quark_harness::opencode::ServerState::Gone;
+    // The check holds it as "cannot tell" and ends the screen.
+    sup.tick().await.unwrap();
+    sup.tick().await.unwrap();
+    // Before the exit is recorded, the claim becomes this
+    // worker's own: the exit decides `NotLive`.
+    {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute(
+            "UPDATE session_v2 SET time_busy = ?2 WHERE id = ?1",
+            rusqlite::params![session, last_turn],
+        )
+        .unwrap();
+    }
+    eventually("settled at the exit", async || {
+        sup.tick().await.unwrap();
+        !calls.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+}
+
+/// Cancelled while only "cannot tell": not settled at once,
+/// settled once the hold runs out.
+#[tokio::test]
+async fn a_cancelled_unknown_hold_is_settled_after_the_hold() {
+    let env = Env::new();
+    let (sup, calls, probe, db) = held_sup(&env).await;
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(oc_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let session = first.agent_session.clone().unwrap();
+    sup.steer(&p, &t, "resume now").await.unwrap();
+    eventually("the steer read", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .steers
+            .iter()
+            .any(|s| s.read_at.is_some())
+    })
+    .await;
+    let last_turn = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .last_turn_at
+        .unwrap()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    seed_claim(&db, &session, last_turn + 1000);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    *probe.lock().unwrap() = quark_harness::opencode::ServerState::Gone;
+    for _ in 0..5 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .exited
+        .is_some());
+    sup.cancel(&p, &t).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "settled at cancel, before the hold ran out"
+    );
+    eventually("settled after the hold", async || {
+        sup.tick().await.unwrap();
+        !calls.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+}
+
+/// Proven live in review: still not settled, and settled once the
+/// other server's mark clears.
+#[tokio::test]
+async fn a_proven_live_in_review_session_is_settled_only_when_the_mark_clears() {
+    let env = Env::new();
+    let (sup, calls, probe, db) = held_sup(&env).await;
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(oc_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let session = first.agent_session.clone().unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
+    })
+    .await;
+    seed_claim(&db, &session, now_ms() + 60_000);
+    sup.tick().await.unwrap();
+    *probe.lock().unwrap() = quark_harness::opencode::ServerState::Gone;
+    eventually("reported live elsewhere", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .health()
+            .is_some_and(|u| u.reason == quark_supervisor::Supervisor::LIVE_REASON)
+    })
+    .await;
+    for _ in 0..5 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "settled while proven live"
+    );
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+    {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute(
+            "UPDATE session_v2 SET time_suspended = NULL WHERE id = ?1",
+            rusqlite::params![session],
+        )
+        .unwrap();
+    }
+    eventually("settled when the mark clears", async || {
+        sup.tick().await.unwrap();
+        !calls.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        sup.task(&p, &t).unwrap().0.state,
+        quark_systems::TaskState::InReview
+    );
+}
+
+/// Proven live in review, across a restart of quarkd: the new
+/// supervisor holds the session at start, settles it when the
+/// mark clears, and starts no new worker.
+#[tokio::test]
+async fn a_proven_live_in_review_session_survives_a_restart() {
+    use std::sync::Mutex as StdMutex;
+    let env = Env::new();
+    let db = env.dir.path().join("opencode.db");
+    let probe = std::sync::Arc::new(StdMutex::new(quark_harness::opencode::ServerState::Present));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let pty = Arc::new(PtySupervisor::new());
+    let mut config = env.config();
+    config.opencode_db = Some(db.clone());
+    config.server_check_every = std::time::Duration::ZERO;
+    config.unknown_hold = std::time::Duration::from_secs(2);
+    let (p, t) = ids("t1");
+    let first = {
+        let sup = env
+            .supervisor_with(pty.clone(), config.clone())
+            .await
+            .with_conversations(Arc::new(AlwaysConversations))
+            .with_settle(Arc::new(ClaimSettle {
+                db: db.clone(),
+                calls: calls.clone(),
+            }))
+            .with_server_probe({
+                let probe = probe.clone();
+                Arc::new(move |_| *probe.lock().unwrap())
+            });
+        let first = sup
+            .spawn(oc_request(&env, "t1"))
+            .await
+            .unwrap()
+            .current
+            .unwrap();
+        let session = first.agent_session.clone().unwrap();
+        sup.steer(&p, &t, "ship it").await.unwrap();
+        eventually("review", async || {
+            sup.tick().await.unwrap();
+            sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
+        })
+        .await;
+        seed_claim(&db, &session, now_ms() + 60_000);
+        sup.tick().await.unwrap();
+        *probe.lock().unwrap() = quark_harness::opencode::ServerState::Gone;
+        eventually("reported live elsewhere", async || {
+            sup.tick().await.unwrap();
+            sup.task(&p, &t)
+                .unwrap()
+                .1
+                .health()
+                .is_some_and(|u| u.reason == quark_supervisor::Supervisor::LIVE_REASON)
+                && sup
+                    .task(&p, &t)
+                    .unwrap()
+                    .1
+                    .current
+                    .as_ref()
+                    .is_some_and(|g| g.exited.is_some())
+        })
+        .await;
+        assert!(calls.lock().unwrap().is_empty(), "settled during the hold");
+        first
+    };
+    // A fresh supervisor on the same log, as at quarkd start.
+    let sup = env
+        .supervisor_with(pty, config)
+        .await
+        .with_conversations(Arc::new(AlwaysConversations))
+        .with_settle(Arc::new(ClaimSettle {
+            db: db.clone(),
+            calls: calls.clone(),
+        }))
+        .with_server_probe({
+            let probe = probe.clone();
+            Arc::new(move |_| *probe.lock().unwrap())
+        });
+    sup.recover().await.unwrap();
+    for _ in 0..5 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "settled after the restart while the mark is set"
+    );
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id,
+        "a new worker was started after the restart"
+    );
+    let session = first.agent_session.clone().unwrap();
+    {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute(
+            "UPDATE session_v2 SET time_suspended = NULL WHERE id = ?1",
+            rusqlite::params![session],
+        )
+        .unwrap();
+    }
+    eventually("settled when the mark clears", async || {
+        sup.tick().await.unwrap();
+        !calls.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+}
+
+/// Held as "cannot tell", then relaunched onto a fresh session:
+/// the old session is settled, the new one is not touched.
+#[tokio::test]
+async fn a_relaunched_held_session_is_settled_on_the_old_session() {
+    let env = Env::new();
+    let (sup, calls, probe, db) = held_sup(&env).await;
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(oc_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let old = first.agent_session.clone().unwrap();
+    sup.steer(&p, &t, "resume now").await.unwrap();
+    eventually("the steer read", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .steers
+            .iter()
+            .any(|s| s.read_at.is_some())
+    })
+    .await;
+    let last_turn = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .last_turn_at
+        .unwrap()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    seed_claim(&db, &old, last_turn + 1000);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    *probe.lock().unwrap() = quark_harness::opencode::ServerState::Gone;
+    for _ in 0..5 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .exited
+        .is_some());
+    let run_end = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .exited_at;
+    assert!(run_end.is_some(), "no end recorded for the old run");
+    assert!(calls.lock().unwrap().is_empty(), "settled during the hold");
+    let new = sup.relaunch(&p, &t, Default::default()).await.unwrap();
+    let new_session = new.agent_session.clone().unwrap();
+    assert_ne!(old, new_session);
+    eventually("old session settled", async || {
+        sup.tick().await.unwrap();
+        calls.lock().unwrap().iter().any(|(s, _, _)| s == &old)
+    })
+    .await;
+    // The settle gets the end of the old generation's run as its
+    // deadline, not none: a later claim is another server's, and
+    // the fake settle accepts only a claim at or before it. The
+    // hold was marked before the exit was recorded and filled in
+    // afterwards, and re-marking it did not lengthen it past
+    // `unknown_hold` from the first mark.
+    let old_call = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(s, _, _)| s == &old)
+        .cloned()
+        .expect("no settle call for the old session");
+    assert_eq!(old_call.1, run_end, "settle deadline is not the run end");
+    assert!(old_call.2, "settle was not handed an accepted deadline");
+    assert!(
+        !calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(s, _, _)| s == &new_session),
+        "the new session was settled"
+    );
+}

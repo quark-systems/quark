@@ -495,6 +495,12 @@ pub struct Config {
     /// suspended mark is read and its session settled. `None` leaves
     /// OpenCode sessions unsettled.
     pub opencode_db: Option<PathBuf>,
+    /// How often a running OpenCode worker's `serve --stdio` child
+    /// is checked, by time. `0` checks on every pass (tests).
+    pub server_check_every: Duration,
+    /// How long a "cannot tell" holds recovery before it is
+    /// released.
+    pub unknown_hold: Duration,
 }
 
 impl Config {
@@ -528,6 +534,8 @@ impl Config {
             restart_retry_base: Duration::from_secs(30),
             max_workers: None,
             opencode_db: None,
+            server_check_every: crate::opencode_watch::CHECK_EVERY,
+            unknown_hold: crate::opencode_watch::UNKNOWN_HOLD,
         }
     }
 }
@@ -655,6 +663,19 @@ impl Drop for HeldGuard {
     }
 }
 
+/// A session held against settling because it may be live in
+/// another OpenCode server, and the generation that held it.
+#[derive(Clone)]
+struct LiveHold {
+    generation: String,
+    host: Option<HostId>,
+    since: Instant,
+    /// When the held generation's run ended, once recorded. The
+    /// deadline a released hold settles with: a claim after it is
+    /// another server's, not this run's.
+    run_end: Option<SystemTime>,
+}
+
 /// The background settle queue's shared state, under one lock so
 /// pending, active and running change together.
 #[derive(Default)]
@@ -672,6 +693,11 @@ struct SettleInner {
     /// Sessions a resume is holding: queued and started settles
     /// refuse them until the run ends.
     held: std::collections::HashSet<String>,
+    /// Sessions held because they may be live in another OpenCode
+    /// server: settling one could clear the mark the other server
+    /// relies on, so queued settles refuse them until recovery
+    /// decides the session is not live.
+    live_held: std::collections::HashMap<String, LiveHold>,
     /// A later claim deadline for a session whose settle is active,
     /// kept for its retry.
     deadline_updates: std::collections::HashMap<String, SystemTime>,
@@ -1093,6 +1119,11 @@ pub type RecoveredHook = Arc<dyn Fn(&[TaskId]) + Send + Sync>;
 /// Production supervisors set none.
 pub type BeforeDeliveredHook = Arc<dyn Fn(&Path) + Send + Sync>;
 
+#[allow(clippy::type_complexity)]
+type ServerWatches =
+    tokio::sync::Mutex<HashMap<(ProjectId, TaskId, String), crate::opencode_watch::ServerWatch>>;
+type ScanCache =
+    tokio::sync::Mutex<Option<(std::time::Instant, Vec<quark_harness::opencode::ProcRow>)>>;
 #[derive(Clone)]
 #[allow(clippy::type_complexity)]
 pub struct Supervisor {
@@ -1137,6 +1168,13 @@ pub struct Supervisor {
     blocked_since: Arc<Mutex<HashMap<(Key, String), Instant>>>,
     blocked_told: Arc<Mutex<HashSet<(Key, String)>>>,
     watches: Arc<Mutex<HashMap<Key, Watch>>>,
+    /// OpenCode workers' `serve --stdio` watch, by task and generation.
+    server_watches: Arc<ServerWatches>,
+    /// One local process-table scan, shared by every worker a pass
+    /// checks, refreshed at most once a second.
+    scan_cache: Arc<ScanCache>,
+    /// Test-only replacement for the local process-table probe.
+    server_probe: Option<Arc<dyn Fn(u32) -> quark_harness::opencode::ServerState + Send + Sync>>,
     clock: Arc<Mutex<Clock>>,
     /// When a done task's worktree was last offered back to the pool, so
     /// one kept for its work is retried every [`RETRY_KEPT`], not every tick.
@@ -1284,6 +1322,9 @@ impl Supervisor {
             blocked_since: Arc::default(),
             blocked_told: Arc::default(),
             watches: Arc::default(),
+            server_watches: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            scan_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            server_probe: None,
             clock: Arc::default(),
             give_backs: Arc::default(),
             unpushed_nudged: Arc::default(),
@@ -1301,6 +1342,16 @@ impl Supervisor {
             before_delivered: None,
             background_cache: Arc::default(),
         })
+    }
+
+    /// Test-only: answer the local `serve --stdio` probe from
+    /// `probe` instead of the process table.
+    pub fn with_server_probe(
+        mut self,
+        probe: Arc<dyn Fn(u32) -> quark_harness::opencode::ServerState + Send + Sync>,
+    ) -> Self {
+        self.server_probe = Some(probe);
+        self
     }
 
     /// Use `settle` for OpenCode sessions that end. Without one,
@@ -1338,6 +1389,16 @@ impl Supervisor {
         if self.settle.is_none() {
             return;
         }
+        if let Some(generation) = self.session_proven_live(session) {
+            if let Some(w) = self.fleet.all().into_iter().find(|w| {
+                w.current
+                    .as_ref()
+                    .is_some_and(|g| g.agent_session.as_deref() == Some(session))
+            }) {
+                self.mark_live_held(&w, session, &generation);
+            }
+            return;
+        }
         if skip_live
             && self.fleet.all().iter().any(|w| {
                 w.current.as_ref().is_some_and(|g| {
@@ -1367,6 +1428,16 @@ impl Supervisor {
         claim_deadline: Option<SystemTime>,
     ) {
         if self.host_settle.is_none() {
+            return;
+        }
+        if let Some(generation) = self.session_proven_live(session) {
+            if let Some(w) = self.fleet.all().into_iter().find(|w| {
+                w.current
+                    .as_ref()
+                    .is_some_and(|g| g.agent_session.as_deref() == Some(session))
+            }) {
+                self.mark_live_held(&w, session, &generation);
+            }
             return;
         }
         queue_settle_state(
@@ -3999,11 +4070,22 @@ impl Supervisor {
                             }
                         }
                     }
-                    match host {
-                        Some(host) => {
-                            self.queue_host_settle(&host, session, Some(SystemTime::now()))
+                    self.ensure_host_answer(&w, session).await;
+                    let held = matches!(
+                        self.pass_decision(&w, g, &(project.clone(), task.clone(), g.id.clone()))
+                            .await,
+                        quark_harness::opencode::Claimed::Live
+                            | quark_harness::opencode::Claimed::Unknown
+                    );
+                    if held {
+                        self.mark_live_held(&w, session, &g.id);
+                    } else {
+                        match host {
+                            Some(host) => {
+                                self.queue_host_settle(&host, session, Some(SystemTime::now()))
+                            }
+                            None => self.queue_settle(session, Some(SystemTime::now())),
                         }
-                        None => self.queue_settle(session, Some(SystemTime::now())),
                     }
                 }
             }
@@ -4143,6 +4225,21 @@ impl Supervisor {
                     .and_then(|w| w.assignment.host.clone());
                 self.orphan_resume_job(host.as_ref(), session);
                 release_held(&self.settle_state, session);
+                let w = self.worker(project, task).ok();
+                if let Some(w) = &w {
+                    self.ensure_host_answer(w, session).await;
+                    let d = self
+                        .pass_decision(w, g, &(project.clone(), task.clone(), g.id.clone()))
+                        .await;
+                    if matches!(
+                        d,
+                        quark_harness::opencode::Claimed::Live
+                            | quark_harness::opencode::Claimed::Unknown
+                    ) {
+                        self.mark_live_held(w, session, &g.id);
+                        return Ok(());
+                    }
+                }
                 match host {
                     Some(host) => self.queue_host_settle(&host, session, Some(SystemTime::now())),
                     None => self.queue_settle(session, Some(SystemTime::now())),
@@ -4578,6 +4675,31 @@ impl Supervisor {
         let settle = self.settle.clone();
         let host_settle = self.host_settle.clone();
         let state = self.settle_state.clone();
+        // Sessions proven live elsewhere survive a restart in the
+        // event log: the sweep must not settle them.
+        let proven_live: std::collections::HashSet<String> = self
+            .fleet
+            .all()
+            .into_iter()
+            .filter(|w| w.health().is_some_and(|u| u.reason == Self::LIVE_REASON))
+            .filter_map(|w| w.current.as_ref().and_then(|g| g.agent_session.clone()))
+            .collect();
+        // Put a proven-live session under the hold at start too, so
+        // `check_live_held` decides it like the others after a
+        // restart: a task that is not recovered (in review, done or
+        // cancelled) would otherwise keep its mark for good. Only
+        // an ended generation: a still-running one is not held.
+        for w in self.fleet.all() {
+            if w.health().is_some_and(|u| u.reason == Self::LIVE_REASON) {
+                if let Some(g) = &w.current {
+                    if g.exited.is_some() {
+                        if let Some(session) = &g.agent_session {
+                            self.mark_live_held(&w, session, &g.id);
+                        }
+                    }
+                }
+            }
+        }
         tokio::spawn(async move {
             let mut after = quark_core::Seq::ZERO;
             let mut by_generation: HashMap<String, (ProjectId, TaskId, String, SessionId, String)> =
@@ -4660,6 +4782,11 @@ impl Supervisor {
                 {
                     continue;
                 }
+                if proven_live.contains(&session)
+                    || state.inner.lock().unwrap().live_held.contains_key(&session)
+                {
+                    continue;
+                }
                 if queued.insert(session.clone()) {
                     // Queue on the task's current host; a task the
                     // fleet no longer knows has no host to queue on.
@@ -4719,6 +4846,12 @@ impl Supervisor {
             if let Err(e) = self.supervise(&key, &sessions, &mut t).await {
                 tracing::warn!(project = %key.0, task = %key.1, error = %e, "supervising task");
             }
+        }
+        // Sessions held against settling end here too, whatever the
+        // task's state: a task that is not recovered would otherwise
+        // hold its mark for ever.
+        if let Err(e) = self.check_live_held().await {
+            tracing::warn!(error = %e, "checking held OpenCode sessions");
         }
         // Background jobs finished since the last pass report here,
         // so a pass's counts mean what they meant before jobs ran:
@@ -6286,6 +6419,648 @@ impl Supervisor {
         n
     }
 
+    /// The reason a task is blocked while its session is live in
+    /// another server. One unhealthy event, deduped by this text.
+    pub const LIVE_REASON: &'static str =
+        "its OpenCode session is live in another OpenCode server, so Quark is \
+                          not starting a second worker in the same worktree until it stops there";
+
+    /// The watch entry for `key`, dropping the lock before any
+    /// await can see it.
+    async fn watch_snapshot(
+        &self,
+        key: &(ProjectId, TaskId, String),
+    ) -> Option<crate::opencode_watch::ServerWatch> {
+        let watches = self.server_watches.lock().await;
+        watches.get(key).cloned()
+    }
+
+    /// Whether `g`'s own OpenCode server is confirmed gone: if so,
+    /// say so once when its session is live in another server, end
+    /// only this worker's screen, and return `true` so the next pass
+    /// records the exit through the usual path. Recovery re-decides
+    /// the hold from the database, so nothing here is a set.
+    async fn check_opencode_server(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        w: &Worker,
+        g: &Generation,
+        info: Option<&SessionInfo>,
+    ) -> Result<bool> {
+        let Some(manifest) = self.manifests.resolve(&g.harness) else {
+            return Ok(false);
+        };
+        if !quark_harness::opencode::is_opencode(manifest)
+            || g.agent_session.is_none()
+            || !info.is_some_and(|i| i.alive)
+        {
+            return Ok(false);
+        }
+        let Some(pid) = info.and_then(|i| i.pid) else {
+            return Ok(false);
+        };
+        let session = g.agent_session.clone().expect("checked above");
+        let key = (project.clone(), task.clone(), g.id.clone());
+        // Drop watches of generations that are no longer current.
+        {
+            let current: std::collections::HashSet<(ProjectId, TaskId, String)> = self
+                .fleet
+                .all()
+                .into_iter()
+                .filter_map(|w| {
+                    w.current
+                        .as_ref()
+                        .map(|g| (w.project.clone(), w.task.clone(), g.id.clone()))
+                })
+                .collect();
+            let mut watches = self.server_watches.lock().await;
+            watches.retain(|k, _| current.contains(k));
+            let watch = watches.entry(key.clone()).or_default();
+            // A steer read by this generation proves its server ran,
+            // so a restart that lost the Present poll still counts.
+            if w.steers
+                .iter()
+                .any(|s| s.delivered_to.as_deref() == Some(g.id.as_str()) && s.read_at.is_some())
+            {
+                watch.proven = true;
+            }
+        }
+        // A host is asked at most once per interval, in the
+        // background, so a silent host never holds up the pass.
+        let mut skip_observe = false;
+        if let Some(host) = &w.assignment.host {
+            let place = self.hosts.as_ref().and_then(|hosts| hosts.connected(host));
+            let Some(place) = place else {
+                // Host out of reach: asking is impossible.
+                return Ok(false);
+            };
+            // A background answer already confirmed Gone: end the
+            // screen now, on this pass, without a second observe.
+            let confirmed = {
+                let mut watches = self.server_watches.lock().await;
+                watches
+                    .entry(key.clone())
+                    .or_default()
+                    .gone_confirmed
+                    .then(|| {
+                        watches.get_mut(&key).expect("just entered").gone_confirmed = false;
+                    })
+                    .is_some()
+            };
+            if confirmed {
+                skip_observe = true;
+            }
+            if !confirmed {
+                let gone = {
+                    let mut watches = self.server_watches.lock().await;
+                    let watch = watches.entry(key.clone()).or_default();
+                    if !watch.start_host_ask(Instant::now(), self.config.server_check_every) {
+                        return Ok(false);
+                    }
+                    (watch.gone_since_ms, watch.last_present_ms)
+                };
+                let key2 = key.clone();
+                let watches = self.server_watches.clone();
+                tokio::spawn(async move {
+                    let result = place
+                        .opencode_server(pid, &session, gone.0, gone.1, false)
+                        .await
+                        .ok()
+                        .flatten();
+                    let mut watches = watches.lock().await;
+                    if let Some(watch) = watches.get_mut(&key2) {
+                        watch.host_pending = false;
+                        if let Some(answer) = result {
+                            watch.record_answer(answer, Instant::now());
+                        }
+                    }
+                });
+                return Ok(false);
+            }
+        }
+        let (state, now_ms) = match &w.assignment.host {
+            Some(_) => (
+                // Confirmed by a background answer above.
+                Some(quark_harness::opencode::ServerState::Gone),
+                self.watch_snapshot(&key)
+                    .await
+                    .and_then(|w| w.gone_since_ms),
+            ),
+            None => (
+                Some(self.local_server_state(pid).await),
+                Some(
+                    SystemTime::now()
+                        .duration_since(SystemTime::UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0),
+                ),
+            ),
+        };
+        let Some(state) = state else {
+            return Ok(false);
+        };
+        let gone = if skip_observe {
+            true
+        } else {
+            let mut watches = self.server_watches.lock().await;
+            let watch = watches.entry(key.clone()).or_default();
+            watch.observe(
+                state,
+                Instant::now(),
+                now_ms.unwrap_or(0),
+                self.config.server_check_every,
+            )
+        };
+        if !gone {
+            return Ok(false);
+        }
+        // First, the session must not be live in another server: if it
+        // is, a second worker in this worktree would race it.
+        // `recover_worker` re-checks in a job; this only says so, once,
+        // and only when it is known, from the answer already in hand
+        // so the pass never waits on a host.
+        match self.pass_decision(w, g, &key).await {
+            quark_harness::opencode::Claimed::Live => {
+                self.mark_live_held(w, &session, &g.id);
+                if !w.health().is_some_and(|u| u.reason == Self::LIVE_REASON) {
+                    self.unhealthy_locked(project, task, g, Self::LIVE_REASON)
+                        .await?;
+                }
+            }
+            quark_harness::opencode::Claimed::Unknown => {
+                self.mark_live_held(w, &session, &g.id);
+            }
+            quark_harness::opencode::Claimed::NotLive => {}
+        }
+        match self.sessions.kill(&g.session).await {
+            Ok(()) | Err(CoreError::NotFound(_)) => {}
+            Err(e) => {
+                tracing::warn!(session = %g.session.0, error = %e, "ending a worker whose OpenCode server is gone failed");
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The local `serve --stdio` state of `pid`, from one process
+    /// table scan shared by every worker this pass checks.
+    async fn local_server_state(&self, pid: u32) -> quark_harness::opencode::ServerState {
+        if let Some(probe) = &self.server_probe {
+            return probe(pid);
+        }
+        let mut cache = self.scan_cache.lock().await;
+        let fresh = cache
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(1));
+        if !fresh {
+            *cache = quark_harness::opencode::procs().map(|rows| (Instant::now(), rows));
+        }
+        match &*cache {
+            Some((_, rows)) => quark_harness::opencode::server_state_from_procs(pid, rows),
+            None => quark_harness::opencode::ServerState::Unknown,
+        }
+    }
+
+    /// Ask a host once for its answer when none is in hand, so a
+    /// stop or cancel can decide: an old relay or an unreachable
+    /// host answers nothing and is not held on. Only called from
+    /// stop and cancel, never from the pass.
+    async fn ensure_host_answer(&self, w: &Worker, session: &str) {
+        let Some(host) = &w.assignment.host else {
+            return;
+        };
+        let Some(place) = self.hosts.as_ref().and_then(|hosts| hosts.connected(host)) else {
+            return;
+        };
+        let key = (
+            w.project.clone(),
+            w.task.clone(),
+            w.current.as_ref().map(|g| g.id.clone()).unwrap_or_default(),
+        );
+        {
+            let watches = self.server_watches.lock().await;
+            if watches.get(&key).is_some_and(|w| w.last_answer.is_some()) {
+                return;
+            }
+        }
+        let (gone_since_ms, last_present_ms) = {
+            let watches = self.server_watches.lock().await;
+            watches
+                .get(&key)
+                .map(|w| (w.gone_since_ms, w.last_present_ms))
+                .unwrap_or((None, None))
+        };
+        match place
+            .opencode_server(0, session, gone_since_ms, last_present_ms, false)
+            .await
+        {
+            Ok(Some(answer)) => {
+                let mut watches = self.server_watches.lock().await;
+                // Create the entry when there is none (for example
+                // after a restart): dropping the answer would
+                // leave the next decision as "cannot tell".
+                let watch = watches.entry(key).or_default();
+                watch.host_answer_none = false;
+                watch.last_answer = Some(answer);
+                watch.last_answer_at = Some(Instant::now());
+                if watch.gone_since_ms.is_none() {
+                    watch.gone_since_ms = answer.now_ms;
+                }
+            }
+            _ => {
+                let mut watches = self.server_watches.lock().await;
+                watches.entry(key).or_default().host_answer_none = true;
+            }
+        }
+    }
+
+    /// The live-elsewhere decision a supervision pass may make
+    /// without waiting on a host: the background answer already
+    /// in hand, or, locally, the database. A host with no answer
+    /// yet is "cannot tell", never a fresh question.
+    async fn pass_decision(
+        &self,
+        w: &Worker,
+        g: &Generation,
+        key: &(ProjectId, TaskId, String),
+    ) -> quark_harness::opencode::Claimed {
+        use quark_harness::opencode::Claimed;
+        if w.health().is_some_and(|u| u.reason == Self::LIVE_REASON) {
+            return Claimed::Live;
+        }
+        let watch = self.watch_snapshot(key).await;
+        match &w.assignment.host {
+            Some(_) => {
+                if watch
+                    .as_ref()
+                    .is_some_and(|w| w.host_answer_none && w.last_answer.is_none())
+                {
+                    return Claimed::NotLive;
+                }
+                watch
+                    .as_ref()
+                    .and_then(|w| w.last_answer)
+                    .map(|a| a.claimed)
+                    .unwrap_or(Claimed::Unknown)
+            }
+            None => {
+                let Some(db) = &self.config.opencode_db else {
+                    return Claimed::NotLive;
+                };
+                let gone_since = watch.as_ref().and_then(|w| w.gone_since_ms).or_else(|| {
+                    g.exited_at.and_then(|t| {
+                        t.duration_since(SystemTime::UNIX_EPOCH)
+                            .ok()
+                            .map(|d| d.as_millis() as i64)
+                    })
+                });
+                let last_turn_ms = g.last_turn_at.and_then(|t| {
+                    t.duration_since(SystemTime::UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_millis() as i64)
+                });
+                let session = g.agent_session.as_deref().unwrap_or("");
+                quark_harness::opencode::claimed(db, session, gone_since, last_turn_ms).0
+            }
+        }
+    }
+
+    /// For a worker already proven live elsewhere: only whether
+    /// the suspended mark is still set. A question that cannot be
+    /// asked keeps it held, asked again after the interval.
+    async fn mark_only_decision(
+        &self,
+        w: &Worker,
+        g: &Generation,
+        key: &(ProjectId, TaskId, String),
+    ) -> quark_harness::opencode::Claimed {
+        use quark_harness::opencode::Claimed;
+        let session = g.agent_session.as_deref().unwrap_or("");
+        match &w.assignment.host {
+            Some(host) => {
+                let due = {
+                    let mut watches = self.server_watches.lock().await;
+                    watches
+                        .entry(key.clone())
+                        .or_default()
+                        .host_decision_at
+                        .is_none_or(|at| at.elapsed() >= self.config.server_check_every)
+                };
+                if !due {
+                    return Claimed::Live;
+                }
+                let mut watches = self.server_watches.lock().await;
+                watches.entry(key.clone()).or_default().host_decision_at = Some(Instant::now());
+                drop(watches);
+                let Some(place) = self.hosts.as_ref().and_then(|hosts| hosts.connected(host))
+                else {
+                    return Claimed::Live;
+                };
+                match place.opencode_server(0, session, None, None, true).await {
+                    Ok(Some(answer)) if answer.claimed == Claimed::NotLive => Claimed::NotLive,
+                    _ => Claimed::Live,
+                }
+            }
+            None => {
+                let Some(db) = &self.config.opencode_db else {
+                    return Claimed::Live;
+                };
+                match quark_harness::opencode::claimed_by_mark(db, session) {
+                    Claimed::NotLive => Claimed::NotLive,
+                    _ => Claimed::Live,
+                }
+            }
+        }
+    }
+
+    /// Whether `session` is live in another server, decided by
+    /// [`quark_harness::opencode::claimed`]. A question that cannot
+    /// be asked at all (no database configured, a host out of
+    /// reach, an old relay) is `NotLive`: do what main does. Only a
+    /// database that is there but unreadable, or a missing anchor,
+    /// is `Unknown`.
+    async fn live_decision(
+        &self,
+        w: &Worker,
+        g: &Generation,
+        key: &(ProjectId, TaskId, String),
+    ) -> quark_harness::opencode::Claimed {
+        use quark_harness::opencode::Claimed;
+        // Already proven live (the health is in the event log, so
+        // it survives a restart): only whether the suspended mark
+        // is still set matters. A question that cannot be asked
+        // keeps it held, asked again after the interval.
+        if w.health().is_some_and(|u| u.reason == Self::LIVE_REASON) {
+            return self.mark_only_decision(w, g, key).await;
+        }
+        let watch = self.watch_snapshot(key).await;
+        let gone_since = watch.as_ref().and_then(|w| w.gone_since_ms).or_else(|| {
+            // The recorded exit, in this machine's clock: an anchor
+            // that survives a restart of quarkd. A worker host's
+            // clock is the relay's, so this is local only.
+            if w.assignment.host.is_none() {
+                g.exited_at.and_then(|t| {
+                    t.duration_since(SystemTime::UNIX_EPOCH)
+                        .ok()
+                        .map(|d| d.as_millis() as i64)
+                })
+            } else {
+                None
+            }
+        });
+        let last_turn_ms = g.last_turn_at.and_then(|t| {
+            t.duration_since(SystemTime::UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_millis() as i64)
+        });
+        match &w.assignment.host {
+            Some(host) => {
+                // Ask the relay afresh for the recovery decision,
+                // at most once per interval: a held worker must be
+                // released when a later answer says not live.
+                // `gone_since_ms` is only the first Gone; the
+                // last-Present time (the host's own clock) is the
+                // lower anchor, never quarkd's `last_turn_at`.
+                let anchor = (gone_since, watch.as_ref().and_then(|w| w.last_present_ms));
+                let due = {
+                    let mut watches = self.server_watches.lock().await;
+                    watches
+                        .entry(key.clone())
+                        .or_default()
+                        .host_decision_at
+                        .is_none_or(|at| at.elapsed() >= self.config.server_check_every)
+                };
+                if due {
+                    let mut watches = self.server_watches.lock().await;
+                    watches.entry(key.clone()).or_default().host_decision_at = Some(Instant::now());
+                    drop(watches);
+                    if let Some(place) = self.hosts.as_ref().and_then(|hosts| hosts.connected(host))
+                    {
+                        let session = g.agent_session.as_deref().unwrap_or("");
+                        if let Ok(Some(answer)) = place
+                            .opencode_server(0, session, anchor.0, anchor.1, false)
+                            .await
+                        {
+                            let mut watches = self.server_watches.lock().await;
+                            let watch = watches.entry(key.clone()).or_default();
+                            watch.last_answer = Some(answer);
+                            if answer.state == quark_harness::opencode::ServerState::Gone
+                                && watch.gone_since_ms.is_none()
+                            {
+                                watch.gone_since_ms = answer.now_ms;
+                            }
+                            return answer.claimed;
+                        }
+                    }
+                    // Out of reach or old relay: do what main does.
+                    return Claimed::NotLive;
+                }
+                watch
+                    .as_ref()
+                    .and_then(|w| w.last_answer)
+                    .map(|a| a.claimed)
+                    .unwrap_or(Claimed::NotLive)
+            }
+            None => {
+                let Some(db) = &self.config.opencode_db else {
+                    return Claimed::NotLive;
+                };
+                let session = g.agent_session.as_deref().unwrap_or("");
+                quark_harness::opencode::claimed(db, session, gone_since, last_turn_ms).0
+            }
+        }
+    }
+
+    /// Decide every session held against settling, without waiting
+    /// on a host and without starting a worker. Only a proven-live
+    /// session stays held; an `Unknown` hold expires after
+    /// [`Config::unknown_hold`], and a `NotLive` decision releases
+    /// and queues the settle with the exit as the deadline.
+    async fn check_live_held(&self) -> Result<()> {
+        use quark_harness::opencode::Claimed;
+        let held: Vec<(String, LiveHold)> = self
+            .settle_state
+            .inner
+            .lock()
+            .unwrap()
+            .live_held
+            .iter()
+            .map(|(session, hold)| (session.clone(), hold.clone()))
+            .collect();
+        for (session, hold) in held {
+            let w = self.fleet.all().into_iter().find(|w| {
+                w.current
+                    .as_ref()
+                    .is_some_and(|g| g.agent_session.as_deref() == Some(session.as_str()))
+            });
+            let Some(w) = w else {
+                // No current generation holds the session any more
+                // (a relaunch onto a fresh session): the settle
+                // itself refuses a claim later than the end of the
+                // old generation's run, and a session that is live,
+                // so no decision and no host question are needed.
+                // Release once `unknown_hold` has passed since the
+                // hold started, with that end as the deadline.
+                if Instant::now().duration_since(hold.since) >= self.config.unknown_hold {
+                    self.release_live_hold_and_queue(&session, &hold.generation, hold.run_end);
+                }
+                continue;
+            };
+            let Some(g) = w.current.clone() else {
+                self.drop_live_hold(&session);
+                continue;
+            };
+            if g.exited.is_none() {
+                // Running again on the same session: no hold.
+                self.drop_live_hold(&session);
+                continue;
+            }
+            let key = (w.project.clone(), w.task.clone());
+            if self
+                .restart_jobs
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_some_and(|entry| entry.running)
+            {
+                // Recovery owns this generation's decision.
+                continue;
+            }
+            let watch_key = (w.project.clone(), w.task.clone(), g.id.clone());
+            if w.health().is_some_and(|u| u.reason == Self::LIVE_REASON) {
+                // Proven live: only whether the mark is still set,
+                // asked again every interval while held.
+                match &w.assignment.host {
+                    None => {
+                        let Some(db) = &self.config.opencode_db else {
+                            continue;
+                        };
+                        if matches!(
+                            quark_harness::opencode::claimed_by_mark(db, &session),
+                            Claimed::NotLive
+                        ) {
+                            self.healthy_locked(&w.project, &w.task, &g.id).await?;
+                            self.release_live_hold_and_queue(&session, &g.id, g.exited_at);
+                        }
+                    }
+                    Some(host) => {
+                        let _ = self.start_held_ask(&watch_key, host, &session, true).await;
+                        let mark = {
+                            let watches = self.server_watches.lock().await;
+                            watches.get(&watch_key).and_then(|w| w.last_mark_claimed)
+                        };
+                        if matches!(mark, Some(Claimed::NotLive)) {
+                            self.healthy_locked(&w.project, &w.task, &g.id).await?;
+                            self.release_live_hold_and_queue(&session, &g.id, g.exited_at);
+                        }
+                    }
+                }
+                continue;
+            }
+            match self.pass_decision(&w, &g, &watch_key).await {
+                Claimed::Live => {
+                    self.mark_live_held(&w, &session, &g.id);
+                    if !w.health().is_some_and(|u| u.reason == Self::LIVE_REASON) {
+                        // Proven live from a stored answer: record it,
+                        // so the mark-only question takes over from
+                        // the next pass instead of every pass reading
+                        // the same stored answer. Drop any mark answer
+                        // from before this moment first: it must not
+                        // release the session at once.
+                        {
+                            let mut watches = self.server_watches.lock().await;
+                            if let Some(watch) = watches.get_mut(&watch_key) {
+                                watch.last_mark_claimed = None;
+                            }
+                        }
+                        self.unhealthy_locked(&w.project, &w.task, &g, Self::LIVE_REASON)
+                            .await?;
+                    }
+                }
+                Claimed::NotLive => {
+                    self.release_live_hold_and_queue(&session, &g.id, g.exited_at);
+                }
+                Claimed::Unknown => {
+                    if w.assignment.host.is_some() {
+                        // No answer in hand: ask in the background
+                        // and keep holding until one lands or the
+                        // hold runs out.
+                        let no_answer = {
+                            let watches = self.server_watches.lock().await;
+                            watches
+                                .get(&watch_key)
+                                .is_none_or(|watch| watch.last_answer.is_none())
+                        };
+                        if no_answer {
+                            if let Some(host) = &w.assignment.host {
+                                let _ =
+                                    self.start_held_ask(&watch_key, host, &session, false).await;
+                            }
+                            if Instant::now().duration_since(hold.since) >= self.config.unknown_hold
+                            {
+                                self.release_live_hold_and_queue(&session, &g.id, g.exited_at);
+                            }
+                            continue;
+                        }
+                    }
+                    let now = Instant::now();
+                    let (held, moved) = {
+                        let mut watches = self.server_watches.lock().await;
+                        let watch = watches.entry(watch_key.clone()).or_default();
+                        if watch.unknown_since.is_none() {
+                            watch.unknown_since = Some(now);
+                            watch.unknown_claim = None;
+                        }
+                        let current = match &w.assignment.host {
+                            Some(_) => watch.last_answer.and_then(|a| a.claim_ms),
+                            None => self.config.opencode_db.as_deref().and_then(|db| {
+                                quark_harness::opencode::session_claim_ms(db, &session)
+                            }),
+                        };
+                        let moved = matches!((watch.unknown_claim, current), (Some(prev), Some(cur)) if prev != cur);
+                        if watch.unknown_claim.is_none() {
+                            watch.unknown_claim = current;
+                        }
+                        let stale = w.assignment.host.is_some()
+                            && watch.last_answer_at.is_none_or(|at| {
+                                watch.unknown_since.is_some_and(|since| at <= since)
+                            });
+                        let held = moved
+                            || stale
+                            || watch.unknown_since.is_some_and(|since| {
+                                now.duration_since(since) < self.config.unknown_hold
+                            });
+                        (held, moved)
+                    };
+                    // Keep asking at the interval so a claim that
+                    // moves, or a `Live` answer, is seen.
+                    if let Some(host) = &w.assignment.host {
+                        let _ = self.start_held_ask(&watch_key, host, &session, false).await;
+                    }
+                    if moved && !w.health().is_some_and(|u| u.reason == Self::LIVE_REASON) {
+                        // As in the `Live` branch above: no mark
+                        // answer from before this moment may
+                        // release the session at once.
+                        {
+                            let mut watches = self.server_watches.lock().await;
+                            if let Some(watch) = watches.get_mut(&watch_key) {
+                                watch.last_mark_claimed = None;
+                            }
+                        }
+                        self.unhealthy_locked(&w.project, &w.task, &g, Self::LIVE_REASON)
+                            .await?;
+                    }
+                    if !held {
+                        self.release_live_hold_and_queue(&session, &g.id, g.exited_at);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn supervise(
         &self,
         key: &Key,
@@ -6399,6 +7174,15 @@ impl Supervisor {
                 }
                 return Ok(());
             }
+            // An OpenCode worker whose own `serve --stdio` child died
+            // stays alive on a frozen screen; end that screen so the
+            // exit below is recorded and recovery brings it back.
+            if self
+                .check_opencode_server(project, task, &w, &g, info.as_ref())
+                .await?
+            {
+                return Ok(());
+            }
             if !info.as_ref().is_some_and(|i| i.alive) {
                 let code = info.as_ref().and_then(|i| i.exit_code);
                 // The previous generation's screen, taken before recording
@@ -6452,11 +7236,27 @@ impl Supervisor {
                     {
                         self.orphan_resume_job(w.assignment.host.as_ref(), session);
                         release_held(&self.settle_state, session);
-                        match &w.assignment.host {
-                            Some(host) => {
-                                self.queue_host_settle(host, session, Some(SystemTime::now()))
+                        // While the session may be live in another
+                        // server, settling it could clear the mark
+                        // that server relies on: hold it against
+                        // settling until recovery decides. The
+                        // decision here uses only what is already
+                        // in hand, so the pass never waits.
+                        let key = (project.clone(), task.clone(), g.id.clone());
+                        let d = self.pass_decision(&w, &g, &key).await;
+                        if matches!(
+                            d,
+                            quark_harness::opencode::Claimed::Live
+                                | quark_harness::opencode::Claimed::Unknown
+                        ) {
+                            self.mark_live_held(&w, session, &g.id);
+                        } else {
+                            match &w.assignment.host {
+                                Some(host) => {
+                                    self.queue_host_settle(host, session, Some(SystemTime::now()))
+                                }
+                                None => self.queue_settle(session, Some(SystemTime::now())),
                             }
-                            None => self.queue_settle(session, Some(SystemTime::now())),
                         }
                     }
                 }
@@ -6579,6 +7379,121 @@ impl Supervisor {
         exit: ExitInfo,
         t: &mut Tick,
     ) -> Result<()> {
+        // Its session may be live in another server: decide again
+        // from the database, every recovery, instead of trusting a
+        // set that a restart would forget. A second worker in the
+        // same worktree would race it.
+        if let Some(g) = w.current.as_ref() {
+            if let Some(session) = &g.agent_session {
+                if self
+                    .manifests
+                    .resolve(&g.harness)
+                    .is_some_and(|m| quark_harness::opencode::is_opencode(m))
+                {
+                    let key = (project.clone(), task.clone(), g.id.clone());
+                    let decision = self.live_decision(w, g, &key).await;
+                    use quark_harness::opencode::Claimed;
+                    match decision {
+                        Claimed::Live => {
+                            {
+                                let mut watches = self.server_watches.lock().await;
+                                if let Some(watch) = watches.get_mut(&key) {
+                                    watch.unknown_since = None;
+                                    watch.unknown_claim = None;
+                                }
+                            }
+                            self.mark_live_held(w, session, &g.id);
+                            if !w.health().is_some_and(|u| u.reason == Self::LIVE_REASON) {
+                                self.unhealthy_locked(project, task, g, Self::LIVE_REASON)
+                                    .await?;
+                            }
+                            return Ok(());
+                        }
+                        Claimed::Unknown => {
+                            // A short bounded hold, looking whether
+                            // the claim still moves. This worker's
+                            // server is gone, so a moved claim (with
+                            // the mark set, as `Unknown` implies) is
+                            // another server: hold as proven Live,
+                            // tell the coordinator once, look again.
+                            // An unmoved claim is only "cannot tell":
+                            // hold silently, then recover.
+                            let (held, moved) = {
+                                let now = Instant::now();
+                                let mut watches = self.server_watches.lock().await;
+                                let watch = watches.entry(key).or_default();
+                                if watch.unknown_since.is_none() {
+                                    watch.unknown_since = Some(now);
+                                    watch.unknown_claim = None;
+                                }
+                                let current = match &w.assignment.host {
+                                    Some(_) => watch.last_answer.and_then(|a| a.claim_ms),
+                                    None => self.config.opencode_db.as_deref().and_then(|db| {
+                                        quark_harness::opencode::session_claim_ms(db, session)
+                                    }),
+                                };
+                                let moved = match (watch.unknown_claim, current) {
+                                    (Some(prev), Some(cur)) => prev != cur,
+                                    _ => false,
+                                };
+                                if watch.unknown_claim.is_none() {
+                                    watch.unknown_claim = current;
+                                }
+                                if moved {
+                                    // Proven: keep the hold open
+                                    // until the mark clears.
+                                    (true, true)
+                                } else if w.assignment.host.is_some()
+                                    && watch.host_decision_at.is_some_and(|at| {
+                                        watch.unknown_since.is_some_and(|since| at <= since)
+                                    })
+                                {
+                                    // No fresh decision since the
+                                    // hold started: the answer in
+                                    // hand is stale, keep holding
+                                    // until one lands.
+                                    (true, false)
+                                } else {
+                                    (
+                                        watch.unknown_since.is_some_and(|since| {
+                                            now.duration_since(since) < self.config.unknown_hold
+                                        }),
+                                        false,
+                                    )
+                                }
+                            };
+                            if held {
+                                self.mark_live_held(w, session, &g.id);
+                                if moved
+                                    && !w.health().is_some_and(|u| u.reason == Self::LIVE_REASON)
+                                {
+                                    self.unhealthy_locked(project, task, g, Self::LIVE_REASON)
+                                        .await?;
+                                }
+                                return Ok(());
+                            }
+                            // The hold ran out: the session may be
+                            // settled again, with the exit as the
+                            // claim deadline.
+                            self.release_live_hold_and_queue(session, &g.id, g.exited_at);
+                            tracing::warn!(%project, %task, %session, "cannot tell whether the OpenCode session is live elsewhere after the hold; recovering anyway");
+                        }
+                        Claimed::NotLive => {
+                            let mut watches = self.server_watches.lock().await;
+                            if let Some(watch) = watches.get_mut(&key) {
+                                watch.unknown_since = None;
+                                watch.unknown_claim = None;
+                            }
+                            drop(watches);
+                            if w.health().is_some_and(|u| u.reason == Self::LIVE_REASON) {
+                                self.healthy_locked(project, task, &g.id).await?;
+                            }
+                            self.release_live_hold_and_queue(session, &g.id, g.exited_at);
+                        }
+                    }
+                }
+            }
+        }
         let how = match exit.code {
             Some(crate::hosts::NO_WORKTREE) if w.assignment.host.is_some() => {
                 "could not start: its worktree was missing on the worker host".to_string()
@@ -7800,6 +8715,188 @@ fn release_held(state: &Arc<SettleState>, session: &str) {
     state.inner.lock().unwrap().held.remove(session);
 }
 
+impl Supervisor {
+    /// Hold `session` against settling while it may be live in
+    /// another OpenCode server.
+    fn mark_live_held(&self, w: &Worker, session: &str, generation: &str) {
+        // The end of the run, when the fleet has recorded it: a hold
+        // may be marked before the exit is recorded, and a later
+        // marking fills this in.
+        let run_end = self
+            .fleet
+            .all()
+            .into_iter()
+            .filter_map(|worker| worker.current)
+            .find(|g| g.id == generation)
+            .and_then(|g| g.exited_at);
+        let mut inner = self.settle_state.inner.lock().unwrap();
+        if let Some(hold) = inner.live_held.get_mut(session) {
+            if hold.generation == generation {
+                // Marking the same generation again does not
+                // lengthen the hold: `since` stays, and a run end
+                // already known stays too.
+                if hold.run_end.is_none() {
+                    hold.run_end = run_end;
+                }
+                // A settle already running for this session may
+                // clear the mark another server relies on: stop it,
+                // as a resume does. Its entry is re-queued when
+                // the hold is released.
+                if let Some((active, cancel)) = &inner.active {
+                    if active == session {
+                        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                return;
+            }
+            // A different generation holding the session replaces
+            // the old hold.
+        }
+        inner.live_held.insert(
+            session.to_string(),
+            LiveHold {
+                generation: generation.to_string(),
+                host: w.assignment.host.clone(),
+                since: Instant::now(),
+                run_end,
+            },
+        );
+        if let Some((active, cancel)) = &inner.active {
+            if active == session {
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// The generation of `session` proven live elsewhere, if any
+    /// (the health is in the event log, so it survives a restart
+    /// of quarkd).
+    fn session_proven_live(&self, session: &str) -> Option<String> {
+        self.fleet.all().iter().find_map(|w| {
+            w.current
+                .as_ref()
+                .filter(|g| {
+                    g.agent_session.as_deref() == Some(session)
+                        && w.health().is_some_and(|u| u.reason == Self::LIVE_REASON)
+                })
+                .map(|g| g.id.clone())
+        })
+    }
+
+    /// Drop the settle hold on `session` and queue its settle.
+    /// Queuing is safe even when the hold was for another
+    /// generation: `queue_settle_state` takes the later deadline
+    /// and makes a pending entry due now, and records the
+    /// deadline for a running one. It also covers a pending
+    /// entry the settle loop dropped while the session was held,
+    /// which would otherwise never run.
+    fn release_live_hold_and_queue(
+        &self,
+        session: &str,
+        generation: &str,
+        deadline: Option<SystemTime>,
+    ) {
+        let Some(hold) = self
+            .settle_state
+            .inner
+            .lock()
+            .unwrap()
+            .live_held
+            .remove(session)
+        else {
+            return;
+        };
+        let _ = generation;
+        match hold.host {
+            Some(host) => self.queue_host_settle(&host, session, deadline),
+            None => self.queue_settle(session, deadline),
+        }
+    }
+
+    /// Drop a hold whose generation no longer holds the session:
+    /// a new generation on the same session does not inherit it.
+    fn drop_live_hold(&self, session: &str) {
+        self.settle_state
+            .inner
+            .lock()
+            .unwrap()
+            .live_held
+            .remove(session);
+    }
+
+    /// Start a background host ask for a held session: at most one
+    /// in flight and at most once per interval, with the decision
+    /// anchors. Only the claim answer is stored, as in
+    /// [`Supervisor::live_decision`]; a real answer clears any
+    /// earlier no-answer mark.
+    async fn start_held_ask(
+        &self,
+        key: &(ProjectId, TaskId, String),
+        host: &HostId,
+        session: &str,
+        mark_only: bool,
+    ) -> bool {
+        let Some(place) = self.hosts.as_ref().and_then(|hosts| hosts.connected(host)) else {
+            return false;
+        };
+        let (gone_since_ms, last_present_ms) = {
+            let mut watches = self.server_watches.lock().await;
+            // No watch yet (for example after a restart, when the
+            // watches are empty): create the entry, or the answer
+            // below would have nowhere to land.
+            let watch = watches.entry(key.clone()).or_default();
+            if watch.held_ask_in_flight
+                || watch
+                    .host_decision_at
+                    .is_some_and(|at| at.elapsed() < self.config.server_check_every)
+            {
+                return false;
+            }
+            (watch.gone_since_ms, watch.last_present_ms)
+        };
+        {
+            let mut watches = self.server_watches.lock().await;
+            let watch = watches.entry(key.clone()).or_default();
+            watch.held_ask_in_flight = true;
+            watch.host_decision_at = Some(Instant::now());
+        }
+        let key2 = key.clone();
+        let watches = self.server_watches.clone();
+        let session2 = session.to_string();
+        tokio::spawn(async move {
+            match place
+                .opencode_server(0, &session2, gone_since_ms, last_present_ms, mark_only)
+                .await
+            {
+                Ok(Some(answer)) => {
+                    let mut watches = watches.lock().await;
+                    if let Some(watch) = watches.get_mut(&key2) {
+                        watch.held_ask_in_flight = false;
+                        watch.host_answer_none = false;
+                        if mark_only {
+                            watch.last_mark_claimed = Some(answer.claimed);
+                        } else {
+                            watch.last_answer = Some(answer);
+                            watch.last_answer_at = Some(Instant::now());
+                            if watch.gone_since_ms.is_none() {
+                                watch.gone_since_ms = answer.now_ms;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let mut watches = watches.lock().await;
+                    if let Some(watch) = watches.get_mut(&key2) {
+                        watch.held_ask_in_flight = false;
+                        watch.host_answer_none = true;
+                    }
+                }
+            }
+        });
+        true
+    }
+}
+
 /// Queue `session` on `state`, starting the drain loop if needed.
 /// Shared by the supervisor's queue and `recover`'s background scan.
 pub(crate) fn queue_settle_state(
@@ -7816,7 +8913,7 @@ pub(crate) fn queue_settle_state(
         return;
     };
     let mut inner = state.inner.lock().unwrap();
-    if inner.held.contains(session) {
+    if inner.held.contains(session) || inner.live_held.contains_key(session) {
         return;
     }
     // Already pending: take the later deadline and make it due now.
@@ -8147,7 +9244,12 @@ async fn settle_loop(
                         // is dropped and the session is re-settled.
                         inner.pending.push(entry);
                         (None, Some(Duration::from_millis(100)))
-                    } else if inner.held.contains(&entry.session) {
+                    } else if inner.held.contains(&entry.session)
+                        || inner.live_held.contains_key(&entry.session)
+                    {
+                        // Dropped, as for `held`: releasing the hold
+                        // queues the settle again with the right
+                        // deadline, so it is not lost.
                         (None, Some(Duration::ZERO))
                     } else {
                         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

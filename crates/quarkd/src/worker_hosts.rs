@@ -1112,6 +1112,26 @@ impl quark_supervisor::HostPlace for Place {
         probe_opencode_config(self.exec.clone(), &self.home, TMUX_SOCKET).await
     }
 
+    async fn opencode_server(
+        &self,
+        pid: u32,
+        session: &str,
+        gone_since_ms: Option<i64>,
+        last_turn_ms: Option<i64>,
+        mark_only: bool,
+    ) -> quark_core::Result<Option<quark_supervisor::hosts::ServerAnswer>> {
+        ask_opencode_server(
+            self.exec.as_ref(),
+            &self.relay,
+            pid,
+            session,
+            gone_since_ms,
+            last_turn_ms,
+            mark_only,
+        )
+        .await
+    }
+
     /// Asks the host's relay to settle `session` in its own OpenCode
     /// database. `None` when the relay is too old to know the
     /// request (the usage line, as [`ask_opencode_session`]).
@@ -1250,6 +1270,48 @@ async fn ask_opencode_jobs(
     let answer: quark_relay::opencode_jobs::Answer = serde_json::from_slice(&out.stdout)
         .map_err(|e| CoreError::Backend(format!("quark-relay opencode-jobs: {e}")))?;
     Ok(Some(answer.state))
+}
+
+/// Whether screen process `pid` still has its `serve --stdio` child
+/// and whether `session` is claimed elsewhere, asked of the host's
+/// relay. `None` when the relay is too old to know the question
+/// (the usage line, as [`ask_opencode_session`]).
+#[allow(clippy::too_many_arguments)]
+async fn ask_opencode_server(
+    exec: &dyn Exec,
+    relay: &str,
+    pid: u32,
+    session: &str,
+    gone_since_ms: Option<i64>,
+    last_turn_ms: Option<i64>,
+    mark_only: bool,
+) -> quark_core::Result<Option<quark_supervisor::hosts::ServerAnswer>> {
+    let req = quark_relay::opencode_server::Request {
+        pid: Some(pid),
+        session: Some(session.to_string()),
+        gone_since_ms,
+        last_turn_ms,
+        mark_only,
+    };
+    let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
+    let out = exec
+        .run(
+            &Cmd::new([relay, "opencode-server"])
+                .stdin(body)
+                .timeout(Duration::from_secs(10)),
+        )
+        .await?;
+    if !out.success() && out.stderr_str().starts_with("usage: quark-relay") {
+        return Ok(None);
+    }
+    let answer: quark_relay::opencode_server::Answer = serde_json::from_slice(&out.stdout)
+        .map_err(|e| CoreError::Backend(format!("quark-relay opencode-server: {e}")))?;
+    Ok(Some(quark_supervisor::hosts::ServerAnswer {
+        state: answer.state,
+        claimed: answer.claimed,
+        claim_ms: answer.claim_ms,
+        now_ms: answer.now_ms,
+    }))
 }
 
 /// Settle `session` in the host's OpenCode database, asked of its
@@ -3276,6 +3338,46 @@ exit = "/exit"
         assert!(ask_opencode_session(&lost, "/relay", "ses_1")
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn opencode_server_asks_the_relay_and_keeps_an_older_relay_apart() {
+        use quark_harness::opencode::{Claimed, ServerState};
+        let got = ask_opencode_server(
+            &ScriptedExec(answer(
+                r#"{"state":"gone","claimed":"live","claim_ms":42,"now_ms":99}"#,
+            )),
+            "/relay",
+            42,
+            "ses_1",
+            Some(1),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            got,
+            Some(quark_supervisor::hosts::ServerAnswer {
+                state: ServerState::Gone,
+                claimed: Claimed::Live,
+                claim_ms: Some(42),
+                now_ms: Some(99),
+            })
+        );
+        // An older relay prints its usage and exits non-zero: `None`,
+        // "cannot tell", never gone.
+        let old = ScriptedExec(Ok(quark_runtime::Output {
+            code: Some(2),
+            stdout: Vec::new(),
+            stderr: b"usage: quark-relay serve | ...".to_vec(),
+        }));
+        assert_eq!(
+            ask_opencode_server(&old, "/relay", 42, "ses_1", None, None, false)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

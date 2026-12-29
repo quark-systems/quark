@@ -22,6 +22,7 @@ pub mod frame;
 pub mod memory;
 pub mod opencode;
 pub mod opencode_jobs;
+pub mod opencode_server;
 pub mod opencode_session;
 pub mod opencode_settle;
 pub mod prepare;

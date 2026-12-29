@@ -582,6 +582,1627 @@ async fn resume_by_session_id_carries_the_id_twice() {
     }
 }
 
+fn g_agent_session(w: &quark_supervisor::Worker) -> Option<&str> {
+    w.current.as_ref()?.agent_session.as_deref()
+}
+
+/// A worker whose own OpenCode server is gone (its screen still
+/// alive) is ended and recovered on the same session id; when the
+/// session is claimed by another server, recovery waits and the
+/// coordinator is told once, until the mark clears.
+#[tokio::test]
+async fn a_dead_opencode_server_is_recovered_and_a_live_elsewhere_session_is_held() {
+    use quark_harness::opencode::ServerState;
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let db = env.dir.path().join("opencode.db");
+    let probe = StdArc::new(StdMutex::new(ServerState::Present));
+    let known = ById::new();
+    async fn make_sup(
+        env: &Env,
+        known: &ById,
+        probe: &StdArc<StdMutex<ServerState>>,
+        db: &std::path::Path,
+    ) -> Supervisor {
+        let mut config = env.config();
+        config.opencode_db = Some(db.to_path_buf());
+        config.server_check_every = std::time::Duration::ZERO;
+        env.supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await
+            .with_conversations(StdArc::new(known.shared()))
+            .with_server_probe({
+                let probe = probe.clone();
+                StdArc::new(move |_| *probe.lock().unwrap())
+            })
+    }
+    let mut req = env.request("t1");
+    req.assignment.harness = "oc".into();
+    let sup = make_sup(&env, &known, &probe, &db).await;
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    let id = first.agent_session.clone().expect("a session id");
+    known.keep(&id);
+    let started_ms = first
+        .started_at
+        .expect("started")
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    // The session in the database, claimed by this worker's server.
+    {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, time_busy INTEGER, time_suspended INTEGER);",
+        )
+        .unwrap();
+        con.execute(
+            "INSERT INTO session_v2 VALUES (?1, '/w', ?2, NULL)",
+            rusqlite::params![id, started_ms + 1000],
+        )
+        .unwrap();
+        drop(con);
+    }
+    // One Present check records the baseline claim.
+    sup.tick().await.unwrap();
+    // The server is gone twice: only this screen is ended, the exit
+    // is recorded, and recovery resumes the same session.
+    *probe.lock().unwrap() = ServerState::Gone;
+    sup.tick().await.unwrap();
+    sup.tick().await.unwrap();
+    sup.tick().await.unwrap();
+    // The exit is recorded and recovery runs as a background job.
+    eventually("recovered after a dead server", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.id != first.id)
+    })
+    .await;
+    let new = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
+    assert_ne!(new.id, first.id);
+    assert_eq!(new.cause, Cause::Recover);
+    assert_eq!(new.agent_session.as_deref(), Some(id.as_str()));
+    assert!(sup.task(&p, &t).unwrap().1.health().is_none());
+    // The new generation's server is seen present once, then the
+    // session is claimed by another server and this server dies.
+    *probe.lock().unwrap() = ServerState::Present;
+    sup.tick().await.unwrap();
+    {
+        // A claim after the first Gone check can only be another
+        // server's: this worker's own claims all predate its death.
+        let foreign = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            + 60_000;
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute(
+            "UPDATE session_v2 SET time_busy = ?2, time_suspended = ?2 WHERE id = ?1",
+            rusqlite::params![id, foreign],
+        )
+        .unwrap();
+        drop(con);
+    }
+    *probe.lock().unwrap() = ServerState::Gone;
+    // Two Gone checks end this screen; recovery then holds.
+    sup.tick().await.unwrap();
+    sup.tick().await.unwrap();
+    sup.tick().await.unwrap();
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    assert!(w.current.as_ref().unwrap().exited.is_some());
+    assert_eq!(
+        w.health().map(|u| u.reason.as_str()),
+        Some(quark_supervisor::Supervisor::LIVE_REASON)
+    );
+    // A restart of quarkd forgets nothing: still held, told once.
+    let sup2 = make_sup(&env, &known, &probe, &db).await;
+    sup2.tick().await.unwrap();
+    let w = sup2.task(&p, &t).unwrap().1;
+    assert!(w.current.as_ref().unwrap().exited.is_some());
+    assert_eq!(
+        w.health().map(|u| u.reason.as_str()),
+        Some(quark_supervisor::Supervisor::LIVE_REASON)
+    );
+    // A message sent while held is not lost: it reaches the
+    // resumed worker after the hold ends.
+    sup2.steer(&p, &t, "check the hold").await.unwrap();
+    // The other server's run ends (mark clears): recovered, healthy.
+    {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute(
+            "UPDATE session_v2 SET time_suspended = NULL WHERE id = ?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+        drop(con);
+    }
+    eventually("recovered after the mark clears", async || {
+        sup2.tick().await.unwrap();
+        let w = sup2.task(&p, &t).unwrap().1;
+        w.current.as_ref().is_some_and(|g| g.exited.is_none())
+            && g_agent_session(&w) == Some(id.as_str())
+            && w.health().is_none()
+    })
+    .await;
+    let w = sup2.task(&p, &t).unwrap().1;
+    assert_eq!(
+        w.current.as_ref().unwrap().agent_session.as_deref(),
+        Some(id.as_str())
+    );
+    assert!(w.current.as_ref().unwrap().exited.is_none());
+    assert!(w.health().is_none());
+    eventually("the held message", async || {
+        sup2.tick().await.unwrap();
+        received(&env, "t1", &w.current.as_ref().unwrap().id)
+            .iter()
+            .any(|l| l.contains("check the hold"))
+    })
+    .await;
+}
+
+/// Death in the middle of a second turn, after quarkd restarted:
+/// the steer read proves the generation ran, the claim predates
+/// the first Gone, and recovery happens without a hold.
+#[tokio::test]
+async fn a_dead_server_after_a_restart_is_recovered_without_a_hold() {
+    use quark_harness::opencode::ServerState;
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let db = env.dir.path().join("opencode.db");
+    let probe = StdArc::new(StdMutex::new(ServerState::Present));
+    let known = ById::new();
+    async fn make_sup(
+        env: &Env,
+        known: &ById,
+        probe: &StdArc<StdMutex<ServerState>>,
+        db: &std::path::Path,
+    ) -> Supervisor {
+        let mut config = env.config();
+        config.opencode_db = Some(db.to_path_buf());
+        config.server_check_every = std::time::Duration::ZERO;
+        env.supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await
+            .with_conversations(StdArc::new(known.shared()))
+            .with_server_probe({
+                let probe = probe.clone();
+                StdArc::new(move |_| *probe.lock().unwrap())
+            })
+    }
+    let mut req = env.request("t1");
+    req.assignment.harness = "oc".into();
+    let sup = make_sup(&env, &known, &probe, &db).await;
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    let id = first.agent_session.clone().expect("a session id");
+    known.keep(&id);
+    // Second turn: a steer the worker reads (the fake agent reports
+    // `working`), so the generation is proven to have run.
+    sup.steer(&p, &t, "resume now").await.unwrap();
+    eventually("the steer read", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .steers
+            .iter()
+            .any(|s| s.read_at.is_some())
+    })
+    .await;
+    // The session's claim is this worker's own second turn.
+    {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, time_busy INTEGER, time_suspended INTEGER);",
+        )
+        .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        con.execute(
+            "INSERT INTO session_v2 VALUES (?1, '/w', ?2, ?2)",
+            rusqlite::params![id, now],
+        )
+        .unwrap();
+        drop(con);
+    }
+    *probe.lock().unwrap() = ServerState::Gone;
+    // quarkd restarts: a fresh supervisor, no watch, no baseline.
+    let sup2 = make_sup(&env, &known, &probe, &db).await;
+    sup2.tick().await.unwrap();
+    sup2.tick().await.unwrap();
+    sup2.tick().await.unwrap();
+    eventually("recovered after a restart", async || {
+        sup2.tick().await.unwrap();
+        let w = sup2.task(&p, &t).unwrap().1;
+        w.current
+            .as_ref()
+            .is_some_and(|g| g.id != first.id && g.exited.is_none())
+    })
+    .await;
+    let w = sup2.task(&p, &t).unwrap().1;
+    assert_eq!(
+        w.current.as_ref().unwrap().agent_session.as_deref(),
+        Some(id.as_str())
+    );
+    assert!(w.current.as_ref().unwrap().exited.is_none());
+    assert!(w.health().is_none());
+}
+
+/// A worker host whose server answer goes Present, then Gone
+/// twice, is ended and recovered with the real interval
+/// semantics: the background ask counts, and recovery asks the
+/// relay afresh.
+#[tokio::test]
+async fn a_host_server_gone_twice_is_ended_and_recovered() {
+    use quark_harness::opencode::{Claimed, ServerState};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct FakePlace {
+        dir: std::path::PathBuf,
+        calls: Arc<AtomicUsize>,
+        gone_after: usize,
+    }
+    #[async_trait::async_trait]
+    impl quark_supervisor::HostPlace for FakePlace {
+        fn state_dir(&self) -> std::path::PathBuf {
+            self.dir.clone()
+        }
+        fn worker_urls(&self) -> quark_supervisor::WorkerUrls {
+            quark_supervisor::WorkerUrls {
+                base: "http://127.0.0.1:1".into(),
+            }
+        }
+        async fn write_private(
+            &self,
+            path: &std::path::Path,
+            bytes: &[u8],
+        ) -> quark_core::Result<()> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, bytes).unwrap();
+            Ok(())
+        }
+        async fn read_from(
+            &self,
+            path: &std::path::Path,
+            offset: u64,
+        ) -> quark_core::Result<(u64, Vec<u8>)> {
+            let bytes = std::fs::read(path).unwrap_or_default();
+            let start = offset.min(bytes.len() as u64);
+            Ok((start, bytes[start as usize..].to_vec()))
+        }
+        async fn remove(&self, path: &std::path::Path) -> quark_core::Result<()> {
+            let _ = std::fs::remove_file(path);
+            Ok(())
+        }
+        async fn prepare(
+            &self,
+            _m: &quark_core::HarnessManifest,
+            _f: &std::path::Path,
+            _e: &std::collections::BTreeMap<String, String>,
+        ) -> quark_core::Result<Option<bool>> {
+            Ok(Some(true))
+        }
+        async fn opencode_server(
+            &self,
+            _pid: u32,
+            _session: &str,
+            _gone: Option<i64>,
+            _busy: Option<i64>,
+            _mark_only: bool,
+        ) -> quark_core::Result<Option<quark_supervisor::hosts::ServerAnswer>> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(quark_supervisor::hosts::ServerAnswer {
+                state: if n < self.gone_after {
+                    ServerState::Present
+                } else {
+                    ServerState::Gone
+                },
+                claimed: Claimed::NotLive,
+                claim_ms: None,
+                now_ms: Some(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as i64,
+                ),
+            }))
+        }
+    }
+    struct FakeHosts {
+        place: Arc<FakePlace>,
+    }
+    #[async_trait::async_trait]
+    impl quark_supervisor::WorkerHosts for FakeHosts {
+        async fn ready(
+            &self,
+            _h: &quark_core::HostId,
+        ) -> quark_core::Result<Arc<dyn quark_supervisor::HostPlace>> {
+            Ok(self.place.clone())
+        }
+        fn connected(
+            &self,
+            _h: &quark_core::HostId,
+        ) -> Option<Arc<dyn quark_supervisor::HostPlace>> {
+            Some(self.place.clone())
+        }
+        fn wake(&self, _h: &quark_core::HostId) {}
+    }
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let place = Arc::new(FakePlace {
+        dir: env.dir.path().join("host-state"),
+        calls: calls.clone(),
+        gone_after: 2,
+    });
+    let mut config = env.config();
+    config.server_check_every = std::time::Duration::from_millis(500);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(FakeHosts {
+            place: place.clone(),
+        }));
+    let mut req = env.request("t1");
+    req.assignment.harness = "oc".into();
+    req.assignment.host = Some(quark_core::HostId::from("h1"));
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    // Present, then Gone twice (each at least one interval apart).
+    let mut recovered = None;
+    for _ in 0..40 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        if let Some(g) = sup.task(&p, &t).unwrap().1.current.clone() {
+            if g.id != first.id {
+                recovered = Some(g);
+                break;
+            }
+        }
+    }
+    let new = recovered.expect("the host worker was not recovered");
+    assert_eq!(new.cause, Cause::Recover);
+    assert!(
+        calls.load(Ordering::SeqCst) >= 3,
+        "the host was asked only {} times",
+        calls.load(Ordering::SeqCst)
+    );
+}
+
+/// During the "cannot tell" hold the claim moves: this worker's
+/// server is gone, so that is another server. No second worker
+/// starts; when the mark clears, the worker is recovered.
+#[tokio::test]
+async fn a_moved_claim_during_the_hold_stays_held_until_the_mark_clears() {
+    use quark_harness::opencode::ServerState;
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let db = env.dir.path().join("opencode.db");
+    let probe = StdArc::new(StdMutex::new(ServerState::Present));
+    let known = ById::new();
+    async fn make_sup(
+        env: &Env,
+        known: &ById,
+        probe: &StdArc<StdMutex<ServerState>>,
+        db: &std::path::Path,
+    ) -> Supervisor {
+        let mut config = env.config();
+        config.opencode_db = Some(db.to_path_buf());
+        config.server_check_every = std::time::Duration::ZERO;
+        env.supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await
+            .with_conversations(StdArc::new(known.shared()))
+            .with_server_probe({
+                let probe = probe.clone();
+                StdArc::new(move |_| *probe.lock().unwrap())
+            })
+    }
+    let mut req = env.request("t1");
+    req.assignment.harness = "oc".into();
+    let sup = make_sup(&env, &known, &probe, &db).await;
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    let id = first.agent_session.clone().expect("a session id");
+    known.keep(&id);
+    let _now_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    };
+    // A steer the worker reads moves its last busy signal, so a
+    // claim 1 s past it (but before the first Gone) is "cannot
+    // tell", not this worker's own turn.
+    sup.steer(&p, &t, "resume now").await.unwrap();
+    eventually("the steer read", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .steers
+            .iter()
+            .any(|s| s.read_at.is_some())
+    })
+    .await;
+    let last_turn = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .last_turn_at
+        .expect("last turn")
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, time_busy INTEGER, time_suspended INTEGER);",
+        )
+        .unwrap();
+        con.execute(
+            "INSERT INTO session_v2 VALUES (?1, '/w', ?2, ?2)",
+            rusqlite::params![id, last_turn + 1000],
+        )
+        .unwrap();
+        drop(con);
+    }
+    sup.tick().await.unwrap();
+    *probe.lock().unwrap() = ServerState::Gone;
+    sup.tick().await.unwrap();
+    sup.tick().await.unwrap();
+    sup.tick().await.unwrap();
+    // Let the recovery job record the claim as its baseline
+    // before moving it, or it would capture the moved value.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // The hold has started; the claim moves (another server).
+    {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute(
+            "UPDATE session_v2 SET time_busy = time_busy + 1000 WHERE id = ?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+        drop(con);
+    }
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_eq!(
+        w.current.as_ref().unwrap().id,
+        first.id,
+        "a second worker started beside the live session"
+    );
+    assert!(w.current.as_ref().unwrap().exited.is_some());
+    // The mark clears: recovered on the same session.
+    {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute(
+            "UPDATE session_v2 SET time_suspended = NULL WHERE id = ?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+        drop(con);
+    }
+    eventually("recovered after the mark clears", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.id != first.id)
+    })
+    .await;
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_ne!(w.current.as_ref().unwrap().id, first.id);
+    assert_eq!(
+        w.current.as_ref().unwrap().agent_session.as_deref(),
+        Some(id.as_str())
+    );
+    assert!(w.health().is_none());
+}
+
+/// A claim that moves once and then stands still for longer than
+/// the hold is still another server: held, told once, and only
+/// the mark clearing recovers it.
+#[tokio::test]
+async fn a_moved_claim_that_stands_still_stays_held() {
+    use quark_harness::opencode::ServerState;
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let db = env.dir.path().join("opencode.db");
+    let probe = StdArc::new(StdMutex::new(ServerState::Present));
+    let known = ById::new();
+    let mut config = env.config();
+    config.opencode_db = Some(db.clone());
+    config.server_check_every = std::time::Duration::ZERO;
+    config.unknown_hold = std::time::Duration::from_millis(200);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(StdArc::new(known.shared()))
+        .with_server_probe({
+            let probe = probe.clone();
+            StdArc::new(move |_| *probe.lock().unwrap())
+        });
+    let mut req = env.request("t1");
+    req.assignment.harness = "oc".into();
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    let id = first.agent_session.clone().expect("a session id");
+    known.keep(&id);
+    sup.steer(&p, &t, "resume now").await.unwrap();
+    eventually("the steer read", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .steers
+            .iter()
+            .any(|s| s.read_at.is_some())
+    })
+    .await;
+    let last_turn = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .last_turn_at
+        .expect("last turn")
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, time_busy INTEGER, time_suspended INTEGER);",
+        )
+        .unwrap();
+        con.execute(
+            "INSERT INTO session_v2 VALUES (?1, '/w', ?2, ?2)",
+            rusqlite::params![id, last_turn + 1000],
+        )
+        .unwrap();
+        drop(con);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    *probe.lock().unwrap() = ServerState::Gone;
+    sup.tick().await.unwrap();
+    sup.tick().await.unwrap();
+    sup.tick().await.unwrap();
+    // Let the recovery job record the claim as its baseline
+    // before moving it, or it would capture the moved value.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // The claim moves once, by a little: still before the first
+    // Gone, so this is the "cannot tell" hold seeing the move.
+    {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute(
+            "UPDATE session_v2 SET time_busy = time_busy + 10 WHERE id = ?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+        drop(con);
+    }
+    // Stand still for longer than the hold: still held, told once.
+    for _ in 0..4 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_eq!(w.current.as_ref().unwrap().id, first.id);
+    assert_eq!(
+        w.health().map(|u| u.reason.as_str()),
+        Some(quark_supervisor::Supervisor::LIVE_REASON)
+    );
+    // The mark clears: recovered on the same session.
+    {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute(
+            "UPDATE session_v2 SET time_suspended = NULL WHERE id = ?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+        drop(con);
+    }
+    eventually("recovered after the mark clears", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.id != first.id)
+    })
+    .await;
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_eq!(
+        w.current.as_ref().unwrap().agent_session.as_deref(),
+        Some(id.as_str())
+    );
+    assert!(w.health().is_none());
+}
+
+/// An unmoved "cannot tell" reports nothing and recovers after
+/// the hold, as on main.
+#[tokio::test]
+async fn an_unmoved_cannot_tell_recovers_after_the_hold_without_a_report() {
+    use quark_harness::opencode::ServerState;
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let db = env.dir.path().join("opencode.db");
+    let probe = StdArc::new(StdMutex::new(ServerState::Present));
+    let known = ById::new();
+    let mut config = env.config();
+    config.opencode_db = Some(db.clone());
+    config.server_check_every = std::time::Duration::ZERO;
+    config.unknown_hold = std::time::Duration::from_millis(200);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(StdArc::new(known.shared()))
+        .with_server_probe({
+            let probe = probe.clone();
+            StdArc::new(move |_| *probe.lock().unwrap())
+        });
+    let mut req = env.request("t1");
+    req.assignment.harness = "oc".into();
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    let id = first.agent_session.clone().expect("a session id");
+    known.keep(&id);
+    sup.steer(&p, &t, "resume now").await.unwrap();
+    eventually("the steer read", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .steers
+            .iter()
+            .any(|s| s.read_at.is_some())
+    })
+    .await;
+    let last_turn = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .last_turn_at
+        .expect("last turn")
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, time_busy INTEGER, time_suspended INTEGER);",
+        )
+        .unwrap();
+        con.execute(
+            "INSERT INTO session_v2 VALUES (?1, '/w', ?2, ?2)",
+            rusqlite::params![id, last_turn + 1000],
+        )
+        .unwrap();
+        drop(con);
+    }
+    // Let the claim fall before the first Gone, so it is only
+    // "cannot tell", not another server's.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    *probe.lock().unwrap() = ServerState::Gone;
+    sup.tick().await.unwrap();
+    sup.tick().await.unwrap();
+    sup.tick().await.unwrap();
+    // Held, but not reported as live elsewhere.
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_eq!(w.current.as_ref().unwrap().id, first.id);
+    assert!(w.health().is_none());
+    // After the hold, recovered as on main.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    eventually("recovered after the hold", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.id != first.id)
+    })
+    .await;
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_ne!(w.current.as_ref().unwrap().id, first.id);
+    assert_eq!(
+        w.current.as_ref().unwrap().agent_session.as_deref(),
+        Some(id.as_str())
+    );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum HostMode {
+    /// Answer Present, then Gone, with a claimed decision.
+    Gone(quark_harness::opencode::Claimed),
+    /// Every question fails (relay down).
+    Fail,
+    /// Present, then Gone, then hang for half a minute.
+    HangAfterGone(quark_harness::opencode::Claimed),
+    /// Gone with a claim that moves on every question.
+    MoveClaim(quark_harness::opencode::Claimed),
+}
+
+/// A fake host whose answers are scripted by `mode`, counting
+/// every question it is asked.
+struct ScriptedPlace {
+    dir: std::path::PathBuf,
+    mode: Arc<std::sync::Mutex<HostMode>>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+#[async_trait::async_trait]
+impl quark_supervisor::HostPlace for ScriptedPlace {
+    fn state_dir(&self) -> std::path::PathBuf {
+        self.dir.clone()
+    }
+    fn worker_urls(&self) -> quark_supervisor::WorkerUrls {
+        quark_supervisor::WorkerUrls {
+            base: "http://127.0.0.1:1".into(),
+        }
+    }
+    async fn write_private(&self, path: &std::path::Path, bytes: &[u8]) -> quark_core::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, bytes).unwrap();
+        Ok(())
+    }
+    async fn read_from(
+        &self,
+        path: &std::path::Path,
+        offset: u64,
+    ) -> quark_core::Result<(u64, Vec<u8>)> {
+        let bytes = std::fs::read(path).unwrap_or_default();
+        let start = offset.min(bytes.len() as u64);
+        Ok((start, bytes[start as usize..].to_vec()))
+    }
+    async fn remove(&self, path: &std::path::Path) -> quark_core::Result<()> {
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+    async fn prepare(
+        &self,
+        _m: &quark_core::harness::HarnessManifest,
+        _f: &std::path::Path,
+        _e: &std::collections::BTreeMap<String, String>,
+    ) -> quark_core::Result<Option<bool>> {
+        Ok(Some(true))
+    }
+    async fn opencode_server(
+        &self,
+        _pid: u32,
+        _session: &str,
+        _gone: Option<i64>,
+        _busy: Option<i64>,
+        mark_only: bool,
+    ) -> quark_core::Result<Option<quark_supervisor::hosts::ServerAnswer>> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if *self.mode.lock().unwrap() == HostMode::Fail {
+            return Err(quark_core::CoreError::Backend("relay gone".into()));
+        }
+        // Only the fresh decision ask (pid 0) hangs: the
+        // background asks return Gone at once.
+        if matches!(*self.mode.lock().unwrap(), HostMode::HangAfterGone(_)) && _pid == 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let claimed = match *self.mode.lock().unwrap() {
+            HostMode::Gone(c) | HostMode::HangAfterGone(c) | HostMode::MoveClaim(c) => c,
+            HostMode::Fail => unreachable!(),
+        };
+        let state = if n == 0 && !mark_only {
+            quark_harness::opencode::ServerState::Present
+        } else {
+            quark_harness::opencode::ServerState::Gone
+        };
+        Ok(Some(quark_supervisor::hosts::ServerAnswer {
+            state,
+            claimed,
+            claim_ms: Some(match *self.mode.lock().unwrap() {
+                HostMode::MoveClaim(_) => 42 + 10 * n as i64,
+                _ => 42,
+            }),
+            now_ms: Some(now),
+        }))
+    }
+}
+struct ScriptedHosts {
+    place: Arc<ScriptedPlace>,
+}
+#[async_trait::async_trait]
+impl quark_supervisor::WorkerHosts for ScriptedHosts {
+    async fn ready(
+        &self,
+        _h: &quark_core::HostId,
+    ) -> quark_core::Result<Arc<dyn quark_supervisor::HostPlace>> {
+        Ok(self.place.clone())
+    }
+    fn connected(&self, _h: &quark_core::HostId) -> Option<Arc<dyn quark_supervisor::HostPlace>> {
+        Some(self.place.clone())
+    }
+    fn wake(&self, _h: &quark_core::HostId) {}
+}
+
+async fn scripted_sup(
+    env: &Env,
+    place: &Arc<ScriptedPlace>,
+    unknown_hold: std::time::Duration,
+) -> Supervisor {
+    let mut config = env.config();
+    config.server_check_every = std::time::Duration::from_millis(50);
+    config.unknown_hold = unknown_hold;
+    env.supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(ScriptedHosts {
+            place: place.clone(),
+        }))
+}
+
+async fn scripted_spawn(env: &Env, sup: &Supervisor) -> quark_supervisor::Generation {
+    let mut req = env.request("t1");
+    req.assignment.harness = "oc".into();
+    req.assignment.host = Some(quark_core::HostId::from("h1"));
+    sup.spawn(req).await.unwrap().current.unwrap()
+}
+
+/// A host that hangs right after it said Gone must not delay the
+/// supervision pass: the confirmed Gone is acted on from the
+/// background answer already in hand.
+#[tokio::test]
+async fn a_hanging_host_after_gone_does_not_delay_the_pass() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let mode = Arc::new(std::sync::Mutex::new(HostMode::HangAfterGone(
+        quark_harness::opencode::Claimed::Unknown,
+    )));
+    let place = Arc::new(ScriptedPlace {
+        dir: env.dir.path().join("host-state"),
+        mode: mode.clone(),
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let sup = scripted_sup(&env, &place, std::time::Duration::from_millis(200)).await;
+    let first = scripted_spawn(&env, &sup).await;
+    // Present, then Gone in the background. Every pass must
+    // return at once, even the one that acts on the Gone.
+    for _ in 0..10 {
+        tokio::time::timeout(std::time::Duration::from_secs(3), sup.tick())
+            .await
+            .expect("pass waited on the hanging host")
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        if place.calls.load(std::sync::atomic::Ordering::SeqCst) >= 3 {
+            break;
+        }
+    }
+    eventually("exit recorded", async || {
+        tokio::time::timeout(std::time::Duration::from_secs(3), sup.tick())
+            .await
+            .expect("pass waited on the hanging host")
+            .unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some() && g.id == first.id)
+    })
+    .await;
+}
+
+/// Held as live on a host, then a new supervisor on the same log:
+/// still held (the proof is in the event log), and recovered
+/// when the relay next says not live.
+#[tokio::test]
+async fn a_host_worker_held_as_live_stays_held_over_a_restart() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let mode = Arc::new(std::sync::Mutex::new(HostMode::Gone(
+        quark_harness::opencode::Claimed::Live,
+    )));
+    let place = Arc::new(ScriptedPlace {
+        dir: env.dir.path().join("host-state"),
+        mode: mode.clone(),
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let sup = scripted_sup(&env, &place, std::time::Duration::from_secs(60)).await;
+    let first = scripted_spawn(&env, &sup).await;
+    // Present, then Gone twice: the screen ends and recovery holds.
+    for _ in 0..20 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        if sup
+            .task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .unwrap()
+            .exited
+            .is_some()
+        {
+            break;
+        }
+    }
+    let w = sup.task(&p, &t).unwrap().1;
+    assert!(w.current.as_ref().unwrap().exited.is_some());
+    assert_eq!(
+        w.health().map(|u| u.reason.as_str()),
+        Some(quark_supervisor::Supervisor::LIVE_REASON)
+    );
+    // Restart: still held, from the event log alone.
+    let sup2 = scripted_sup(&env, &place, std::time::Duration::from_secs(60)).await;
+    sup2.tick().await.unwrap();
+    let w = sup2.task(&p, &t).unwrap().1;
+    assert_eq!(w.current.as_ref().unwrap().id, first.id);
+    assert!(w.current.as_ref().unwrap().exited.is_some());
+    // The other server ends: the relay says not live, recovered.
+    *mode.lock().unwrap() = HostMode::Gone(quark_harness::opencode::Claimed::NotLive);
+    for _ in 0..10 {
+        sup2.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        if !sup2
+            .task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .unwrap()
+            .exited
+            .is_some()
+        {
+            break;
+        }
+    }
+    let w = sup2.task(&p, &t).unwrap().1;
+    assert_ne!(w.current.as_ref().unwrap().id, first.id);
+    assert!(w.health().is_none());
+}
+
+/// Held as live on a host, then the relay fails: still held, and
+/// asked at most once per interval, also after a restart.
+#[tokio::test]
+async fn a_host_worker_held_as_live_stays_held_when_the_relay_fails() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let mode = Arc::new(std::sync::Mutex::new(HostMode::Gone(
+        quark_harness::opencode::Claimed::Live,
+    )));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let place = Arc::new(ScriptedPlace {
+        dir: env.dir.path().join("host-state"),
+        mode: mode.clone(),
+        calls: calls.clone(),
+    });
+    let sup = scripted_sup(&env, &place, std::time::Duration::from_secs(60)).await;
+    let first = scripted_spawn(&env, &sup).await;
+    for _ in 0..20 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        if sup
+            .task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .unwrap()
+            .exited
+            .is_some()
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .health()
+            .map(|u| u.reason.as_str()),
+        Some(quark_supervisor::Supervisor::LIVE_REASON)
+    );
+    *mode.lock().unwrap() = HostMode::Fail;
+    // Let any ask already in flight land before counting.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+    // Several passes inside one interval: at most one new question.
+    for _ in 0..3 {
+        sup.tick().await.unwrap();
+    }
+    assert!(
+        calls.load(std::sync::atomic::Ordering::SeqCst) <= before + 1,
+        "more than one question in an interval"
+    );
+    // Restart: one fresh question, it fails, still held.
+    let sup2 = scripted_sup(&env, &place, std::time::Duration::from_secs(60)).await;
+    sup2.tick().await.unwrap();
+    let after = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        (before + 1..=before + 2).contains(&after),
+        "expected one fresh question after a restart, got {before} -> {after}"
+    );
+    let w = sup2.task(&p, &t).unwrap().1;
+    assert_eq!(w.current.as_ref().unwrap().id, first.id);
+    assert!(w.current.as_ref().unwrap().exited.is_some());
+}
+
+/// A takeover between the last Present and the first Gone on a
+/// host is held, not recovered at once.
+#[tokio::test]
+async fn a_host_takeover_between_present_and_gone_is_held() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let mode = Arc::new(std::sync::Mutex::new(HostMode::Gone(
+        quark_harness::opencode::Claimed::Unknown,
+    )));
+    let place = Arc::new(ScriptedPlace {
+        dir: env.dir.path().join("host-state"),
+        mode: mode.clone(),
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let sup = scripted_sup(&env, &place, std::time::Duration::from_millis(200)).await;
+    let first = scripted_spawn(&env, &sup).await;
+    for _ in 0..20 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        if sup
+            .task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .unwrap()
+            .exited
+            .is_some()
+        {
+            break;
+        }
+    }
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_eq!(w.current.as_ref().unwrap().id, first.id);
+    assert!(w.current.as_ref().unwrap().exited.is_some());
+    // Not reported as live (only "cannot tell"), and not recovered.
+    assert!(w.health().is_none());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    eventually("recovered after the hold", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.id != first.id)
+    })
+    .await;
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_ne!(w.current.as_ref().unwrap().id, first.id);
+}
+
+/// Proven live on a host that always answers `Live`: held for
+/// several holds, told once; then "mark cleared" recovers it.
+#[tokio::test]
+async fn a_host_worker_that_always_answers_live_stays_held_for_several_holds() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let mode = Arc::new(std::sync::Mutex::new(HostMode::Gone(
+        quark_harness::opencode::Claimed::Live,
+    )));
+    let place = Arc::new(ScriptedPlace {
+        dir: env.dir.path().join("host-state"),
+        mode: mode.clone(),
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let mut config = env.config();
+    config.server_check_every = std::time::Duration::from_millis(500);
+    config.unknown_hold = std::time::Duration::from_millis(200);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(ScriptedHosts {
+            place: place.clone(),
+        }));
+    let mut req = env.request("t1");
+    req.assignment.harness = "oc".into();
+    req.assignment.host = Some(quark_core::HostId::from("h1"));
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    for _ in 0..40 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        if sup
+            .task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .unwrap()
+            .exited
+            .is_some()
+        {
+            break;
+        }
+    }
+    assert!(sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .exited
+        .is_some());
+    // Several holds pass with `Live` every time: still held.
+    for _ in 0..10 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_eq!(w.current.as_ref().unwrap().id, first.id);
+    assert_eq!(
+        w.health().map(|u| u.reason.as_str()),
+        Some(quark_supervisor::Supervisor::LIVE_REASON)
+    );
+    *mode.lock().unwrap() = HostMode::Gone(quark_harness::opencode::Claimed::NotLive);
+    for _ in 0..20 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        if !sup
+            .task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .unwrap()
+            .exited
+            .is_some()
+        {
+            break;
+        }
+    }
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_ne!(w.current.as_ref().unwrap().id, first.id);
+    assert!(w.health().is_none());
+}
+
+/// Proven live locally, then the database becomes unreadable for
+/// longer than the hold: still held, and recovered when the mark
+/// clears again.
+#[tokio::test]
+async fn a_proven_local_worker_stays_held_when_the_database_is_unreadable() {
+    use quark_harness::opencode::ServerState;
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let db = env.dir.path().join("opencode.db");
+    let probe = StdArc::new(StdMutex::new(ServerState::Present));
+    let known = ById::new();
+    let mut config = env.config();
+    config.opencode_db = Some(db.clone());
+    config.server_check_every = std::time::Duration::ZERO;
+    config.unknown_hold = std::time::Duration::from_millis(200);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(StdArc::new(known.shared()))
+        .with_server_probe({
+            let probe = probe.clone();
+            StdArc::new(move |_| *probe.lock().unwrap())
+        });
+    let mut req = env.request("t1");
+    req.assignment.harness = "oc".into();
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    let id = first.agent_session.clone().expect("a session id");
+    known.keep(&id);
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    };
+    {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, time_busy INTEGER, time_suspended INTEGER);",
+        )
+        .unwrap();
+        con.execute(
+            "INSERT INTO session_v2 VALUES (?1, '/w', ?2, ?2)",
+            rusqlite::params![id, now() + 60_000],
+        )
+        .unwrap();
+        drop(con);
+    }
+    sup.tick().await.unwrap(); // Present, so a later Gone counts.
+    *probe.lock().unwrap() = ServerState::Gone;
+    sup.tick().await.unwrap();
+    sup.tick().await.unwrap();
+    eventually("reported live elsewhere", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .health()
+            .is_some_and(|u| u.reason == quark_supervisor::Supervisor::LIVE_REASON)
+    })
+    .await;
+    // The database becomes unreadable for longer than the hold.
+    let good = std::fs::read(&db).unwrap();
+    std::fs::write(&db, b"not a database").unwrap();
+    for _ in 0..4 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id,
+        "released on an unreadable database"
+    );
+    // Readable again, mark cleared: recovered.
+    std::fs::write(&db, &good).unwrap();
+    {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute(
+            "UPDATE session_v2 SET time_suspended = NULL WHERE id = ?1",
+            rusqlite::params![id],
+        )
+        .unwrap();
+    }
+    eventually("recovered when the mark clears", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.id != first.id)
+    })
+    .await;
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_ne!(w.current.as_ref().unwrap().id, first.id);
+    assert!(w.health().is_none());
+}
+
+/// A fake host that answers through the real shared decision,
+/// holding a claim and a mark in a small database. Three cases
+/// with an 800 ms interval and a claim 400 ms after the last
+/// Present (before the first Gone):
+/// (a) that claim stands still: held during the hold, never
+///     reported as live, recovered after it;
+/// (b) that claim, then it moves once during the hold: reported
+///     as live once, held longer than the hold, recovered when
+///     the mark clears;
+/// (c) a claim after the first Gone: `Live`, reported exactly
+///     once, held, recovered when the mark clears.
+#[tokio::test]
+async fn a_host_decided_by_the_real_claim_function() {
+    struct DbPlace {
+        dir: std::path::PathBuf,
+        state: Arc<std::sync::Mutex<(i64, Option<i64>)>>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        last_now: Arc<std::sync::Mutex<i64>>,
+        last_claimed: Arc<std::sync::Mutex<quark_harness::opencode::Claimed>>,
+    }
+    #[async_trait::async_trait]
+    impl quark_supervisor::HostPlace for DbPlace {
+        fn state_dir(&self) -> std::path::PathBuf {
+            self.dir.clone()
+        }
+        fn worker_urls(&self) -> quark_supervisor::WorkerUrls {
+            quark_supervisor::WorkerUrls {
+                base: "http://127.0.0.1:1".into(),
+            }
+        }
+        async fn write_private(
+            &self,
+            path: &std::path::Path,
+            bytes: &[u8],
+        ) -> quark_core::Result<()> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, bytes).unwrap();
+            Ok(())
+        }
+        async fn read_from(
+            &self,
+            path: &std::path::Path,
+            offset: u64,
+        ) -> quark_core::Result<(u64, Vec<u8>)> {
+            let bytes = std::fs::read(path).unwrap_or_default();
+            let start = offset.min(bytes.len() as u64);
+            Ok((start, bytes[start as usize..].to_vec()))
+        }
+        async fn remove(&self, path: &std::path::Path) -> quark_core::Result<()> {
+            let _ = std::fs::remove_file(path);
+            Ok(())
+        }
+        async fn prepare(
+            &self,
+            _m: &quark_core::harness::HarnessManifest,
+            _f: &std::path::Path,
+            _e: &std::collections::BTreeMap<String, String>,
+        ) -> quark_core::Result<Option<bool>> {
+            Ok(Some(true))
+        }
+        async fn opencode_server(
+            &self,
+            _pid: u32,
+            session: &str,
+            gone: Option<i64>,
+            last_present: Option<i64>,
+            mark_only: bool,
+        ) -> quark_core::Result<Option<quark_supervisor::hosts::ServerAnswer>> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64;
+            *self.last_now.lock().unwrap() = now;
+            let db = self.dir.join("opencode.db");
+            let (claim, suspended) = *self.state.lock().unwrap();
+            {
+                let con = rusqlite::Connection::open(&db).unwrap();
+                con.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS session_v2 (id TEXT PRIMARY KEY, directory TEXT, time_busy INTEGER, time_suspended INTEGER);",
+                )
+                .unwrap();
+                con.execute(
+                    "INSERT OR REPLACE INTO session_v2 VALUES (?1, '/w', ?2, ?3)",
+                    rusqlite::params![session, claim, suspended],
+                )
+                .unwrap();
+            }
+            let claimed = if mark_only {
+                quark_harness::opencode::claimed_by_mark(&db, session)
+            } else {
+                quark_harness::opencode::claimed(&db, session, gone, last_present).0
+            };
+            *self.last_claimed.lock().unwrap() = claimed;
+            Ok(Some(quark_supervisor::hosts::ServerAnswer {
+                state: if n == 0 {
+                    quark_harness::opencode::ServerState::Present
+                } else {
+                    quark_harness::opencode::ServerState::Gone
+                },
+                claimed,
+                claim_ms: Some(claim),
+                now_ms: Some(now),
+            }))
+        }
+    }
+    struct DbHosts {
+        place: Arc<DbPlace>,
+    }
+    #[async_trait::async_trait]
+    impl quark_supervisor::WorkerHosts for DbHosts {
+        async fn ready(
+            &self,
+            _h: &quark_core::HostId,
+        ) -> quark_core::Result<Arc<dyn quark_supervisor::HostPlace>> {
+            Ok(self.place.clone())
+        }
+        fn connected(
+            &self,
+            _h: &quark_core::HostId,
+        ) -> Option<Arc<dyn quark_supervisor::HostPlace>> {
+            Some(self.place.clone())
+        }
+        fn wake(&self, _h: &quark_core::HostId) {}
+    }
+    async fn spawn_case(
+        env: &Env,
+        place: &Arc<DbPlace>,
+    ) -> (
+        Supervisor,
+        quark_core::ProjectId,
+        quark_core::TaskId,
+        quark_supervisor::Generation,
+    ) {
+        let mut config = env.config();
+        config.server_check_every = std::time::Duration::from_millis(800);
+        config.unknown_hold = std::time::Duration::from_millis(200);
+        let sup = env
+            .supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await
+            .with_hosts(Arc::new(DbHosts {
+                place: place.clone(),
+            }));
+        let mut req = env.request("t1");
+        req.assignment.harness = "oc".into();
+        req.assignment.host = Some(quark_core::HostId::from("h1"));
+        let first = sup.spawn(req).await.unwrap().current.unwrap();
+        (sup, ProjectId::from("p"), TaskId::from("t1"), first)
+    }
+    async fn wait_exited(sup: &Supervisor, p: &ProjectId, t: &TaskId) {
+        for _ in 0..30 {
+            sup.tick().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if sup
+                .task(p, t)
+                .unwrap()
+                .1
+                .current
+                .as_ref()
+                .unwrap()
+                .exited
+                .is_some()
+            {
+                break;
+            }
+        }
+    }
+    async fn wait_recovered(sup: &Supervisor, p: &ProjectId, t: &TaskId, first_id: &str) {
+        for _ in 0..30 {
+            sup.tick().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if sup.task(p, t).unwrap().1.current.as_ref().unwrap().id != first_id {
+                break;
+            }
+        }
+    }
+    async fn unhealthy_count(env: &Env, p: &ProjectId, t: &TaskId) -> usize {
+        quark_eventlog::SqliteEventLog::open(env.log_path())
+            .unwrap()
+            .of_task(p.as_str(), t.as_str(), "supervisor.unhealthy")
+            .await
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e.payload
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|r| r.contains("live in another OpenCode server"))
+            })
+            .count()
+    }
+
+    // (a) Claim 400 ms after the last Present, stands still.
+    {
+        let env = Env::new();
+        let state = Arc::new(std::sync::Mutex::new((0i64, Some(0i64))));
+        let place = Arc::new(DbPlace {
+            dir: env.dir.path().join("host-state"),
+            state: state.clone(),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            last_now: Arc::new(std::sync::Mutex::new(0)),
+            last_claimed: Arc::new(std::sync::Mutex::new(
+                quark_harness::opencode::Claimed::Unknown,
+            )),
+        });
+        let (sup, p, t, first) = spawn_case(&env, &place).await;
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let present_at = *place.last_now.lock().unwrap();
+        assert_ne!(present_at, 0);
+        *state.lock().unwrap() = (present_at + 400, Some(present_at + 400));
+        wait_exited(&sup, &p, &t).await;
+        assert_eq!(
+            *place.last_claimed.lock().unwrap(),
+            quark_harness::opencode::Claimed::Unknown,
+            "the gap claim must be Unknown, not Live"
+        );
+        assert!(sup.task(&p, &t).unwrap().1.health().is_none());
+        assert_eq!(unhealthy_count(&env, &p, &t).await, 0);
+        // Recovered after the hold, never reported.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        wait_recovered(&sup, &p, &t, &first.id).await;
+        assert_ne!(
+            sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+            first.id
+        );
+    }
+    // (b) Same claim, then it moves once during the hold.
+    {
+        let env = Env::new();
+        let state = Arc::new(std::sync::Mutex::new((0i64, Some(0i64))));
+        let place = Arc::new(DbPlace {
+            dir: env.dir.path().join("host-state"),
+            state: state.clone(),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            last_now: Arc::new(std::sync::Mutex::new(0)),
+            last_claimed: Arc::new(std::sync::Mutex::new(
+                quark_harness::opencode::Claimed::Unknown,
+            )),
+        });
+        let (sup, p, t, first) = spawn_case(&env, &place).await;
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let present_at = *place.last_now.lock().unwrap();
+        *state.lock().unwrap() = (present_at + 400, Some(present_at + 400));
+        wait_exited(&sup, &p, &t).await;
+        assert_eq!(
+            *place.last_claimed.lock().unwrap(),
+            quark_harness::opencode::Claimed::Unknown
+        );
+        *state.lock().unwrap() = (present_at + 410, Some(present_at + 410));
+        // Held longer than the hold, reported once. Wait past one
+        // ask interval so the move is seen by a fresh question.
+        for _ in 0..12 {
+            sup.tick().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let w = sup.task(&p, &t).unwrap().1;
+        assert_eq!(w.current.as_ref().unwrap().id, first.id);
+        assert_eq!(
+            w.health().map(|u| u.reason.as_str()),
+            Some(quark_supervisor::Supervisor::LIVE_REASON)
+        );
+        assert_eq!(unhealthy_count(&env, &p, &t).await, 1);
+        // Mark clears: recovered.
+        *state.lock().unwrap() = (present_at + 410, None);
+        wait_recovered(&sup, &p, &t, &first.id).await;
+        assert_ne!(
+            sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+            first.id
+        );
+    }
+    // (c) Claim after the first Gone: Live, reported exactly once.
+    {
+        let env = Env::new();
+        let state = Arc::new(std::sync::Mutex::new((0i64, Some(0i64))));
+        let place = Arc::new(DbPlace {
+            dir: env.dir.path().join("host-state"),
+            state: state.clone(),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            last_now: Arc::new(std::sync::Mutex::new(0)),
+            last_claimed: Arc::new(std::sync::Mutex::new(
+                quark_harness::opencode::Claimed::Unknown,
+            )),
+        });
+        let (sup, p, t, first) = spawn_case(&env, &place).await;
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // Wait for the first Gone answer, then move the claim past it.
+        for _ in 0..20 {
+            sup.tick().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if *place.last_now.lock().unwrap() > 0
+                && *place.last_claimed.lock().unwrap() != quark_harness::opencode::Claimed::Unknown
+            {
+                break;
+            }
+        }
+        let gone_at = *place.last_now.lock().unwrap();
+        *state.lock().unwrap() = (gone_at + 1000, Some(gone_at + 1000));
+        wait_exited(&sup, &p, &t).await;
+        assert_eq!(
+            *place.last_claimed.lock().unwrap(),
+            quark_harness::opencode::Claimed::Live
+        );
+        for _ in 0..5 {
+            sup.tick().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+            first.id
+        );
+        assert_eq!(unhealthy_count(&env, &p, &t).await, 1);
+        *state.lock().unwrap() = (gone_at + 1000, None);
+        wait_recovered(&sup, &p, &t, &first.id).await;
+        assert_ne!(
+            sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+            first.id
+        );
+    }
+}
+
 /// A session that is gone starts a new conversation, under a new id.
 #[tokio::test]
 async fn a_gone_session_starts_fresh_instead_of_creating_it() {
@@ -880,7 +2501,7 @@ async fn crashing_worker_is_recovered_then_failed() {
     eventually("one recovery", async || {
         sup.tick().await.unwrap();
         let w = sup.task(&p, &t).unwrap().1;
-        w.recoveries == 1 && w.current.unwrap().exited.is_none()
+        w.recoveries == 1 && w.current.as_ref().unwrap().exited.is_none()
     })
     .await;
     let first = sup.task(&p, &t).unwrap().1.current.unwrap();
@@ -947,7 +2568,7 @@ async fn the_same_screen_twice_stops_recovering() {
     eventually("one recovery", async || {
         sup.tick().await.unwrap();
         let w = sup.task(&p, &t).unwrap().1;
-        w.recoveries == 1 && w.current.unwrap().exited.is_none()
+        w.recoveries == 1 && w.current.as_ref().unwrap().exited.is_none()
     })
     .await;
 
@@ -5238,7 +6859,7 @@ async fn a_worker_waiting_in_review_is_parked_then_woken_by_a_message() {
     let w = sup.task(&p, &t).unwrap().1;
     assert_eq!(w.current.as_ref().unwrap().id, first.id);
     assert!(
-        w.current.unwrap().exited.is_some(),
+        w.current.as_ref().unwrap().exited.is_some(),
         "its session was stopped"
     );
 
@@ -6322,7 +7943,10 @@ async fn a_parked_worker_whose_host_lost_its_worktree_wakes_in_it_restored() {
     }
     let (record, w) = sup.task(&p, &t).unwrap();
     assert_eq!(record.state, TaskState::InReview);
-    assert!(w.current.unwrap().exited.is_none(), "still running");
+    assert!(
+        w.current.as_ref().unwrap().exited.is_none(),
+        "still running"
+    );
 }
 
 #[tokio::test]
@@ -6613,12 +8237,15 @@ async fn a_worker_on_a_sleeping_host_is_cancelled_at_once_and_stopped_when_it_wa
     sup.tick().await.unwrap();
     let (record, w) = sup.task(&p, &t).unwrap();
     assert_eq!(record.state, TaskState::Cancelled);
-    assert!(w.current.unwrap().exited.is_none(), "not stopped yet");
+    assert!(
+        w.current.as_ref().unwrap().exited.is_none(),
+        "not stopped yet"
+    );
 
     host.set(true, true);
     sup.tick().await.unwrap();
     let w = sup.task(&p, &t).unwrap().1;
-    assert!(w.current.unwrap().exited.is_some());
+    assert!(w.current.as_ref().unwrap().exited.is_some());
     assert!(w.worktree.unwrap().path.exists(), "its worktree is kept");
     assert!(host.pty.list().await.unwrap().is_empty());
 }
@@ -7712,4 +9339,612 @@ async fn a_worker_exit_with_an_open_form_in_review_closes_it_and_stays_in_review
     })
     .await;
     assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::InReview);
+}
+
+struct RecordingHostSettle(Arc<std::sync::Mutex<Vec<String>>>);
+
+#[async_trait::async_trait]
+impl quark_supervisor::HostOpencodeSettle for RecordingHostSettle {
+    async fn settle(
+        &self,
+        _host: &quark_core::HostId,
+        session: &str,
+        _deadline: Option<std::time::SystemTime>,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> quark_supervisor::opencode_settle::SettleOutcome {
+        self.0.lock().unwrap().push(session.to_string());
+        quark_supervisor::opencode_settle::SettleOutcome::Settled
+    }
+}
+
+/// A done host worker with no relay answer yet: the exit is
+/// "cannot tell", so the settle waits out the hold, then runs.
+/// No new worker is started.
+#[tokio::test]
+async fn a_done_host_worker_with_no_answer_yet_is_settled_after_the_hold() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let mode = Arc::new(std::sync::Mutex::new(HostMode::Gone(
+        quark_harness::opencode::Claimed::Unknown,
+    )));
+    let place = Arc::new(ScriptedPlace {
+        dir: env.dir.path().join("host-state"),
+        mode,
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let host_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut config = env.config();
+    config.server_check_every = std::time::Duration::from_millis(50);
+    config.unknown_hold = std::time::Duration::from_millis(200);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(ScriptedHosts {
+            place: place.clone(),
+        }))
+        .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
+    let first = scripted_spawn(&env, &sup).await;
+    sup.steer(&p, &t, "finish").await.unwrap();
+    // No answer was ever asked for: held, not settled at once.
+    let seen_held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let seen_held = seen_held.clone();
+        eventually("done", async || {
+            sup.tick().await.unwrap();
+            let done = sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::Done
+                && sup
+                    .task(&p, &t)
+                    .unwrap()
+                    .1
+                    .current
+                    .as_ref()
+                    .is_some_and(|g| g.exited.is_some());
+            if done && host_calls.lock().unwrap().is_empty() {
+                seen_held.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            done
+        })
+        .await;
+    }
+    assert!(
+        seen_held.load(std::sync::atomic::Ordering::SeqCst),
+        "settled before the hold ran out: calls={:?}",
+        host_calls.lock().unwrap()
+    );
+    eventually("settled after the hold", async || {
+        sup.tick().await.unwrap();
+        !host_calls.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+    assert_eq!(
+        sup.task(&p, &t).unwrap().0.state,
+        quark_systems::TaskState::Done
+    );
+}
+
+/// A host session proven live in review: the mark is re-asked
+/// every interval, not settled, until it clears.
+#[tokio::test]
+async fn a_proven_live_host_session_in_review_is_settled_only_when_the_mark_clears() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let mode = Arc::new(std::sync::Mutex::new(HostMode::Gone(
+        quark_harness::opencode::Claimed::Live,
+    )));
+    let place = Arc::new(ScriptedPlace {
+        dir: env.dir.path().join("host-state"),
+        mode: mode.clone(),
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let host_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sup = scripted_sup(&env, &place, std::time::Duration::from_millis(200))
+        .await
+        .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
+    let first = scripted_spawn(&env, &sup).await;
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
+    })
+    .await;
+    eventually("reported live elsewhere", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .health()
+            .is_some_and(|u| u.reason == quark_supervisor::Supervisor::LIVE_REASON)
+    })
+    .await;
+    for _ in 0..6 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        host_calls.lock().unwrap().is_empty(),
+        "settled while proven live"
+    );
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+    *mode.lock().unwrap() = HostMode::Gone(quark_harness::opencode::Claimed::NotLive);
+    eventually("settled when the mark clears", async || {
+        sup.tick().await.unwrap();
+        !host_calls.lock().unwrap().is_empty()
+    })
+    .await;
+}
+
+/// Proven live in review on a host, across a restart of quarkd:
+/// the new supervisor holds the session at start (its watches are
+/// empty), settles it when the mark clears, and starts no worker.
+#[tokio::test]
+async fn a_proven_live_host_session_in_review_survives_a_restart() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let mode = Arc::new(std::sync::Mutex::new(HostMode::Gone(
+        quark_harness::opencode::Claimed::Live,
+    )));
+    let place = Arc::new(ScriptedPlace {
+        dir: env.dir.path().join("host-state"),
+        mode: mode.clone(),
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let host_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let first = {
+        let sup = scripted_sup(&env, &place, std::time::Duration::from_millis(200))
+            .await
+            .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
+        let first = scripted_spawn(&env, &sup).await;
+        sup.steer(&p, &t, "ship it").await.unwrap();
+        eventually("review", async || {
+            sup.tick().await.unwrap();
+            sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
+        })
+        .await;
+        eventually("reported live elsewhere", async || {
+            sup.tick().await.unwrap();
+            sup.task(&p, &t)
+                .unwrap()
+                .1
+                .health()
+                .is_some_and(|u| u.reason == quark_supervisor::Supervisor::LIVE_REASON)
+                && sup
+                    .task(&p, &t)
+                    .unwrap()
+                    .1
+                    .current
+                    .as_ref()
+                    .is_some_and(|g| g.exited.is_some())
+        })
+        .await;
+        assert!(
+            host_calls.lock().unwrap().is_empty(),
+            "settled during the hold"
+        );
+        first
+    };
+    // A fresh supervisor on the same log, as at quarkd start.
+    let sup = scripted_sup(&env, &place, std::time::Duration::from_millis(200))
+        .await
+        .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
+    sup.recover().await.unwrap();
+    for _ in 0..6 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        host_calls.lock().unwrap().is_empty(),
+        "settled after the restart while the mark is set"
+    );
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id,
+        "a new worker was started after the restart"
+    );
+    *mode.lock().unwrap() = HostMode::Gone(quark_harness::opencode::Claimed::NotLive);
+    eventually("settled when the mark clears", async || {
+        sup.tick().await.unwrap();
+        !host_calls.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+}
+
+/// How many times the coordinator was told a session is live in
+/// another OpenCode server.
+async fn live_unhealthy_count(env: &Env, t: &TaskId) -> usize {
+    env.log()
+        .read(quark_core::Seq::ZERO, 1000)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            e.kind.as_str() == "supervisor.unhealthy"
+                && e.task.as_ref().is_some_and(|id| id == t)
+                && e.payload
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|r| r == quark_supervisor::Supervisor::LIVE_REASON)
+        })
+        .count()
+}
+
+/// A host session that turns out live only during the hold: the
+/// stored `Live` answer must be recorded, so the mark-only
+/// question takes over and the session is settled once the mark
+/// clears — not held for good past `unknown_hold`.
+#[tokio::test]
+async fn a_host_session_live_only_during_the_hold_is_asked_again() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let mode = Arc::new(std::sync::Mutex::new(HostMode::Gone(
+        quark_harness::opencode::Claimed::Unknown,
+    )));
+    let place = Arc::new(ScriptedPlace {
+        dir: env.dir.path().join("host-state"),
+        mode: mode.clone(),
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let host_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sup = scripted_sup(&env, &place, std::time::Duration::from_millis(200))
+        .await
+        .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
+    let first = scripted_spawn(&env, &sup).await;
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
+    })
+    .await;
+    for _ in 0..40 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        if sup
+            .task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some())
+        {
+            break;
+        }
+    }
+    assert!(
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some()),
+        "exit never recorded"
+    );
+    // The answer in hand is "cannot tell"; the next one says live.
+    *mode.lock().unwrap() = HostMode::Gone(quark_harness::opencode::Claimed::Live);
+    eventually("reported live elsewhere", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .health()
+            .is_some_and(|u| u.reason == quark_supervisor::Supervisor::LIVE_REASON)
+    })
+    .await;
+    assert_eq!(live_unhealthy_count(&env, &t).await, 1);
+    // Well past `unknown_hold` (200 ms), with the mark still set:
+    // not settled, still told only once, no new worker.
+    for _ in 0..10 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        host_calls.lock().unwrap().is_empty(),
+        "settled while the mark is set: {:?}",
+        host_calls.lock().unwrap()
+    );
+    assert_eq!(live_unhealthy_count(&env, &t).await, 1);
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id,
+        "a new worker was started"
+    );
+    *mode.lock().unwrap() = HostMode::Gone(quark_harness::opencode::Claimed::NotLive);
+    eventually("settled when the mark clears", async || {
+        sup.tick().await.unwrap();
+        !host_calls.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+    assert_eq!(live_unhealthy_count(&env, &t).await, 1);
+}
+
+/// The same, for a cancelled task: the hold is decided by the
+/// pass, not by recovery.
+#[tokio::test]
+async fn a_cancelled_host_session_live_only_during_the_hold_is_asked_again() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let mode = Arc::new(std::sync::Mutex::new(HostMode::Gone(
+        quark_harness::opencode::Claimed::Unknown,
+    )));
+    let place = Arc::new(ScriptedPlace {
+        dir: env.dir.path().join("host-state"),
+        mode: mode.clone(),
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let host_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sup = scripted_sup(&env, &place, std::time::Duration::from_millis(200))
+        .await
+        .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
+    let first = scripted_spawn(&env, &sup).await;
+    sup.cancel(&p, &t).await.unwrap();
+    assert!(
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some()),
+        "exit never recorded"
+    );
+    assert!(
+        host_calls.lock().unwrap().is_empty(),
+        "settled at cancel, before the hold"
+    );
+    *mode.lock().unwrap() = HostMode::Gone(quark_harness::opencode::Claimed::Live);
+    eventually("reported live elsewhere", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .health()
+            .is_some_and(|u| u.reason == quark_supervisor::Supervisor::LIVE_REASON)
+    })
+    .await;
+    assert_eq!(live_unhealthy_count(&env, &t).await, 1);
+    for _ in 0..10 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        host_calls.lock().unwrap().is_empty(),
+        "settled while the mark is set: {:?}",
+        host_calls.lock().unwrap()
+    );
+    assert_eq!(live_unhealthy_count(&env, &t).await, 1);
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id,
+        "a new worker was started"
+    );
+    *mode.lock().unwrap() = HostMode::Gone(quark_harness::opencode::Claimed::NotLive);
+    eventually("settled when the mark clears", async || {
+        sup.tick().await.unwrap();
+        !host_calls.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+    assert_eq!(live_unhealthy_count(&env, &t).await, 1);
+}
+
+/// A host "cannot tell" hold lasts `unknown_hold` from the hold
+/// starting, measured by time, before the settle is queued.
+#[tokio::test]
+async fn a_host_unknown_hold_waits_for_unknown_hold_before_settling() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let mode = Arc::new(std::sync::Mutex::new(HostMode::Gone(
+        quark_harness::opencode::Claimed::Unknown,
+    )));
+    let place = Arc::new(ScriptedPlace {
+        dir: env.dir.path().join("host-state"),
+        mode,
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let host_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut config = env.config();
+    config.server_check_every = std::time::Duration::from_millis(50);
+    config.unknown_hold = std::time::Duration::from_millis(1000);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(ScriptedHosts {
+            place: place.clone(),
+        }))
+        .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
+    let first = scripted_spawn(&env, &sup).await;
+    let mut exited_at = None;
+    for _ in 0..40 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if sup
+            .task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some())
+        {
+            exited_at = Some(std::time::Instant::now());
+            break;
+        }
+    }
+    assert!(exited_at.is_some(), "exit never recorded");
+    // Still inside the hold measured from the exit: not settled,
+    // and the host is asked again during the hold.
+    let calls_before = place.calls.load(std::sync::atomic::Ordering::SeqCst);
+    let mut asked_fresh = false;
+    for _ in 0..8 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if place.calls.load(std::sync::atomic::Ordering::SeqCst) > calls_before {
+            asked_fresh = true;
+            break;
+        }
+    }
+    assert!(asked_fresh, "no fresh ask during the hold");
+    // Give the check a tick after the fresh ask landed, still
+    // inside the hold: it must not settle on a stale answer.
+    sup.tick().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    sup.tick().await.unwrap();
+    assert!(
+        exited_at.unwrap().elapsed() < std::time::Duration::from_millis(1000),
+        "test ran longer than the hold"
+    );
+    assert!(
+        host_calls.lock().unwrap().is_empty(),
+        "settled before unknown_hold passed"
+    );
+    eventually("settled after unknown_hold", async || {
+        sup.tick().await.unwrap();
+        !host_calls.lock().unwrap().is_empty()
+    })
+    .await;
+    // A Running task is recovered once the hold runs out.
+    eventually("recovered after unknown_hold", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.id != first.id)
+    })
+    .await;
+}
+
+/// A claim that moves during a host hold is another server: the
+/// session stays held past `unknown_hold`.
+#[tokio::test]
+async fn a_host_claim_that_moves_during_the_hold_stays_held() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let mode = Arc::new(std::sync::Mutex::new(HostMode::MoveClaim(
+        quark_harness::opencode::Claimed::Unknown,
+    )));
+    let place = Arc::new(ScriptedPlace {
+        dir: env.dir.path().join("host-state"),
+        mode,
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let host_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sup = scripted_sup(&env, &place, std::time::Duration::from_millis(200))
+        .await
+        .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
+    let first = scripted_spawn(&env, &sup).await;
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
+    })
+    .await;
+    for _ in 0..40 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        if sup
+            .task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some())
+        {
+            break;
+        }
+    }
+    for _ in 0..10 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        host_calls.lock().unwrap().is_empty(),
+        "settled while the claim moved"
+    );
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
+}
+
+/// One failed ask does not mean `NotLive` for good: a later real
+/// answer of `Live` holds the session again.
+#[tokio::test]
+async fn a_host_failed_ask_then_live_is_not_settled() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    let mode = Arc::new(std::sync::Mutex::new(HostMode::Gone(
+        quark_harness::opencode::Claimed::Unknown,
+    )));
+    let place = Arc::new(ScriptedPlace {
+        dir: env.dir.path().join("host-state"),
+        mode: mode.clone(),
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let host_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut config = env.config();
+    config.server_check_every = std::time::Duration::from_millis(50);
+    config.unknown_hold = std::time::Duration::from_millis(1000);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(ScriptedHosts {
+            place: place.clone(),
+        }))
+        .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
+    let first = scripted_spawn(&env, &sup).await;
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
+    })
+    .await;
+    for _ in 0..40 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        if sup
+            .task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some())
+        {
+            break;
+        }
+    }
+    *mode.lock().unwrap() = HostMode::Fail;
+    for _ in 0..4 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    *mode.lock().unwrap() = HostMode::Gone(quark_harness::opencode::Claimed::Live);
+    // Well past `unknown_hold`: only a fresh Live answer holds it.
+    for _ in 0..16 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        host_calls.lock().unwrap().is_empty(),
+        "settled after a failed ask, before the Live answer"
+    );
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.current.as_ref().unwrap().id,
+        first.id
+    );
 }

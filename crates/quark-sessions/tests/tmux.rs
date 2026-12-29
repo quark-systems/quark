@@ -9,6 +9,171 @@ use quark_core::CoreError;
 use quark_sessions::tmux::server::{Server, WindowSpec};
 use quark_sessions::tmux::TmuxBackend;
 
+/// Descendants of `root` by pid, from the parent ids of the
+/// processes the test's own session started.
+fn descendants(root: u32) -> Vec<u32> {
+    let mut parent: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let name = entry.file_name();
+        let Ok(pid) = name.to_str().unwrap_or("").parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if let Some(rest) = stat.rsplit_once(')') {
+            if let Some(ppid) = rest
+                .1
+                .split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse().ok())
+            {
+                parent.insert(pid, ppid);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(pid) = stack.pop() {
+        for (child, ppid) in &parent {
+            if *ppid == pid {
+                out.push(*child);
+                stack.push(*child);
+            }
+        }
+    }
+    out
+}
+
+fn argv(pid: u32) -> Vec<String> {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|b| {
+            b.split(|x| *x == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Kills this test's private tmux server, also on a panic.
+struct ServerGuard(Server);
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        let server = self.0.clone();
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move { server.kill().await });
+        });
+        let _ = handle.join();
+    }
+}
+
+#[tokio::test]
+async fn list_reports_the_pane_pid_and_its_serve_child() {
+    if !tmux_installed() {
+        eprintln!("tmux is not installed; skipping");
+        return;
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        list_reports_the_pane_pid_and_its_serve_child_inner(),
+    )
+    .await
+    .expect("timed out waiting for the pane pid and its serve child");
+}
+
+async fn list_reports_the_pane_pid_and_its_serve_child_inner() {
+    let dir = short_dir();
+    let bindir = dir.path().join("bin");
+    std::fs::create_dir_all(&bindir).unwrap();
+    // A stand-in `opencode` whose `serve --stdio` sleeps.
+    let fake = bindir.join("opencode");
+    // Stay alive as the `serve` process (an `exec` would erase
+    // the argv the check looks for).
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\nif [ \"$1\" = serve ]; then sleep 30; fi\nexit 0\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let parent = dir.path().join("parent.sh");
+    std::fs::write(
+        &parent,
+        format!(
+            "#!/bin/sh\n\"{}\" serve --stdio --port 0 &\nwait\n",
+            fake.display()
+        ),
+    )
+    .unwrap();
+    let server = Server::new("tmux", dir.path().join("tmux").join("quark")).unwrap();
+    let _guard = ServerGuard(server.clone());
+    let tmux = TmuxBackend::new(server.clone());
+    let mut s = spec("worker-pid", &["sh", parent.to_str().unwrap()]);
+    let path = std::env::var("PATH").unwrap_or_default();
+    s.env
+        .insert("PATH".to_string(), format!("{}:{}", bindir.display(), path));
+    let info = tmux.create(&s).await.unwrap();
+    let root = info.pid.expect("the pane pid");
+    // Present: a descendant runs `serve --stdio`.
+    let mut serve = None;
+    for _ in 0..50 {
+        serve = descendants(root).into_iter().find(|pid| {
+            let a = argv(*pid);
+            a.iter().any(|x| x.ends_with("opencode"))
+                && a.iter().any(|x| x == "serve")
+                && a.iter().any(|x| x == "--stdio")
+        });
+        if serve.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let serve = serve.expect("no serve --stdio descendant appeared");
+    assert_eq!(
+        tmux.list()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == info.id)
+            .map(|x| x.pid),
+        Some(Some(root))
+    );
+    // Stop only that saved descendant, while the root still runs.
+    assert!(std::fs::metadata(format!("/proc/{root}")).is_ok());
+    assert!(descendants(root).contains(&serve));
+    std::process::Command::new("kill")
+        .args(["-TERM", &serve.to_string()])
+        .status()
+        .unwrap();
+    // Gone: no serve child of the saved root remains.
+    for _ in 0..50 {
+        if !descendants(root).into_iter().any(|pid| {
+            let a = argv(pid);
+            a.iter().any(|x| x.ends_with("opencode"))
+                && a.iter().any(|x| x == "serve")
+                && a.iter().any(|x| x == "--stdio")
+        }) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(!descendants(root).into_iter().any(|pid| {
+        let a = argv(pid);
+        a.get(1).is_some_and(|x| x == "serve") && a.iter().any(|x| x == "--stdio")
+    }));
+    // The parent exits with its child; killing is best effort.
+    let _ = tmux.kill(&info.id).await;
+}
+
 fn tmux_installed() -> bool {
     std::process::Command::new("tmux")
         .arg("-V")
