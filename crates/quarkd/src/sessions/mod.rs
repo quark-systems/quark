@@ -1235,8 +1235,9 @@ mod tests {
         let tries = Arc::new(std::sync::Mutex::new(0usize));
         let requests = Arc::new(std::sync::Mutex::new(0usize));
         let (tx, rx) = std::sync::mpsc::channel();
+        let pruned = Arc::new(std::sync::Mutex::new(0usize));
         let (failing2, tries2, requests2) = (failing.clone(), tries.clone(), requests.clone());
-        let failing3 = failing.clone();
+        let (failing3, pruned2) = (failing.clone(), pruned.clone());
         let tx2 = std::sync::Mutex::new(Some(tx.clone()));
         let store2 = store.clone();
         let handle = std::thread::spawn(move || {
@@ -1258,7 +1259,9 @@ mod tests {
                     if *failing3.lock().unwrap() {
                         return Err(store::StoreError::Invalid("injected prune failure".into()));
                     }
-                    store2.prune_terminal_output(id, keep)
+                    let deleted = store2.prune_terminal_output(id, keep);
+                    *pruned2.lock().unwrap() += 1;
+                    deleted
                 },
                 Duration::from_millis(200),
             );
@@ -1312,17 +1315,20 @@ mod tests {
         );
         assert!(extra < 50, "prune retried on every chunk: {extra} tries");
         assert_eq!(*requests.lock().unwrap(), 1);
-        // Pruning works again, past the retry wait: the next chunk
-        // retries and the retained output starts from the snapshot.
+        // Pruning works again: once the retry wait is over, a chunk
+        // retries and the retained output starts from the snapshot. Keep
+        // sending tiny chunks until a prune goes through, since a slow
+        // writer may still be working through the flood: it can fail once
+        // more and wait again, or retry on what is left of the flood.
+        let baseline = *pruned.lock().unwrap();
         *failing.lock().unwrap() = false;
-        std::thread::sleep(Duration::from_millis(250));
-        let baseline = *tries.lock().unwrap();
-        tx.send(chunk(TerminalChunkKind::Output, &block)).unwrap();
-        while *tries.lock().unwrap() <= baseline {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while *pruned.lock().unwrap() == baseline {
             assert!(
                 std::time::Instant::now() < deadline,
                 "prune was not retried"
             );
+            tx.send(chunk(TerminalChunkKind::Output, b"x")).unwrap();
             std::thread::sleep(Duration::from_millis(10));
         }
         drop(tx);
