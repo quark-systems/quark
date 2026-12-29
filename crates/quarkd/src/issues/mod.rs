@@ -124,6 +124,12 @@ pub trait IssueProvider: Send + Sync {
     /// The issue's status (`open`, `in_progress`, `closed`...).
     async fn status(&self, id: &str) -> Result<String, IssueError>;
 
+    /// The issue's children still open, when the tracker refuses to close
+    /// an issue that has some. None for a tracker that closes it anyway.
+    async fn open_children(&self, _id: &str) -> Result<Vec<String>, IssueError> {
+        Ok(Vec::new())
+    }
+
     /// Creates the issues, linked as their `blocked_by` says (another
     /// draft's key or an existing issue). Returns the new ids by key.
     async fn create(
@@ -551,6 +557,13 @@ impl IssueProvider for Builtin {
         Ok(self
             .beads
             .issue_status(&self.home, &self.project_id, id)
+            .await?)
+    }
+
+    async fn open_children(&self, id: &str) -> Result<Vec<String>, IssueError> {
+        Ok(self
+            .beads
+            .open_children(&self.home, &self.project_id, id)
             .await?)
     }
 

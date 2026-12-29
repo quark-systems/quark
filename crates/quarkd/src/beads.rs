@@ -1150,6 +1150,29 @@ impl Beads {
             .ok_or_else(|| BeadsError::NotFound(format!("no issue {id}")))
     }
 
+    /// The issue's children that are not closed: Beads refuses to close an
+    /// issue that has any.
+    pub async fn open_children(
+        &self,
+        home: &Path,
+        project_id: &str,
+        id: &str,
+    ) -> Result<Vec<String>, BeadsError> {
+        valid_id(id)?;
+        let dir = Self::ready_dir(home, project_id)?;
+        let raw = self.raw_issues(&dir).await?;
+        Ok(raw
+            .into_iter()
+            .filter(|i| i.status != CLOSED)
+            .filter(|i| {
+                i.dependencies
+                    .iter()
+                    .any(|d| d.kind == "parent-child" && d.depends_on_id == id)
+            })
+            .map(|i| i.id)
+            .collect())
+    }
+
     /// Sets the issue's status: `in_progress` to claim it, `open` to give
     /// it back.
     pub async fn set_issue_status(

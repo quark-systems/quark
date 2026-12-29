@@ -85,6 +85,10 @@ impl IssueProvider for Decided {
         self.inner.status(id).await
     }
 
+    async fn open_children(&self, id: &str) -> Result<Vec<String>, IssueError> {
+        self.inner.open_children(id).await
+    }
+
     async fn create(
         &self,
         drafts: &[DraftIssue],
