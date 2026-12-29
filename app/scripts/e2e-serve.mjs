@@ -4,8 +4,8 @@
 import { spawn } from "node:child_process";
 
 const children = [];
-const run = (cmd, args) => {
-  const child = spawn(cmd, args, { stdio: "inherit" });
+const run = (cmd, args, opts = {}) => {
+  const child = spawn(cmd, args, { stdio: "inherit", ...opts });
   children.push(child);
   child.on("exit", (code) => stop(code ?? 1));
   return child;
@@ -27,4 +27,7 @@ for (let i = 0; ; i++) {
 }
 // Vite runs as a direct child (not through npx), so stopping this script
 // stops it too and no server outlives a gate.
-run(process.execPath, ["node_modules/vite/bin/vite.js", "--port", "1421", "--strictPort"]);
+// The analytics-host spec visits made-up host names mapped to 127.0.0.1, so Vite
+// must allow them here too, not only when Playwright starts it (playwright.config.ts).
+run(process.execPath, ["node_modules/vite/bin/vite.js", "--port", "1421", "--strictPort"],
+  { env: { ...process.env, VITE_ALLOWED_HOSTS: process.env.VITE_ALLOWED_HOSTS || "zzhost.test,zzref.test" } });
