@@ -226,6 +226,84 @@ pub struct Event {
 mod tests {
     use super::*;
 
+    /// Every event type known to v0.5.0-beta.5 (`git show
+    /// v0.5.0-beta.5:crates/quark-systems/src/event.rs`), the last
+    /// release without skipping unknown stored event types;
+    /// 0.5.0-beta.6 is the first released version that skips them.
+    /// A type in `ALL` that is not here must have an entry in
+    /// [`SKIPPED_FROM`].
+    const KNOWN_IN_BETA_5: &[&str] = &[
+        "project.updated",
+        "project.deleted",
+        "task.created",
+        "task.state_changed",
+        "task.event",
+        "coordinator.message",
+        "worker.transcript",
+        "worker.output",
+        "decision.opened",
+        "decision.answered",
+        "decision.acted",
+        "rule.updated",
+        "pr.updated",
+        "pr.removed",
+        "check.updated",
+        "review.updated",
+        "comment.updated",
+        "dispatch.recorded",
+        "account.quota_changed",
+        "account.changed",
+        "memory.proposed",
+        "memory.accepted",
+        "memory.rejected",
+        "memory.filed",
+        "memory.withdrawn",
+        "beads.status",
+        "beads.changed",
+        "issue_draft.updated",
+        "notice.posted",
+        "coordinator.outbox",
+        "artifact.published",
+        "artifact.updated",
+        "artifact.commented",
+        "artifact.comment_updated",
+        "side_chat.updated",
+    ];
+
+    /// Event types newer than beta.5, each with the first released
+    /// version that skips unknown stored event types instead of failing
+    /// the read: 0.5.0-beta.6 or later. No new type may be stored
+    /// before beta.6 is out. Empty now: no type newer than beta.5
+    /// exists yet.
+    const SKIPPED_FROM: &[(&str, &str)] = &[];
+
+    #[test]
+    fn a_new_event_type_needs_a_version_that_skips_unknown_types() {
+        // A user who goes back to a version without skipping unknown
+        // stored event types loses the whole event stream the first
+        // time a replay passes one of this build's newer types, so a
+        // new type may be stored only when every version a user can go
+        // back to skips unknown types: 0.5.0-beta.6 is the first
+        // released version that does, so record 0.5.0-beta.6 or later
+        // here for each type added after beta.5, and no new type may
+        // be stored before beta.6 is out.
+        for t in EventType::ALL {
+            let name = t.as_str();
+            if KNOWN_IN_BETA_5.contains(&name) {
+                continue;
+            }
+            assert!(
+                SKIPPED_FROM.iter().any(|(n, _)| *n == name),
+                "event type {name:?} is not known to v0.5.0-beta.5 and has no \
+                 entry in SKIPPED_FROM naming the first released version that \
+                 skips unknown stored event types: a user who goes back to a \
+                 version without that change loses the event stream when a \
+                 replay passes this event, so add the entry (with the release \
+                 version) before storing this type"
+            );
+        }
+    }
+
     #[test]
     fn event_type_names_round_trip() {
         for t in EventType::ALL {

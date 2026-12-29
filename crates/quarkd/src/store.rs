@@ -227,6 +227,18 @@ pub struct Store {
     local_calls_are_declared: Mutex<Option<(String, bool)>>,
 }
 
+/// Types already reported as unknown, so each is logged once for the
+/// life of the process, not once per row or per read.
+static UNKNOWN_EVENT_TYPES: std::sync::OnceLock<Mutex<HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn log_unknown_event_type(ty: &str) {
+    let seen = UNKNOWN_EVENT_TYPES.get_or_init(|| Mutex::new(HashSet::new()));
+    if seen.lock().unwrap().insert(ty.to_owned()) {
+        tracing::warn!(event_type = %ty, "skipping stored event of unknown type");
+    }
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         Self::init(Connection::open(path)?)
@@ -322,37 +334,65 @@ impl Store {
     }
 
     /// Events with `seq > after`, oldest first, at most `limit`.
+    ///
+    /// Rows of a type this version does not know are skipped: a newer
+    /// Quark may have stored them, and going back must not lose the
+    /// rest of the stream. When rows are skipped the read continues
+    /// from the last row seen until `limit` known events are found or
+    /// the store has no more rows, so callers still get fewer than
+    /// `limit` only when there is nothing more to read. At most one
+    /// raw page is held at a time.
     pub fn events_after(&self, after: i64, limit: u32) -> Result<Vec<Event>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         self.read(|c| {
             let mut stmt = c.prepare(
                 "SELECT seq, project_id, type, ts, payload FROM events
                  WHERE seq > ?1 ORDER BY seq LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![after, limit], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })?;
             let mut out = Vec::new();
-            for row in rows {
-                let (seq, project_id, ty, ts, payload) = row?;
-                let event_type = EventType::parse(&ty)
-                    .ok_or_else(|| StoreError::Invalid(format!("unknown event type {ty}")))?;
-                let mut payload = serde_json::from_str(&payload)?;
-                if event_type == EventType::CoordinatorOutbox {
-                    outbox::restore_text(c, &mut payload)?;
+            let mut cursor = after;
+            loop {
+                // Ask for a full `limit` rows each time: asking for only
+                // the still-missing count would turn every unknown row
+                // behind the last known one into its own query.
+                let rows: Vec<_> = stmt
+                    .query_map(params![cursor, limit], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    })?
+                    .collect::<std::result::Result<_, _>>()?;
+                let short = rows.len() < limit as usize;
+                for (seq, project_id, ty, ts, payload) in rows {
+                    cursor = seq;
+                    let Some(event_type) = EventType::parse(&ty) else {
+                        log_unknown_event_type(&ty);
+                        continue;
+                    };
+                    let mut payload = serde_json::from_str(&payload)?;
+                    if event_type == EventType::CoordinatorOutbox {
+                        outbox::restore_text(c, &mut payload)?;
+                    }
+                    out.push(Event {
+                        seq,
+                        project_id,
+                        event_type,
+                        ts,
+                        payload,
+                    });
+                    if out.len() == limit as usize {
+                        break;
+                    }
                 }
-                out.push(Event {
-                    seq,
-                    project_id,
-                    event_type,
-                    ts,
-                    payload,
-                });
+                if out.len() == limit as usize || short {
+                    break;
+                }
             }
             Ok(out)
         })
@@ -3370,6 +3410,117 @@ mod tests {
                 ..Default::default()
             })
             .unwrap()
+    }
+
+    /// Inserts one stored event row directly, bypassing the typed writers,
+    /// so a test can store a type this build does not know. Returns its seq.
+    fn insert_stored_event(store: &Store, ty: &str) -> i64 {
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO events (project_id, type, ts, payload) VALUES (NULL, ?1, '2026-01-01T00:00:00Z', '{}')",
+            rusqlite::params![ty],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn events_after_skips_unknown_types_at_start_between_and_end() {
+        let store = Store::open_in_memory().unwrap();
+        let unknown1 = insert_stored_event(&store, "agent.generation_recorded");
+        let known1 = insert_stored_event(&store, "notice.posted");
+        let unknown2 = insert_stored_event(&store, "future.type");
+        let known2 = insert_stored_event(&store, "notice.posted");
+        let unknown3 = insert_stored_event(&store, "agent.generation_recorded");
+        let known3 = insert_stored_event(&store, "notice.posted");
+
+        let events = store.events_after(0, 100).unwrap();
+        assert_eq!(
+            events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            [known1, known2, known3],
+            "unknown rows {unknown1}, {unknown2}, {unknown3} must be skipped, not fail the read"
+        );
+        assert!(events
+            .iter()
+            .all(|e| e.event_type == EventType::NoticePosted));
+        // Skipping is by position, not by type: reading after a known
+        // event still reaches the later known ones.
+        assert_eq!(
+            store
+                .events_after(known1, 100)
+                .unwrap()
+                .iter()
+                .map(|e| e.seq)
+                .collect::<Vec<_>>(),
+            [known2, known3]
+        );
+    }
+
+    #[test]
+    fn events_after_reads_past_a_full_page_of_unknown_types() {
+        let store = Store::open_in_memory().unwrap();
+        for _ in 0..3 {
+            insert_stored_event(&store, "agent.generation_recorded");
+        }
+        let known: Vec<i64> = (0..3)
+            .map(|_| insert_stored_event(&store, "notice.posted"))
+            .collect();
+
+        // A page of only unknown rows must not come back short while
+        // known events wait behind it.
+        let events = store.events_after(0, 3).unwrap();
+        assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), known);
+        assert_eq!(events.len(), 3);
+    }
+
+    #[test]
+    fn events_after_reads_past_many_unknown_rows_between_known_ones() {
+        let store = Store::open_in_memory().unwrap();
+        let known1 = insert_stored_event(&store, "notice.posted");
+        let known2 = insert_stored_event(&store, "notice.posted");
+        for _ in 0..10 {
+            insert_stored_event(&store, "agent.generation_recorded");
+        }
+        let known3 = insert_stored_event(&store, "notice.posted");
+
+        assert_eq!(
+            store
+                .events_after(0, 3)
+                .unwrap()
+                .iter()
+                .map(|e| e.seq)
+                .collect::<Vec<_>>(),
+            [known1, known2, known3]
+        );
+    }
+
+    #[test]
+    fn events_after_keeps_the_limit_when_skipping() {
+        let store = Store::open_in_memory().unwrap();
+        let known1 = insert_stored_event(&store, "notice.posted");
+        insert_stored_event(&store, "future.type");
+        let known2 = insert_stored_event(&store, "notice.posted");
+        insert_stored_event(&store, "future.type");
+        let _known3 = insert_stored_event(&store, "notice.posted");
+
+        assert_eq!(
+            store
+                .events_after(0, 2)
+                .unwrap()
+                .iter()
+                .map(|e| e.seq)
+                .collect::<Vec<_>>(),
+            [known1, known2]
+        );
+        assert_eq!(
+            store
+                .events_after(0, 1)
+                .unwrap()
+                .iter()
+                .map(|e| e.seq)
+                .collect::<Vec<_>>(),
+            [known1]
+        );
     }
 
     #[test]
