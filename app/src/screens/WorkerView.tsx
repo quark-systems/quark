@@ -29,7 +29,7 @@ import { WorkerArtifacts } from "../components/artifacts/ArtifactView";
 import { HarnessLogo, harnessMark } from "../components/WorkerCard";
 import { useLabels } from "../persona";
 import { MOD } from "../shell/askContext";
-import { Banner, Button, cx, EmptyState, StatusDot, taskTone, TONE_LABEL } from "../ui";
+import { Attribution, Banner, Button, cx, EmptyState, StatusDot, taskTone, TONE_LABEL } from "../ui";
 import { useDraft } from "../drafts";
 import { useAttachments, withAttachments } from "../attachments";
 import { BeadText } from "../ui/BeadText";
@@ -37,6 +37,7 @@ import { Discuss } from "../components/sidechat/ChatsPanel";
 import { WaitingForQuark } from "../ui/QuarkLoader";
 import { onCluster } from "../cloud";
 import { taskWarnings } from "../taskWarning";
+import { taskViewShows } from "../attribution";
 
 /** How the worker sits in the project panel: `expanded` gives it the full width; `onExpand` toggles that. */
 type Fit = { expanded: boolean; onExpand: (expanded: boolean) => void };
@@ -46,9 +47,16 @@ export function WorkerView({ id, fit }: { id: string; fit: Fit }) {
   const connected = useStore((s) => s.connected);
   const [gone, setGone] = useState<null | "missing" | Task>(null);
 
+  // Events carry no started_by/accountable, so a task first learned of through
+  // one has neither until asked. Once per opening, ask for this task.
+  const askedRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!task) refreshTask(id).then((t) => setGone(t.cleared_at ? t : "missing")).catch(() => setGone("missing"));
-    else setGone(null);
+    if (!task) { askedRef.current = id; refreshTask(id).then((t) => setGone(t.cleared_at ? t : "missing")).catch(() => setGone("missing")); return; }
+    setGone(null);
+    if (task.started_by === undefined && task.accountable === undefined && askedRef.current !== id) {
+      askedRef.current = id;
+      refreshTask(id).then((t) => { if (t.cleared_at) setGone(t); }).catch(() => undefined);
+    }
   }, [id, task]);
 
   if (task) return <LiveWorker key={String(fit.expanded)} task={task} fit={fit} />;
@@ -69,6 +77,12 @@ function ExpandButton({ fit }: { fit: Fit }) {
       </svg>
     </button>
   );
+}
+
+/** Who is accountable and what started this task, on one line above the tabs; quiet on a lone computer (see ui/Attribution). */
+function TaskAttribution({ task }: { task: Task }) {
+  if (!taskViewShows(task.started_by, task.accountable)) return null;
+  return <div className="px-3 py-1.5"><Attribution quiet inline startedBy={task.started_by} accountable={task.accountable} /></div>;
 }
 
 /** Launch warnings under the task's state: the worker started, but may pause. */
@@ -106,6 +120,7 @@ function LiveWorker({ task, fit }: { task: Task; fit: Fit }) {
         <WorkerHead task={task}><Controls taskId={id} active={isActive(task.state)} /><ExpandButton fit={fit} /></WorkerHead>
         {task.state_note && <div className="state-note">{task.state_note} <span className="faint">· {ago(task.updated_at)}</span></div>}
         <TaskWarning task={task} />
+        <TaskAttribution task={task} />
         <PaneTabs tab={tab} setTab={setTab} tabs={["terminal", ...views]} />
         {tab === "terminal" ? <TerminalPanel taskId={id} taskState={task.state} parkedAt={task.parked_at ?? null} /> : body(tab)}
         <WorkerComposer taskId={id} />
@@ -126,6 +141,7 @@ function LiveWorker({ task, fit }: { task: Task; fit: Fit }) {
       </section>
       <aside className="worker-pane" aria-label="Work">
         <PaneResizer width={paneWidth} onWidth={setPaneWidth} />
+        <TaskAttribution task={task} />
         <PaneTabs tab={paneTab} setTab={setTab} tabs={views} />
         {body(paneTab)}
       </aside>
@@ -161,6 +177,7 @@ function ClearedWorker({ task, fit }: { task: Task; fit: Fit }) {
       <div className="worker-panel" data-testid="worker-view">
         <WorkerHead task={task}><ExpandButton fit={fit} /></WorkerHead>
         {cleared}
+        <TaskAttribution task={task} />
         <PaneTabs tab={tab} setTab={setTab} tabs={["transcript", ...views]} />
         {tab === "transcript" ? transcript : <>
           {tab === "pr" && <div className="tab-body"><PrPanel taskId={id} url={task.pull_request_url ?? pr?.url ?? null} /></div>}
@@ -182,6 +199,7 @@ function ClearedWorker({ task, fit }: { task: Task; fit: Fit }) {
       </section>
       <aside className="worker-pane" aria-label="Work">
         <PaneResizer width={paneWidth} onWidth={setPaneWidth} />
+        <TaskAttribution task={task} />
         <PaneTabs tab={paneTab} setTab={setTab} tabs={views} />
         {paneTab === "pr" && <div className="tab-body"><PrPanel taskId={id} url={task.pull_request_url ?? pr?.url ?? null} /></div>}
         {paneTab === "brief" && <div className="tab-body"><WorkerArtifacts taskId={id} /><WorkerBrief taskId={id} /></div>}

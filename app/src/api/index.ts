@@ -5,6 +5,7 @@
 // spread into `api` here.
 
 export * from "./client";
+export * from "./attribution";
 export * from "./projects";
 export * from "./splits";
 export * from "./transfers";

@@ -1,5 +1,6 @@
 // Projects and daemon health.
 
+import type { Accountable, StartedBy } from "./attribution";
 import { ApiError, enc, req, WAKE_HEADER } from "./client";
 
 export interface AgentConfig {
@@ -75,6 +76,10 @@ export interface Project {
   icon_color?: string | null;
   /** The Project this one belongs to, such as a program office over team Projects. */
   parent_id?: string | null;
+  /** What started this Project, as a snapshot from its creation; absent when not known. */
+  started_by?: StartedBy | null;
+  /** Who was accountable for this Project at creation; a snapshot, not the current owner. */
+  accountable?: Accountable | null;
 }
 
 /** Repos, by forge path (`owner/repo`), whose PRs may merge into any branch, not only the default (quark#373). */

@@ -10,6 +10,8 @@ const open = (page: Page, hash: string) => page.goto(`/?daemon=${DAEMON}` + hash
 test.beforeAll(async () => {
   const r = await fetch(`${DAEMON}/mock/long-text`, { method: "POST" });
   expect(r.ok).toBe(true);
+  const a = await fetch(`${DAEMON}/mock/attribution`, { method: "POST" });
+  expect(a.ok).toBe(true);
 });
 
 const SCREENS: [string, string, string][] = [
@@ -26,6 +28,8 @@ const SCREENS: [string, string, string][] = [
   ["library", "#/p/longtext/library", "main"],
   ["overview", "#/p/longtext/overview", "main"],
   ["settings", "#/p/longtext/settings", "main"],
+  ["attribution settings", "#/p/attribution/settings", "[data-testid=setting-started]"],
+  ["attribution worker view", "#/t/attr-long-name", "[data-testid=attribution]"],
   ["dispatch rules", "#/p/longtext/settings/dispatch", "[data-testid=dispatch-candidate]"],
   ["split plan", "#/p/longtext/split", "[data-testid=split-items]"],
   ["hand-over plan", "#/p/longtext/transfer", "[data-testid=transfer-items]"],

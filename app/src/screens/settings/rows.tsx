@@ -26,7 +26,7 @@ import { IssueTracking } from "../dashboard/IssueTracking";
 import { Dispatch } from "../Dispatch";
 import { AwayPolicy, TriggerRules } from "./automation";
 import { SettingDef } from "./registry";
-import { Badge, Button, ButtonLink, Field, FieldHint, FormError, Select, SettingRow, TextInput, Toggle } from "../../ui";
+import { Attribution, Badge, Button, ButtonLink, Field, FieldHint, FormError, Select, SettingRow, TextInput, Toggle } from "../../ui";
 
 /** What every row can read and change. */
 export interface SettingsCtx {
@@ -43,6 +43,8 @@ export interface SettingsCtx {
   setCloud: (c: ProjectCloudAccount) => void;
   /** Shown inside its group rather than as a search result: wide editors open in full. */
   inGroup: boolean;
+  /** The Project was first learned of through an event, so its attribution is being asked for. */
+  attributionAsking?: boolean;
 }
 
 export interface RowProps {
@@ -74,6 +76,7 @@ const Loading = () => <span className="font-sans text-s text-dim">Loading…</sp
 
 const PARTS: Record<string, (p: RowProps) => Parts> = {
   name: ({ ctx }) => ({ control: <Rename project={ctx.project} /> }),
+  started: ({ ctx }) => ({ children: ctx.attributionAsking ? <Loading /> : <Attribution subject="project" startedBy={ctx.project.started_by} accountable={ctx.project.accountable} /> }),
   icon: ({ ctx }) => ({ children: <ProjectIconPicker project={ctx.project} /> }),
   persona: ({ ctx }) => ({ control: <PersonaPicker projectId={ctx.pid} /> }),
   collections: ({ ctx }) => ({ children: <ProjectCollections project={ctx.project} /> }),
