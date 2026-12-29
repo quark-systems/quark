@@ -1,8 +1,10 @@
 // What each route renders: one line per screen, keyed by its name in `ROUTES`
 // (nav.ts). TypeScript requires an entry for every route. Project screens sit under the
 // project header (its tabs); the old Dispatch and Automation links open those Settings groups.
-import React from "react";
+import React, { useEffect, useState, useSyncExternalStore } from "react";
 import { go, useRoute, type Route } from "./nav";
+import { loadPart } from "./parts";
+import { Button } from "./ui";
 import { Projects } from "./screens/Projects";
 import { NewProject } from "./screens/NewProject";
 import { ImportProjects } from "./screens/ImportProjects";
@@ -31,6 +33,25 @@ import { Privacy } from "./screens/Privacy";
 import { About } from "./screens/About";
 import { NotFound } from "./screens/NotFound";
 import { ProjectFrame } from "./shell/ProjectHeader";
+import { connectionId, onConnectionChange } from "./api/client";
+import { useStore } from "./store";
+
+/** The Audit log loads on demand, through loadPart like every other part. */
+function AuditLogRoute() {
+  const [part, setPart] = useState<React.ComponentType | null>(null);
+  const [error, setError] = useState<Error | null>(null);
+  const [again, setAgain] = useState(0);
+  useEffect(() => {
+    let live = true;
+    void loadPart(() => import("./screens/AuditLog"), "AuditLog")
+      .then((c) => { if (live) { setPart(() => c); setError(null); } })
+      .catch((e) => { if (live) setError(e instanceof Error ? e : new Error("The audit log did not load.")); });
+    return () => { live = false; };
+  }, [again]);
+  if (error) return <><div className="header"><h1>Audit log</h1></div><div className="screen scroll"><div className="flex flex-col gap-3"><p className="form-error" role="alert">{error.message}</p><div><Button onClick={() => setAgain((n) => n + 1)} data-testid="audit-retry-load">Try again</Button></div></div></div></>;
+  if (!part) return <><div className="header"><h1>Audit log</h1></div><div className="screen scroll"><p className="faint">Loading the audit log…</p></div></>;
+  return <>{React.createElement(part)}</>;
+}
 
 type Screens = { [N in Route["name"]]: (r: Extract<Route, { name: N }>) => React.ReactNode };
 
@@ -71,8 +92,19 @@ export const SCREENS: Screens = {
   privacy: () => <Privacy />,
   about: () => <About />,
   catalogue: () => <Catalogue />,
+  auditlog: () => <AuditLogKeyed />,
   notfound: () => <NotFound />,
 };
+
+/** Remounts the Audit log when the connection moves or a sign-in here ends
+ * or begins again, even without a reload: switching restores the other
+ * connection's last route, which may also be #/audit-log, and a new
+ * sign-in's rows must not be the former sign-in's. */
+function AuditLogKeyed() {
+  const conn = useSyncExternalStore(onConnectionChange, connectionId, () => "local");
+  const epoch = useStore((s) => s.authEpoch);
+  return <AuditLogRoute key={`${conn}#${epoch}`} />;
+}
 
 /** Renders the current route's screen. */
 export function RouteView() {

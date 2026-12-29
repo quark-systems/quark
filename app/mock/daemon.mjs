@@ -1881,10 +1881,48 @@ function publishArtifact(pid, { name, title, kind, summary, slug, note, created_
 
 // Telemetry: off until chosen; this mock has no key, so nothing is ever "sent".
 let telemetryLevel = "off";
+let telemetryHost = null; // POST /mock/telemetry-host {host, key} makes the mock report a keyed host.
+let telemetryKey = null;
+// Audit log mock data: invented people only, newest seq last.
+let auditMode = "ok";
+let auditRetention = 365;
+let auditLimitCap = null;
+let auditDelayMs = 0;
+const AUDIT_PRUNED = { max_deleted_seq: 40, latest_deleted_ts: "2026-11-20T09:00:00Z", total_deleted: 40, pruned_at: "2026-11-21T04:00:00Z" };
+const auditPerson = (over = {}) => ({ issuer: "https://id.example.test", subject: "user-ada", name: "Ada Lovelace", email: "ada@example.test", proof: "oidc", proven: true, ...over });
+const AUDIT_ENTRIES = [
+  { seq: 41, id: "audit-41", format_version: 1, unknown_format: false, ts: "2026-12-24T09:00:00Z", action: "secret.create", result: "done", target_kind: "project_secret", target_id: "sec_hf0001", project_id: "quark",
+    actor: { kind: "person", ...auditPerson() }, accountable: { source: "asked", ...auditPerson() }, before: null, after: null, count: null },
+  { seq: 42, id: "audit-42", format_version: 1, unknown_format: false, ts: "2026-12-24T11:00:00Z", action: "project.delete", result: "done", target_kind: "project", target_id: "old-prototype", project_id: "old-prototype",
+    actor: { kind: "person", issuer: "https://id.example.test", subject: "user-grace", name: "Grace Hopper", email: "grace@example.test", proof: "quark_cloud", proven: true },
+    accountable: { source: "asked", issuer: "https://id.example.test", subject: "user-grace", name: "Grace Hopper", email: "grace@example.test", proof: "quark_cloud", proven: true },
+    before: { issuer: "https://id.example.test", subject: "user-ada", proof: "oidc" }, after: null, count: null },
+  { seq: 43, id: "audit-43", format_version: 1, unknown_format: false, ts: "2026-12-25T09:00:00Z", action: "auth.refuse", result: "refused", target_kind: "auth_attempt", target_id: "oidc_invalid", project_id: null,
+    actor: { kind: "unknown", issuer: null, subject: null, name: null, email: null, proof: null, proven: false },
+    accountable: { source: "not_known", issuer: null, subject: null, name: null, email: null, proof: null, proven: false }, before: null, after: null, count: 7 },
+  { seq: 44, id: "audit-44", format_version: 1, unknown_format: false, ts: "2026-12-25T12:00:00Z", action: "secret.delete", result: "failed", target_kind: "project_secret", target_id: "sec_cosign", project_id: "quark",
+    actor: { kind: "person", issuer: null, subject: null, name: "Local user", email: null, proof: "declared", proven: false },
+    accountable: { source: "owner", issuer: "https://id.example.test", subject: "user-ada", name: "Ada Lovelace", email: "ada@example.test", proof: "oidc", proven: true }, before: null, after: null, count: null },
+  { seq: 45, id: "audit-45", format_version: 1, unknown_format: false, ts: "2026-12-26T09:00:00Z", action: "auth.sign_in", result: "done", target_kind: "oidc", target_id: "user-ada", project_id: null,
+    actor: { kind: "person", ...auditPerson() }, accountable: { source: "asked", ...auditPerson() }, before: null, after: null, count: null },
+  { seq: 46, id: "audit-46", format_version: 1, unknown_format: false, ts: "2026-12-26T12:00:00Z", action: "future.thing", result: "done", target_kind: "future_thing", target_id: "thing-1", project_id: null,
+    actor: { kind: "quark", issuer: null, subject: null, name: null, email: null, proof: null, proven: false },
+    accountable: { source: "not_known", issuer: null, subject: null, name: null, email: null, proof: null, proven: false }, before: null, after: null, count: null },
+  { seq: 47, id: "audit-47", format_version: 2, unknown_format: true, ts: "2026-12-26T15:00:00Z", action: "secret.set", result: "requested", target_kind: "project_secret", target_id: "sec_groq01", project_id: "website",
+    actor: { kind: "person", ...auditPerson({ name: "A Very Long Name That Goes On And On And On And On And On And On And On And On", email: "very-long-name@example.test" }) },
+    accountable: { source: "asked", ...auditPerson({ name: "A Very Long Name That Goes On And On And On And On And On And On And On And On", email: "very-long-name@example.test" }) }, before: null, after: null, count: null },
+  { seq: 48, id: "audit-48", format_version: 1, unknown_format: false, ts: "2026-12-27T15:04:00Z", action: "credential.set", result: "done", target_kind: "project_credential", target_id: "cred-very-long-target-id-that-keeps-going-and-going-and-going-and-going-1234567890", project_id: "quark",
+    actor: { kind: "person", ...auditPerson({ name: null, email: "only-email@example.test" }) },
+    accountable: { source: "asked", ...auditPerson({ name: null, email: "only-email@example.test" }) }, before: null, after: null, count: null },
+  { seq: 49, id: "audit-49", format_version: 1, unknown_format: false, ts: "2026-12-28T09:00:00Z", action: "audit_log.change_retention", result: "done", target_kind: "audit_log", target_id: "retention:90->365", project_id: null,
+    actor: { kind: "person", ...auditPerson() }, accountable: { source: "asked", ...auditPerson() }, before: null, after: null, count: null },
+];
 const telemetryEvents = [];
 const telemetryStatus = () => ({
-  level: telemetryLevel, effective: "off", limit: telemetryLevel === "off" ? null : "no_key",
-  host: "https://us.i.posthog.com", install_id: "00000000-mock-install",
+  level: telemetryLevel,
+  effective: telemetryKey ? telemetryLevel : "off",
+  limit: telemetryKey ? null : (telemetryLevel === "off" ? null : "no_key"),
+  host: telemetryHost ?? "https://us.i.posthog.com", key: telemetryKey, install_id: "00000000-mock-install",
 });
 
 function send(res, status, body, type = "application/json") {
@@ -2272,6 +2310,83 @@ const server = http.createServer(async (req, res) => {
     if (!c?.fix?.runnable || c.status === "ok") return send(res, 400, { error: { code: "invalid", message: `${c?.title ?? id} has no fix Quark can run` } });
     Object.assign(c, { status: "ok", detail: `${c.title} installed (mock)`, fix: null });
     return send(res, 200, { id, ok: true, output: `==> ${id} installed (mock)`, report: setupReport() });
+  }
+  // Audit log mock: invented people only. Mode flips via
+  // POST /mock/audit-mode {mode: ok|forbidden|disabled|missing|fail|unauthorized}
+  // so e2e tests can exercise 403, 501 audit_log_disabled, 404 (older Quark),
+  // 500 and 401. audit_delay_ms delays search and settings answers.
+  if (p === "/mock/audit-mode" && req.method === "POST") {
+    const b = await readJson(req);
+    if (["ok", "forbidden", "disabled", "missing", "fail", "unauthorized"].includes(b?.mode)) auditMode = b.mode;
+    if (b?.audit_limit_cap === null || (Number.isInteger(b?.audit_limit_cap) && b.audit_limit_cap > 0)) auditLimitCap = b.audit_limit_cap;
+    if (Number.isInteger(b?.audit_delay_ms) && b.audit_delay_ms >= 0) auditDelayMs = b.audit_delay_ms;
+    return send(res, 200, { mode: auditMode });
+  }
+  if (p === "/mock/audit-reset" && req.method === "POST") { auditMode = "ok"; auditRetention = 365; auditLimitCap = null; auditDelayMs = 0; telemetryHost = null; telemetryKey = null; telemetryLevel = "off"; return send(res, 200, { mode: auditMode, retention_days: auditRetention }); }
+  if (p === "/v1/audit-log/settings" && (req.method === "GET" || req.method === "PUT")) {
+    if (auditDelayMs) await new Promise((r) => setTimeout(r, auditDelayMs));
+    if (auditMode === "unauthorized") return send(res, 401, { error: { code: "not_signed_in", message: "sign in again" } });
+    if (auditMode === "forbidden") return send(res, 403, { error: { code: "forbidden", message: "only admins of this Quark may read the audit log" } });
+    if (auditMode === "disabled") return send(res, 501, { error: { code: "audit_log_disabled", message: "the audit log is not available on this Quark" } });
+    if (auditMode === "missing") { res.writeHead(404, cors); return res.end(); }
+    if (auditMode === "fail") return send(res, 500, { error: { code: "internal", message: "audit log could not be read" } });
+    if (req.method === "GET") return send(res, 200, { retention_days: auditRetention });
+    const b = await readJson(req);
+    if (!b || typeof b !== "object" || Array.isArray(b) || Object.keys(b).length !== 1 || !("retention_days" in b)
+      || !(b.retention_days === null || (Number.isInteger(b.retention_days) && b.retention_days >= 30 && b.retention_days <= 3650)))
+      return send(res, 400, { error: { code: "invalid_request", message: "body must be {\"retention_days\": <days or null>}" } });
+    auditRetention = b.retention_days;
+    return send(res, 200, { retention_days: auditRetention });
+  }
+  if (p === "/v1/audit-log/search" && req.method === "POST") {
+    if (auditDelayMs) await new Promise((r) => setTimeout(r, auditDelayMs));
+    if (auditMode === "unauthorized") return send(res, 401, { error: { code: "not_signed_in", message: "sign in again" } });
+    if (auditMode === "forbidden") return send(res, 403, { error: { code: "forbidden", message: "only admins of this Quark may read the audit log" } });
+    if (auditMode === "disabled") return send(res, 501, { error: { code: "audit_log_disabled", message: "the audit log is not available on this Quark" } });
+    if (auditMode === "missing") { res.writeHead(404, cors); return res.end(); }
+    if (auditMode === "fail") return send(res, 500, { error: { code: "internal", message: "audit log could not be read" } });
+    const b = await readJson(req);
+    if (!b || typeof b !== "object" || Array.isArray(b)) return send(res, 400, { error: { code: "invalid_request", message: "search body must be an object" } });
+    const STR_FIELDS = ["order", "project_id", "action", "result", "target_kind", "target_id", "issuer", "subject", "from", "to"];
+    const NUM_FIELDS = ["before", "after", "limit"];
+    for (const k of Object.keys(b)) {
+      if (!STR_FIELDS.includes(k) && !NUM_FIELDS.includes(k)) return send(res, 400, { error: { code: "invalid_request", message: `unknown field ${k}` } });
+      if (STR_FIELDS.includes(k) && typeof b[k] !== "string") return send(res, 400, { error: { code: "invalid_request", message: `${k} must be a string` } });
+      if (NUM_FIELDS.includes(k) && (typeof b[k] !== "number" || !Number.isInteger(b[k]))) return send(res, 400, { error: { code: "invalid_request", message: `${k} must be a number` } });
+    }
+    const bad = (message) => send(res, 400, { error: { code: "invalid_request", message } });
+    if (b.order !== undefined && b.order !== "newest" && b.order !== "oldest") return bad("order must be newest or oldest");
+    if (b.limit !== undefined && b.limit < 1) return bad("limit must be a positive number");
+    if (b.before !== undefined && b.before < 1) return bad("before must be a positive seq");
+    if (b.after !== undefined && b.after < 1) return bad("after must be a positive seq");
+    if (b.action !== undefined) {
+      const validSeg = (v) => v.length > 0 && v.split(".").every((seg) => seg.length > 0 && /^[a-z0-9_-]+$/.test(seg));
+      const ok = b.action.endsWith(".") ? !b.action.endsWith("..") && validSeg(b.action.slice(0, -1)) : validSeg(b.action);
+      if (!ok) return bad("action must be a name or a domain such as secret.");
+    }
+    if (b.result !== undefined && !["done", "failed", "refused", "requested"].includes(b.result)) return bad("result must be done, failed, refused or requested");
+    if ((b.issuer === undefined) !== (b.subject === undefined)) return bad("issuer and subject go together: name a person by both");
+    const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+    for (const f of ["from", "to"]) {
+      if (b[f] !== undefined && (!RFC3339.test(b[f]) || !isFinite(Date.parse(b[f])))) return bad(`${f} is not an RFC 3339 time`);
+    }
+    if (b.from !== undefined && b.to !== undefined && Date.parse(b.to) <= Date.parse(b.from)) return bad("to must be later than from");
+    let rows = [...AUDIT_ENTRIES];
+    if (b.project_id) rows = rows.filter((e) => e.project_id === b.project_id);
+    if (b.action) rows = rows.filter((e) => b.action.endsWith(".") ? e.action.startsWith(b.action) : e.action === b.action);
+    if (b.result) rows = rows.filter((e) => e.result === b.result);
+    if (b.target_kind) rows = rows.filter((e) => e.target_kind === b.target_kind);
+    if (b.target_id) rows = rows.filter((e) => e.target_id === b.target_id);
+    if (b.issuer && b.subject) rows = rows.filter((e) => [e.actor, e.accountable].some((x) => x?.issuer === b.issuer && x?.subject === b.subject));
+    if (b.from) rows = rows.filter((e) => Date.parse(e.ts) >= Date.parse(b.from));
+    if (b.to) rows = rows.filter((e) => Date.parse(e.ts) < Date.parse(b.to));
+    rows.sort((a, b2) => b.order === "oldest" ? a.seq - b2.seq : b2.seq - a.seq);
+    if (b.before !== undefined) rows = rows.filter((e) => e.seq < b.before);
+    if (b.after !== undefined) rows = rows.filter((e) => e.seq > b.after);
+    const limit = Math.min(auditLimitCap ?? 200, Math.max(1, b.limit ?? 50));
+    const page = rows.slice(0, limit);
+    return send(res, 200, { entries: page, has_more: rows.length > limit, next_cursor: rows.length > limit && page.length ? page[page.length - 1].seq : null,
+      retention_days: auditRetention, pruned: AUDIT_PRUNED });
   }
   if (url.pathname === "/v1/hosts" && req.method === "GET") {
     return send(res, 200, hostsOf(Math.min(48, Math.max(1, Number(url.searchParams.get("hours")) || 6))));
@@ -3137,6 +3252,11 @@ const server = http.createServer(async (req, res) => {
     if (!(b.issues?.length || d.issues.length)) return invalid(res, "nothing to create");
     acceptDraft(d, b);
     return send(res, 200, d);
+  }
+  if (p === "/mock/telemetry-host" && req.method === "POST") {
+    const b = await readJson(req);
+    telemetryHost = b?.host || null; telemetryKey = b?.key || null;
+    return send(res, 200, telemetryStatus());
   }
   if (p === "/v1/telemetry" && req.method === "GET") return send(res, 200, telemetryStatus());
   if (p === "/v1/telemetry" && req.method === "PATCH") {

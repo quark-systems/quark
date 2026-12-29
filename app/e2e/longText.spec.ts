@@ -36,6 +36,7 @@ const SCREENS: [string, string, string][] = [
   ["inbox", "#/inbox", "[data-testid=inbox-card]"],
   ["PR center", "#/prs", "main"],
   ["privacy", "#/privacy", "[data-testid=privacy]"],
+  ["audit log", "#/audit-log", "[data-testid=audit-list]"],
   ["about", "#/about", "[data-testid=about]"],
   ["not found", "#/no-such-page", "[data-testid=not-found]"],
   ["connections", "#/connections", "[data-testid=connections]"],

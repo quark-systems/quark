@@ -104,9 +104,11 @@ function choicesOf(children: React.ReactNode): Choice[] {
 }
 
 /** A dropdown drawn like the text box beside it. Children are plain `<option>` elements. */
-export function Select({ value, onValueChange, children, disabled, invalid, className, testid, ...aria }: {
+export function Select({ value, onValueChange, children, disabled, invalid, className, testid, noCapture, ...aria }: {
   value: string; onValueChange: (v: string) => void; children: React.ReactNode; disabled?: boolean; invalid?: boolean;
   className?: string; "aria-label"?: string; testid?: string;
+  /** Keep the portal-drawn option list out of usage analytics (ph-no-capture). */
+  noCapture?: boolean;
 }) {
   const choices = choicesOf(children);
   const enc = (v: string) => (v === "" ? EMPTY : v);
@@ -119,7 +121,7 @@ export function Select({ value, onValueChange, children, disabled, invalid, clas
       </RSelect.Trigger>
       <RSelect.Portal>
         <RSelect.Content position="popper" sideOffset={4}
-          className="z-50 max-h-(--radix-select-content-available-height) max-w-[min(480px,var(--radix-select-content-available-width))] min-w-(--radix-select-trigger-width) overflow-hidden rounded-m bg-popover text-fg shadow-popover">
+          className={cx("z-50 max-h-(--radix-select-content-available-height) max-w-[min(480px,var(--radix-select-content-available-width))] min-w-(--radix-select-trigger-width) overflow-hidden rounded-m bg-popover text-fg shadow-popover", noCapture && "ph-no-capture")}>
           <RSelect.Viewport className="p-1">
             {choices.map((c) => (
               <RSelect.Item key={c.value} value={enc(c.value)} disabled={c.disabled}

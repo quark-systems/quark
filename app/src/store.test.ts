@@ -281,6 +281,23 @@ describe("capabilities, session pause, wake, and instance_id", () => {
     expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
+  it("raises authEpoch once for a sign-in that ends, and again when start() begins one", async () => {
+    stubDaemon((path) => {
+      if (path === "/v1/health") return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: 5, instance_id: "inst-1" });
+      if (path === "/v1/projects/p1") return jsonResponse({ error: { message: "unauthorized" } }, 401);
+      return jsonResponse([]);
+    });
+
+    await start();
+    const epoch = getState().authEpoch;
+    await expect(api.project("p1")).rejects.toThrow(/401/);
+    await expect(api.project("p1")).rejects.toThrow(/401/);
+    expect(getState().authExpired).toBe(true);
+    expect(getState().authEpoch).toBe(epoch + 1);
+    await start();
+    expect(getState().authEpoch).toBe(epoch + 2);
+  });
+
   it("says a snapshot is being saved, and is back from the last event when it is over", async () => {
     vi.useFakeTimers();
     let saving = false;

@@ -12,6 +12,8 @@ export interface AppState {
   /** A snapshot of the Cluster is being saved: it is away for some seconds, and what is sent now waits for it. */
   saving: boolean;
   authExpired: boolean;
+  /** Raised whenever a sign-in here ends or begins again (markAuthExpired, start). Pages keyed on it remount. */
+  authEpoch: number;
   /** With `authExpired`: this device signs in with a code from `quarkd pair`. */
   codeNeeded: boolean;
   instanceId: string | null;
@@ -81,7 +83,7 @@ export interface AppState {
 export const NOTICES_KEPT = 50;
 
 export const initialState: AppState = {
-  connected: false, asleep: false, saving: false, authExpired: false, codeNeeded: false, instanceId: null, lastSeq: 0, error: null, health: null,
+  connected: false, asleep: false, saving: false, authExpired: false, authEpoch: 0, codeNeeded: false, instanceId: null, lastSeq: 0, error: null, health: null,
   projects: {}, tasks: {}, reviewers: {}, decisions: {}, rules: {}, memoryProposals: {}, artifacts: {}, artifactComments: {}, chat: {}, outbox: {}, transcripts: {}, taskActivity: {}, dispatch: {},
   pullRequests: {}, prsAvailable: null, prActivity: {}, merges: {},
   accounts: {}, accountOrder: [], accountsAvailable: null,
@@ -838,7 +840,9 @@ export function markAuthExpired(code: string | null = null) {
   const sock = ws;
   ws = null;
   sock?.close();
-  set({ authExpired: true, codeNeeded: needsCode(code), connected: false });
+  // The sign-in ended once: further 401s while already signed out must not
+  // raise the epoch again, or keyed pages would remount (and re-ask) forever.
+  set({ authExpired: true, authEpoch: state.authExpired ? state.authEpoch : state.authEpoch + 1, codeNeeded: needsCode(code), connected: false });
 }
 
 /** Pause event stream and polling when the workspace goes to sleep (503 + ASLEEP_HEADER). */
@@ -998,7 +1002,7 @@ export async function start() {
   const prev = ws;
   ws = null;
   prev?.close();
-  state = { ...initialState };
+  state = { ...initialState, authEpoch: state.authEpoch + 1 };
   set({});
   backlog.clear();
   let cursor: number | null = null;

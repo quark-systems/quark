@@ -12,7 +12,7 @@ import { TextInput } from "./form";
 import { Icon } from "./Icon";
 import { typedMatches } from "./text";
 
-export function Dialog({ open, onOpenChange, title, children, consequences, keep, action, running, danger, form, typeToConfirm, canAct = true, onAction, testid }: {
+export function Dialog({ open, onOpenChange, title, children, consequences, keep, action, running, danger, form, typeToConfirm, canAct = true, onAction, testid, noCapture }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** The question, naming the thing: "Remove Leo Marsh from Acme Robotics?". Never "Are you sure?". */
@@ -38,6 +38,8 @@ export function Dialog({ open, onOpenChange, title, children, consequences, keep
   /** Does it. The dialog closes when this resolves, and stays open with the reason when it throws. Resolving to false keeps it open (the caller shows a next step in it). */
   onAction: () => void | boolean | Promise<void | boolean>;
   testid?: string;
+  /** Keep this subtree out of usage analytics (ph-no-capture). Portals render outside the page, so each needs its own mark. */
+  noCapture?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -88,7 +90,7 @@ export function Dialog({ open, onOpenChange, title, children, consequences, keep
               (field ?? keepRef.current)?.focus();
             }}
             className={cx("box-border flex max-w-full flex-col rounded-l border border-line-2 bg-popover font-sans text-control text-fg outline-none",
-              form ? "w-[560px]" : "w-[480px]")}>
+              form ? "w-[560px]" : "w-[480px]", noCapture && "ph-no-capture")}>
             <form onSubmit={act} className="m-0 flex min-w-0 flex-col">
               <div className="flex items-start gap-3 px-5 pt-5">
                 <RDialog.Title className="m-0 min-w-0 flex-1 font-sans text-[15px] leading-[1.4] font-semibold wrap-anywhere">{title}</RDialog.Title>

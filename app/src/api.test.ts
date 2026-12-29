@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   api, ApiError, apiMismatch, API_VERSION, ASLEEP_HEADER, daemonUrl, DEFAULT_DAEMON,
-  isHostedPage, NotAvailable, SAVING_HEADER, setDaemonUrl, WAKE_HEADER, WorkspaceAsleepError, wsUrl,
+  isHostedPage, NotAvailable, observeActions, SAVING_HEADER, setAuthExpiredHandler,
+  setDaemonUrl, setWorkspaceAsleepHandler, WAKE_HEADER, WorkspaceAsleepError, wsUrl,
 } from "./api";
 
 const respond = (status: number, body?: unknown, type = "application/json", extraHeaders?: Record<string, string>) =>
@@ -215,5 +216,42 @@ describe("hosted mode, headers, and asleep responses", () => {
     await expect(api.closeShell("shell-1")).resolves.toBeUndefined();
     expect(vi.mocked(fetch).mock.calls[0][1]?.method).toBe("DELETE");
     expect(String(vi.mocked(fetch).mock.calls[0][0])).toMatch(/\/v1\/shells\/shell-1$/);
+  });
+});
+
+describe("audit calls through req", () => {
+  it("keeps a 501's code as an ApiError, and says nothing about the action", async () => {
+    const seen: unknown[] = [];
+    observeActions((m, p, ok) => seen.push([m, p, ok]));
+    try {
+      respond(501, { error: { code: "audit_log_disabled", message: "not available here" } });
+      const e = await api.auditLogSettings().catch((x) => x);
+      expect(e).toBeInstanceOf(ApiError);
+      expect(e).toMatchObject({ status: 501, code: "audit_log_disabled" });
+      expect(seen).toEqual([]);
+      respond(200, { status: "ok" });
+      await api.health();
+      expect(seen).toEqual([["GET", "/v1/health", true]]);
+    } finally { observeActions(null); }
+  });
+
+  it("still turns a plain 501 into NotAvailable for other callers", async () => {
+    respond(501, { error: { code: "whatever", message: "nope" } });
+    await expect(api.health()).rejects.toBeInstanceOf(NotAvailable);
+  });
+
+  it("handles a 401 and an asleep 503 like every other req call", async () => {
+    let expired: string | null | undefined;
+    let asleep = false;
+    setAuthExpiredHandler((code) => { expired = code; });
+    setWorkspaceAsleepHandler(() => { asleep = true; });
+    try {
+      respond(401, { error: { code: "not_signed_in", message: "sign in again" } });
+      await expect(api.auditLogSettings()).rejects.toMatchObject({ status: 401, code: "not_signed_in" });
+      expect(expired).toBe("not_signed_in");
+      respond(503, { error: { code: "workspace_asleep", message: "asleep" } }, "application/json", { [ASLEEP_HEADER]: "1" });
+      await expect(api.auditLog({})).rejects.toBeInstanceOf(WorkspaceAsleepError);
+      expect(asleep).toBe(true);
+    } finally { setAuthExpiredHandler(null); setWorkspaceAsleepHandler(null); }
   });
 });

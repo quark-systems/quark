@@ -406,14 +406,22 @@ export async function socketTo(path: string): Promise<{ url: string; protocols?:
  * One call to the daemon. A 202 or 204 resolves to `undefined` unless `accepted` asks
  * for a 202's body (a sent coordinator message's id and state).
  */
+export interface ReqOptions {
+  /** Keep a 501's error code as an ApiError instead of turning it into NotAvailable. */
+  keep501Code?: boolean;
+  /** Do not tell the action observer about this call. */
+  quiet?: boolean;
+}
+
 export async function req<T>(
   method: string,
   path: string,
   body?: unknown,
   accepted = false,
   headers?: Record<string, string>,
+  options?: ReqOptions,
 ): Promise<T> {
-  return reqAt<T>(daemonUrl(), method, path, body, accepted, headers);
+  return reqAt<T>(daemonUrl(), method, path, body, accepted, headers, options);
 }
 
 /**
@@ -438,6 +446,7 @@ async function reqAt<T>(
   body?: unknown,
   accepted = false,
   headers?: Record<string, string>,
+  options?: ReqOptions,
 ): Promise<T> {
   const asked = connectionId();
   const raw = body instanceof Blob;
@@ -451,7 +460,7 @@ async function reqAt<T>(
     },
     body: raw ? body : body !== undefined ? JSON.stringify(body) : undefined,
   });
-  actionObserver?.(method, path, r.ok);
+  if (!options?.quiet) actionObserver?.(method, path, r.ok);
   const here = connectionId() === asked;
   if (r.status === 401 && here) {
     onAuthExpired?.(await errorCode(r));
@@ -466,6 +475,10 @@ async function reqAt<T>(
   if (r.status === 404 || r.status === 405 || r.status === 501) {
     // A 404 with a daemon error body naming a missing entity is a real "not found", not a missing route.
     const err = await r.json().catch(() => null);
+    if (r.status === 501 && options?.keep501Code) {
+      throw new ApiError(501, typeof err?.error?.code === "string" ? err.error.code : null,
+        typeof err?.error?.message === "string" ? err.error.message : `Request failed (501)`);
+    }
     if (r.status === 404 && err?.error?.code && err.error.code !== "route_not_found") {
       throw new ApiError(404, err.error.code, err.error.message ?? "not found");
     }

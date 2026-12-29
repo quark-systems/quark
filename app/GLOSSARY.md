@@ -45,6 +45,19 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
 - **Coordinator host**: the Quark Cluster's always-on host. It runs the coordinators and hands each worker to a worker host. Listed under Hosts.
   _Avoid_: core, server, hub.
 - **Component catalogue**: the page listing every shared UI part with when to use it (`#/catalogue`).
+- **Audit log**: the Quark-wide record of important actions — when, who, on whose behalf, what, on which thing, and how it went — read only by admins of this Quark (on Quark Cloud, by the admin role). It is not proof against tampering: anyone who can reach Quark's own files can rewrite it. Sign-in ids and email addresses appear only on this page, never in addresses, storage, logs or elsewhere.
+  _Avoid_: event log, history, activity (that is the Activity timeline).
+- **Audit entry**: one recorded action in the **Audit log**: who did it, the **Accountable** person, what was tried, on which thing, and the result — done, failed, refused or requested. An entry whose person was not confirmed by a sign-in (`proven: false`) is shown as "not confirmed by a sign-in", never as a confirmed person.
+  _Avoid_: audit record, log line.
+- **Accountable**: the one person an action or a piece of work is answerable to: who asked for it, or else the Project's owner. In an **Audit entry**, the accountable person is shown beside who did it.
+  _Avoid_: responsible party, owner (the owner is only the fallback when no asker was given).
+- **Confirmed by sign-in**: a person was checked by their sign-in service (OIDC, Quark Cloud or a gateway), so their name and sign-in id can be trusted as stated. Shown as "confirmed by sign-in".
+  _Avoid_: verified, authenticated (in copy, say confirmed by sign-in).
+- **Not confirmed by a sign-in**: a name or id was sent for a person but nobody checked it (for example, a declared person or an agent calling Quark directly). Shown as "not confirmed by a sign-in", never as a confirmed person.
+  _Avoid_: unverified, anonymous.
+- **Not known how the person was confirmed**: the entry says nothing about how the person was confirmed, so neither confirmation nor its absence is claimed.
+- **Retention** (of the audit log): how long audit entries are kept, in days (30 to 3650, or keep everything; one year by default). Shortening it deletes older entries for good at the next daily clean-up, and the change itself is recorded in the log.
+  _Avoid_: expiry, purge window.
 
 ## People and agents
 
