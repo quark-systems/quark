@@ -1,12 +1,13 @@
 import { expect, test } from "@playwright/test";
 import { enableTelemetry, startFakePostHog, waitForEvent, waitForFlagsRequest, type FakePostHog } from "./fakePostHog";
+import { refuse } from "./isolation";
 
 // Made-up host names, resolved to 127.0.0.1 by the browser itself.
 test.use({
   userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
   launchOptions: {
     ...(process.env.PW_CHROMIUM ? { executablePath: process.env.PW_CHROMIUM } : {}),
-    args: ["--host-resolver-rules=MAP zzhost.test 127.0.0.1, MAP zzref.test 127.0.0.1"],
+    args: [`--host-resolver-rules=MAP zzhost.test 127.0.0.1, MAP zzref.test 127.0.0.1, ${refuse(7380)}`],
   },
 });
 
