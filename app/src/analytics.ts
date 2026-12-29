@@ -33,7 +33,7 @@ export function routePattern(hash: string): string {
 }
 
 const SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
-const URL_TOKEN = /[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+|\/v1\/[^\s"'<>]*|#\/[^\s"'<>]+/gi;
+const URL_TOKEN = /[a-z][a-z0-9+.-]*:\/\/(?:[^\s",<>]|,(?![a-z][a-z0-9+.-]*:\/\/))+|\/v1\/(?:[^\s",<>]|,(?![a-z][a-z0-9+.-]*:\/\/))*|#\/(?:[^\s",<>]|,(?![a-z][a-z0-9+.-]*:\/\/))+/gi;
 
 /** Hosts whose name (and port) may be sent: the person's own machine and the app's own. */
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "tauri.localhost"]);
@@ -73,7 +73,9 @@ function patternWithSuffix(token: string): string {
  *  exception's message or stack, a link address in click data) are cleaned in place. */
 function cleanString(s: string): string {
   const trimmed = s.trim();
-  if (SCHEME.test(trimmed) || trimmed.startsWith("#/") || trimmed.startsWith("/")) return patternWithSuffix(trimmed);
+  // Two addresses joined by a comma are text, not one address: the comma ends the first.
+  const joined = /,[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+  if (!joined && !/\s/.test(trimmed) && (SCHEME.test(trimmed) || trimmed.startsWith("#/") || trimmed.startsWith("/"))) return patternWithSuffix(trimmed);
   return s.replace(URL_TOKEN, (m) => patternWithSuffix(m));
 }
 
@@ -118,10 +120,6 @@ function cleanWalk(v: any, dropTitle: boolean): any {
   return v;
 }
 
-/** Every address in an event, at any depth, becomes its pattern: properties, $set/$set_once
- *  and heatmap data alike. This runs in `before_send` over the whole event, so a new
- *  address-bearing field is covered by default. (The flags request's initial person
- *  properties never reach before_send; those are replaced at init, below.) */
 /** At `usage`, an automatic error event keeps its type and stack but not its message:
  *  messages name file paths and ids. `$exception_list[].value`, `$exception_message`,
  *  `$exception_values` and the text in `$exception_steps` go; at `content` they stay. */
@@ -146,6 +144,10 @@ function stripText(v: any): void {
   for (const k of Object.keys(v)) { if (typeof v[k] === "string") delete v[k]; else stripText(v[k]); }
 }
 
+/** Every address in an event, at any depth, becomes its pattern: properties, $set/$set_once
+ *  and heatmap data alike. This runs in `before_send` over the whole event, so a new
+ *  address-bearing field is covered by default. (The flags request's initial person
+ *  properties never reach before_send; those are replaced at init, below.) */
 export function sanitizeEvent<T extends object>(e: T & Record<string, any>, l: TelemetryLevel = level): T {
   if (!e) return e;
   const cleaned = cleanWalk(e, l !== "content");

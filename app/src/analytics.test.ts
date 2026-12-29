@@ -114,6 +114,24 @@ describe("sanitizeEvent", () => {
     }, "content");
     expect(stack.properties.$error_stack_trace).toBe("at go (https://self-hosted/assets/index-Bx12Ab9Z.js:10:2)");
   });
+  it("keeps an apostrophe inside an address, and the quotes around a quoted one", () => {
+    const e = sanitizeEvent({ properties: { note: "failed: https://h/a?x=O'B&connection=ZZ done" } }, "content");
+    expect(e.properties.note).toBe("failed: https://self-hosted/a done");
+    expect(JSON.stringify(e)).not.toContain("connection=");
+    const quoted = sanitizeEvent({ properties: { note: "'https://h/a?x=1'" } }, "content");
+    expect(quoted.properties.note).toBe("'https://self-hosted/a'");
+  });
+  it("patterns each address when two or three are joined by a comma", () => {
+    const two = sanitizeEvent({ properties: { note: "https://h.co/a,https://secret.corp/b" } }, "content");
+    expect(two.properties.note).toBe("https://self-hosted/a,https://self-hosted/b");
+    const around = sanitizeEvent({ properties: { note: "see https://h.co/a,https://secret.corp/b now" } }, "content");
+    expect(around.properties.note).toBe("see https://self-hosted/a,https://self-hosted/b now");
+    const three = sanitizeEvent({ properties: { note: "https://a.co/1,https://b.co/2,https://c.co/3" } }, "content");
+    expect(three.properties.note).toBe("https://self-hosted/:id,https://self-hosted/:id,https://self-hosted/:id");
+    const queryComma = sanitizeEvent({ properties: { note: "https://h.co/a?x=1,2&connection=ZZ done" } }, "content");
+    expect(queryComma.properties.note).toBe("https://self-hosted/a done");
+    expect(JSON.stringify(queryComma)).not.toContain("connection=");
+  });
   it("returns a fixed word for an address that does not parse", () => {
     expect(urlPattern("https://[bad/x?connection=ZZ")).toBe("self-hosted");
     const e = sanitizeEvent({ properties: { $current_url: "https://[bad/x?connection=ZZ" } }, "content");
