@@ -1,9 +1,10 @@
 // Console: Org settings (admins and owners). The org itself: its name and short name, who owns
 // it, how people sign in and join, and deleting it. Only owners change the name or delete the org;
 // admins read the page. Agents, connections and usage have pages of their own.
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Banner, Button, ButtonLink, CopyField, Dialog, Field, PersonMark, QuarkLoader, TextInput, useToast } from "../ui";
 import { api, ApiError, type CloudCluster, type CloudOrg, type OrgInvitation, type OrgMember, type OrgProject } from "./api";
+import { deleteOutcome } from "./model";
 import { GitHubMark } from "./Connections";
 import { PageHead, SectionHead } from "./kit";
 import { TelemetryPolicy } from "./Telemetry";
@@ -59,16 +60,80 @@ export function Settings({ org, changed, people }: {
   const [slug, setSlug] = useState(org.slug ?? "");
   const [slugErr, setSlugErr] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  // A deletion is known to be going on: from a 502 on the delete dialog, or
+  // from a successful load that saw `org_deleting`. It drives the banner and
+  // the polling, so a failed refresh can't make the wait look finished.
+  const [deletingKnown, setDeletingKnown] = useState(false);
   const fail = (e: unknown) => setErr(e instanceof Error ? e.message : String(e));
 
-  const load = useCallback(async () => {
+  const changedRef = useRef(changed);
+  changedRef.current = changed;
+  const goneRef = useRef(false);
+  // A generation, not a flag: StrictMode's first cleanup is not a real
+  // unmount, so only an answer from the current generation may act.
+  const genRef = useRef(0);
+  useEffect(() => { genRef.current += 1; return () => { genRef.current += 1; }; }, []);
+  const knownRef = useRef(false);
+  const setKnown = (v: boolean) => { knownRef.current = v; setDeletingKnown(v); };
+  /** The org is gone only when a successful `api.me()` no longer lists it: a
+   *  failed or refused answer (offline, 401, 403, 5xx, a 404 alone) says nothing. */
+  const orgGone = async (): Promise<boolean> => {
+    try { return !(await api.me()).orgs.some((o) => o.id === org.id); } catch { return false; }
+  };
+  const markGone = () => {
+    if (goneRef.current) return;
+    goneRef.current = true;
+    toast(`${org.name} is deleted`);
+    changedRef.current(true);
+  };
+  const load = useCallback(async (background = false) => {
+    const gen = genRef.current;
+    const alive = () => gen === genRef.current;
     try {
       const quiet = <T,>(p: Promise<T>, d: T) => p.catch(() => d);
-      const [members, invitations, projects, runtimes] = await Promise.all([api.members(org.id), quiet(api.invitations(org.id), []), quiet(api.projects(org.id), []), quiet(api.clusters(org.id), [])]);
-      setData({ members, invitations, projects, runtimes }); setErr(null);
-    } catch (e) { fail(e); }
-  }, [org.id]);
+      // A background refresh takes no defaults: a failed request must not
+      // masquerade as an empty list and end the wait or bring Delete back.
+      const [members, invitations, projects, runtimes] = await Promise.all([
+        api.members(org.id),
+        background ? api.invitations(org.id) : quiet(api.invitations(org.id), []),
+        background ? api.projects(org.id) : quiet(api.projects(org.id), []),
+        background ? api.clusters(org.id) : quiet(api.clusters(org.id), []),
+      ]);
+      if (!alive()) return;
+      if (runtimes.some((r) => r.org_deleting)) setKnown(true);
+      // No runtime is marked being deleted: only `api.me()` decides whether
+      // the org itself is gone, or merely its last runtime. An empty list is
+      // not finished yet: Quark Cloud may have marked the last runtime
+      // deleted and still be removing the org, so keep waiting for it.
+      if (background && !runtimes.some((r) => r.org_deleting)) {
+        if (await orgGone()) { if (alive()) markGone(); return; }
+        if (!alive()) return;
+        if (runtimes.length > 0) setKnown(false);
+      }
+      setData({ members, invitations, projects, runtimes });
+      if (!background) setErr(null);
+    } catch (e) {
+      // "Gone" is decided only while a deletion is known to be going on;
+      // without one, a failed load shows the error as before.
+      if (!alive()) return;
+      if (background && knownRef.current && (await orgGone())) { if (alive()) markGone(); return; }
+      // A failed background refresh keeps what is on the page, as it was.
+      if (!background) fail(e);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [org.id, org.name, toast]);
   useEffect(() => { void load(); }, [load]);
+  // While an org is being deleted, look again every 30 seconds, as Usage
+  // does, so the page follows Quark Cloud's own work to the end. Hidden
+  // pages ask nothing, and look once when they come back.
+  useEffect(() => {
+    if (!deletingKnown && !data?.runtimes.some((r) => r.org_deleting)) return;
+    const tick = () => { if (document.visibilityState !== "hidden") void load(true); };
+    const onVisible = () => { if (document.visibilityState === "visible") tick(); };
+    const t = setInterval(tick, 30_000);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", onVisible); };
+  }, [data, deletingKnown, load]);
   useEffect(() => { setName(org.name); }, [org.name]);
 
   if (!data) {
@@ -85,11 +150,18 @@ export function Settings({ org, changed, people }: {
     try { await api.updateOrg(org.id, { name: name.trim() }); changed(false); setErr(null); toast("Org name saved"); } catch (e2) { fail(e2); } finally { setSaving(false); }
   };
   const runtimes = data.runtimes.length;
+  const beingDeleted = deletingKnown || data.runtimes.some((r) => r.org_deleting);
+  const waiting = data.runtimes.filter((r) => r.org_deleting);
 
   return (
     <div className="flex w-full max-w-[820px] flex-col gap-6" data-testid="org-settings">
       <PageHead title="Org settings" sub={`Name, sign-in, telemetry and deleting ${org.name}.`} />
       {err && <Banner tone="danger" title="That didn't work.">{err}</Banner>}
+      {beingDeleted && (
+        <Banner tone="info" title={`${org.name} is being deleted.`} testid="org-deleting">
+          {waiting.length ? `Quark Cloud is still deleting ${waiting.length === 1 ? `its runtime: ${waiting[0].name}` : `its ${waiting.length} runtimes: ${waiting.map((r) => r.name).join(", ")}`}. It goes on by itself.` : "Quark Cloud is still deleting it. It goes on by itself."} No new runtime can be started meanwhile.
+        </Banner>
+      )}
       {!owner && <Banner tone="info" title="Only an owner changes these.">{owners.length ? `${owners.map((m) => m.user.name).join(", ")} can.` : "Ask an owner."}</Banner>}
 
       <section className="flex flex-col gap-2.5" aria-labelledby="set-general">
@@ -128,7 +200,7 @@ export function Settings({ org, changed, people }: {
 
       <TelemetryPolicy org={org} />
 
-      {owner && (
+      {owner && !beingDeleted && (
         <section className="flex flex-col gap-2.5" aria-labelledby="set-delete">
           <SectionHead id="set-delete" note="Owners only.">Delete</SectionHead>
           <div className="rounded-l border border-red/40 bg-surface-1">
@@ -160,12 +232,26 @@ export function Settings({ org, changed, people }: {
         consequences={[
           data.projects.length > 0
             ? `Its ${count(data.projects.length, "project")} ${data.projects.length === 1 ? "is" : "are"} deleted with ${data.projects.length === 1 ? "its" : "their"} files, tasks and history. Work that hasn't been pushed to GitHub is lost.`
-            : runtimes > 0 ? `Its ${count(runtimes, "runtime")} ${runtimes === 1 ? "is" : "are"} deleted. ${runtimes === 1 ? "It holds" : "They hold"} no projects.` : "It holds no projects.",
+            : runtimes > 0 ? `Its ${runtimes === 1 ? "runtime" : `${runtimes} runtimes`} ${runtimes === 1 ? "is" : "are"} deleted. ${runtimes === 1 ? "It holds" : "They hold"} no projects.` : "It holds no projects.",
           `Everyone loses access: its ${count(data.members.length, "membership")} and ${count(data.invitations.length, "invitation")} are deleted.`,
           "Its agent choices, GitHub connection and settings are deleted.",
           "GitHub repositories and people's own agent connections are not touched.",
         ]}
-        onAction={async () => { await api.deleteOrg(org.id, org.name); changed(true); }}>
+        onAction={async () => {
+          try { await api.deleteOrg(org.id, org.name); }
+          catch (e) {
+            if (deleteOutcome(e) === "unfinished") {
+              // The 502 itself says deletion is under way: remember it, so a
+              // failed refresh just now can't bring Delete back or stop the wait.
+              setDeleting(false); setKnown(true); await load(true);
+              if (!goneRef.current && knownRef.current) toast(`${org.name} is being deleted. Quark Cloud keeps trying.`);
+              return;
+            }
+            if (deleteOutcome(e) === "gone") { changed(true); return; }
+            throw e;
+          }
+          changed(true);
+        }}>
         This can't be undone.
       </Dialog>
     </div>

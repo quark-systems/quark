@@ -44,6 +44,8 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: data plane, remote, backend.
 - **Coordinator host**: the Quark Cluster's always-on host. It runs the coordinators and hands each worker to a worker host. Listed under Hosts.
   _Avoid_: core, server, hub.
+- **Deleting**: a runtime whose deletion has begun but not finished: Quark Cloud keeps trying by itself, and the person can try again. It shows as "Deleting", calmly, not an error; only once a try has failed does it say Quark Cloud keeps trying, with the time of the last try.
+- **Remove from Quark Cloud anyway**: a Quark Cloud administrator's action, for a runtime that is **Deleting** after a try has failed: Quark Cloud forgets the Cluster even though its deletion has not finished. It cannot be undone, and what may be left in the cloud account is named before it is done.
 - **Component catalogue**: the page listing every shared UI part with when to use it (`#/catalogue`).
 - **Audit log**: the Quark-wide record of important actions — when, who, on whose behalf, what, on which thing, and how it went — read only by admins of this Quark (on Quark Cloud, by the admin role). It is not proof against tampering: anyone who can reach Quark's own files can rewrite it. Sign-in ids and email addresses appear only on this page, never in addresses, storage, logs or elsewhere.
   _Avoid_: event log, history, activity (that is the Activity timeline).

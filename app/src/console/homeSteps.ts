@@ -3,7 +3,7 @@
 // own (homeSteps.test.ts).
 import type { SetupStep } from "../ui";
 import type { OrgInvitation } from "./api";
-import type { ClusterRow } from "./model";
+import { needsAttention, type ClusterRow } from "./model";
 
 export interface OrgSetup {
   /** The org's GitHub account, once the Quark GitHub App is connected. */
@@ -70,9 +70,11 @@ export interface Need { id: string; tone: "danger" | "info"; title: string; reas
 
 /** What needs an admin now: runtimes that can't run, and invitations about to lapse. */
 export function adminNeeds(rows: ClusterRow[], invitations: OrgInvitation[], now = Date.now()): Need[] {
-  const out: Need[] = rows.filter((r) => r.filter === "attention").map((r) => ({
-    id: `runtime-${r.id}`, tone: "danger" as const, runtime: r.id, page: "usage" as const, action: "See usage",
-    title: r.owner === "—" ? `A runtime ${r.stateLabel === "Can't wake" ? "can't wake" : "needs attention"}.` : `${possessive(r.owner)} runtime ${r.stateLabel === "Can't wake" ? "can't wake" : "needs attention"}.`,
+  const out: Need[] = rows.filter(needsAttention).map((r) => ({
+    id: `runtime-${r.id}`, tone: r.deleting ? "info" as const : "danger" as const, runtime: r.id, page: "usage" as const, action: "See usage",
+    title: r.deleting
+      ? r.owner === "—" ? "A runtime is being deleted." : `${possessive(r.owner)} runtime is being deleted.`
+      : r.owner === "—" ? `A runtime ${r.stateLabel === "Can't wake" ? "can't wake" : "needs attention"}.` : `${possessive(r.owner)} runtime ${r.stateLabel === "Can't wake" ? "can't wake" : "needs attention"}.`,
     reason: r.problem ?? r.stateLabel,
   }));
   const soon = invitations.filter((i) => { const t = Date.parse(i.expires_at); return isFinite(t) && t > now && t - now < 2 * 86_400_000; });

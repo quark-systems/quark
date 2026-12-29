@@ -8,6 +8,26 @@ import type { Page } from "@playwright/test";
  *  no replay proves the client turned it off, not the server. Nothing here ever contacts
  *  a real PostHog host; specs must also block `posthog.com`. */
 export interface RecordedRequest { path: string; body: string; raw: string; }
+
+/** One captured event, in any of the shapes posthog-js sends. */
+export interface CaptureEvent { timestamp?: string; event?: string; properties?: Record<string, unknown>; [key: string]: unknown }
+
+/**
+ * The events in a capture body: a `{ batch: [...] }` object, a plain list, or
+ * a single event. A body that cannot be read throws, so a capture that went
+ * unseen fails the test instead of passing silently.
+ */
+export function eventsOf(body: string): CaptureEvent[] {
+  let parsed: unknown;
+  try { parsed = JSON.parse(body); } catch { throw new Error(`fake PostHog: capture body is not JSON: ${body.slice(0, 80)}`); }
+  if (Array.isArray(parsed)) return parsed as CaptureEvent[];
+  if (parsed && typeof parsed === "object") {
+    const batch = (parsed as { batch?: unknown }).batch;
+    if (Array.isArray(batch)) return batch as CaptureEvent[];
+    return [parsed as CaptureEvent];
+  }
+  throw new Error(`fake PostHog: capture body is neither a batch, a list nor an event: ${body.slice(0, 80)}`);
+}
 export interface FakePostHog { url: string; requests: RecordedRequest[]; refused: string[]; close: () => Promise<void>; text: () => string; allText: () => string; }
 
 export async function startFakePostHog(options?: { elementsChainAsString?: boolean }): Promise<FakePostHog> {
@@ -24,6 +44,7 @@ export async function startFakePostHog(options?: { elementsChainAsString?: boole
     res.setHeader("access-control-allow-origin", "*");
     res.setHeader("access-control-allow-methods", "*");
     res.setHeader("access-control-allow-headers", "*");
+    res.setHeader("access-control-allow-private-network", "true");
     if (req.method === "OPTIONS") return res.end();
     if (req.url?.split("?")[0] === "/referrer") {
       res.setHeader("content-type", "text/html");
@@ -45,15 +66,16 @@ export async function startFakePostHog(options?: { elementsChainAsString?: boole
       // events; config and flags requests are recorded as before.
       if ((req.url ?? "").startsWith("/e/")) {
         try {
-          const parsed = JSON.parse(text);
-          const events = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.batch) ? parsed.batch : [parsed];
-          const bad = events.find((ev: any) => typeof ev?.properties?.token !== "string" || !ev.properties.token
+          const bad = eventsOf(text).find((ev) => typeof ev?.properties?.token !== "string" || !ev.properties.token
             || typeof ev?.properties?.distinct_id !== "string" || !ev.properties.distinct_id);
           if (bad) {
             refused.push(`event "${bad.event ?? "?"}" refused: missing a non-empty token or distinct_id`);
             return res.end(config);
           }
-        } catch { /* not an event batch: record as before */ }
+        } catch (e) {
+          refused.push(`capture body unreadable: ${e instanceof Error ? e.message : String(e)}`);
+          return res.end(config);
+        }
       }
       requests.push({ path: req.url ?? "", body: text, raw });
       res.setHeader("content-type", "application/json");
@@ -86,7 +108,7 @@ export async function startFakePostHog(options?: { elementsChainAsString?: boole
 
 export type TelemetryLevel = "off" | "usage" | "content";
 
-function presentAsRealBrowser(page: Page) {
+export function presentAsRealBrowser(page: Page) {
   return page.addInitScript(() => {
     Object.defineProperty(navigator, "webdriver", { get: () => false });
     Object.defineProperty(navigator, "userAgentData", {

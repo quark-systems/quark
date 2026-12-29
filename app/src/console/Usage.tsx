@@ -6,7 +6,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Badge, Banner, Button, CopyField, Dialog, Drawer, EmptyState, Facts, PersonMark, QuarkLoader, StatePill, StatTile, UsageBar, useToast } from "../ui";
 import { api, ApiError, ownerId, type CloudCluster, type CloudOrg, type CloudUser, type Fleet, type LiveCluster, type OrgMember, type OrgProject, type Usage as UsageData } from "./api";
 import { Table, Td, PageHead, SectionHead, lastActive } from "./kit";
-import { clusterRow, hours, type ClusterRow } from "./model";
+import { clusterRow, deleteOutcome, hours, needsAttention, when, type ClusterRow } from "./model";
 import { compare, gib, lastDays, monthLabel, usageCsv } from "./usageRows";
 
 interface Data { runtimes: CloudCluster[]; members: OrgMember[]; projects: OrgProject[]; fleet: Fleet | null; usage: UsageData | null }
@@ -27,15 +27,18 @@ export function Usage({ org, user, runtime, show }: {
   /** The runtime a wake was just refused for: the cluster has no room. */
   const [full, setFull] = useState<string | null>(null);
   const [ask, setAsk] = useState<Ask | null>(null);
+  /** A calm notice, tied to the runtime it is about: it drops when that runtime is no longer listed. */
+  const [notice, setNotice] = useState<{ id: string; text: string } | null>(null);
   const fail = (e: unknown) => setErr(e instanceof Error ? e.message : String(e));
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (): Promise<CloudCluster[] | undefined> => {
     try {
       const quiet = <T,>(p: Promise<T>, d: T) => p.catch(() => d);
       const [runtimes, members, projects, fleet, usage] = await Promise.all([
         api.clusters(org.id), quiet(api.members(org.id), []), quiet(api.projects(org.id), []), quiet(api.fleet(org.id), null), quiet(api.usage(org.id), null),
       ]);
       setData({ runtimes, members, projects, fleet, usage }); setErr(null);
+      return runtimes;
     } catch (e) { fail(e); }
   }, [org.id]);
   useEffect(() => {
@@ -62,7 +65,7 @@ export function Usage({ org, user, runtime, show }: {
   const whose = (r: Row) => r.mine ? "Your runtime" : r.owner ? `${r.owner.name}'s runtime` : r.r.name;
   const total = rows.reduce((n, r) => n + r.hours, 0);
   const top = Math.max(1, ...rows.map((r) => r.hours));
-  const n = (f: ClusterRow["filter"]) => rows.filter((r) => r.r.filter === f).length;
+  const n = (f: ClusterRow["filter"]) => f === "attention" ? rows.filter((r) => needsAttention(r.r)).length : rows.filter((r) => r.r.filter === f).length;
   const storageKnown = rows.some((r) => typeof r.storage === "number");
   const storage = rows.reduce((s, r) => s + (r.storage ?? 0), 0);
   const outdated = rows.filter((r) => r.r.outdated);
@@ -86,6 +89,25 @@ export function Usage({ org, user, runtime, show }: {
     } finally { setBusy(null); }
   };
   const sleep = (r: Row) => act(r.c.id, () => api.suspendCluster(org.id, r.c.id), `${whose(r)} is asleep. It wakes on its next use.`);
+  /** "Try again" belongs in a notice only once a try has failed, as the reloaded
+   *  runtime says: a 502 while the first ask still runs is not a failed try. */
+  const tryAgainPart = (fresh: CloudCluster[] | undefined, id: string) =>
+    (fresh?.find((c) => c.id === id)?.delete_attempts ?? 0) >= 1 ? ", and you can try again" : "";
+  const unfinishedNotice = (r: Row, fresh: CloudCluster[] | undefined) =>
+    `${whose(r)} isn't deleted yet. Quark Cloud keeps trying${tryAgainPart(fresh, r.c.id)}.`;
+  /** Try again on a `deleting` runtime: 502 means not finished yet, 404 means it is gone. */
+  const retryDelete = async (r: Row) => {
+    setBusy(r.c.id);
+    try {
+      await api.deleteCluster(org.id, r.c.id);
+      show(null); await load(); toast(`${whose(r)} is deleted`);
+    } catch (e) {
+      const out = deleteOutcome(e);
+      if (out === "unfinished") { setNotice({ id: r.c.id, text: unfinishedNotice(r, await load()) }); }
+      else if (out === "gone") { show(null); await load(); toast(`${whose(r)} is deleted`); }
+      else fail(e);
+    } finally { setBusy(null); }
+  };
   const download = () => {
     const text = usageCsv(rows.map((r) => ({ person: who(r), login: r.owner?.login ?? "", state: r.r.stateLabel, hours: r.hours, projects: r.projects.length, storageBytes: r.storage, lastAwake: r.last, id: r.c.id })));
     const a = document.createElement("a");
@@ -107,10 +129,11 @@ export function Usage({ org, user, runtime, show }: {
           <Button onClick={download} disabled={rows.length === 0} data-testid="usage-csv">Download CSV</Button>
         </span>} />
       {err && <Banner tone="danger" title="That didn't work.">{err}</Banner>}
+      {notice && data.runtimes.some((c) => c.id === notice.id) && <Banner tone="info" title="Deletion has begun." testid="usage-deleting-notice" action={<Button onClick={() => setNotice(null)}>Dismiss</Button>}>{notice.text}</Banner>}
       {data.fleet && !data.fleet.reachable && rows.length > 0 && <Banner tone="info" title="Quark Cloud can't reach the cluster right now.">States below are as last recorded and may be out of date.</Banner>}
       {rows.filter((r) => r.r.problem).map((r) => (
-        <Banner key={r.c.id} tone="danger" title={`${whose(r)}: ${r.r.stateLabel.toLowerCase()}.`} testid="usage-problem"
-          action={<Button onClick={() => show(r.c.id)}>See why</Button>}>{r.r.problem}</Banner>
+        <Banner key={r.c.id} tone={r.c.status === "deleting" ? "info" : "danger"} title={`${whose(r)}: ${r.r.stateLabel.toLowerCase()}.`} testid="usage-problem"
+          action={<Button onClick={() => show(r.c.id)}>See why</Button>}>{r.r.problem}{r.r.deleting && (r.r.deleteAttempts ?? 0) >= 1 ? " You can try again." : ""}</Banner>
       ))}
 
       {rows.length === 0 ? (
@@ -153,9 +176,9 @@ export function Usage({ org, user, runtime, show }: {
       <Drawer open={!!sel} onOpenChange={(o) => { if (!o) show(null); }} kicker="Runtime" title={sel ? who(sel) : ""} testid="usage-drawer"
         footer={sel ? (
           <>
-            {sel.c.status === "deleting" ? (
-              <Button aria-busy={busy === sel.c.id || undefined} onClick={() => { if (!busy) void act(sel.c.id, () => api.deleteCluster(org.id, sel.c.id), `${whose(sel)} is deleted`); }} data-testid="runtime-retry-delete">{busy === sel.c.id ? "Deleting…" : "Try again"}</Button>
-            ) : (
+            {sel.c.status === "deleting" && (sel.r.deleteAttempts ?? 0) >= 1 ? (
+              <Button aria-busy={busy === sel.c.id || undefined} onClick={() => { if (!busy) void retryDelete(sel); }} data-testid="runtime-retry-delete">{busy === sel.c.id ? "Deleting…" : "Try again"}</Button>
+            ) : sel.c.status === "deleting" ? null : (
               <>
                 <Button kind="danger" disabled={busy === sel.c.id} onClick={() => setAsk({ kind: "delete", row: sel })} data-testid="runtime-delete">Delete runtime…</Button>
                 {sel.r.outdated && <Button disabled={busy === sel.c.id} onClick={() => setAsk({ kind: "upgrade", row: sel })} data-testid="runtime-upgrade">Upgrade…</Button>}
@@ -167,16 +190,17 @@ export function Usage({ org, user, runtime, show }: {
         {sel && (
           <>
             {sel.r.problem && (
-              <Banner tone="danger" title={`${sel.r.stateLabel}.`}
-                action={sel.c.status === "deleting" ? <Button aria-busy={busy === sel.c.id || undefined} onClick={() => { if (!busy) void act(sel.c.id, () => api.deleteCluster(org.id, sel.c.id), `${whose(sel)} is deleted`); }} data-testid="usage-retry-delete">{busy === sel.c.id ? "Deleting…" : "Try again"}</Button>
+              <Banner tone={sel.c.status === "deleting" ? "info" : "danger"} title={`${sel.r.stateLabel}.`}
+                action={sel.c.status === "deleting" && (sel.r.deleteAttempts ?? 0) >= 1 ? <Button aria-busy={busy === sel.c.id || undefined} onClick={() => { if (!busy) void retryDelete(sel); }} data-testid="usage-retry-delete">{busy === sel.c.id ? "Deleting…" : "Try again"}</Button>
                   : sel.r.stateLabel === "Can't wake" ? <Button aria-busy={busy === sel.c.id || undefined} onClick={() => { if (!busy) void wake(sel); }} data-testid="usage-wake">{busy === sel.c.id ? "Waking…" : "Try waking again"}</Button> : undefined}>
-                {sel.r.problem}{cap && sel.r.stateLabel === "Can't wake" ? ` The cluster holds ${cap.max_awake === 1 ? "1 runtime" : `${cap.max_awake} runtimes`} awake at once and ${cap.awake} ${cap.awake === 1 ? "is" : "are"} awake. It wakes when one sleeps.` : ""}
+                {sel.r.problem}{sel.r.deleting && (sel.r.deleteAttempts ?? 0) >= 1 ? " You can try again." : ""}{cap && sel.r.stateLabel === "Can't wake" ? ` The cluster holds ${cap.max_awake === 1 ? "1 runtime" : `${cap.max_awake} runtimes`} awake at once and ${cap.awake} ${cap.awake === 1 ? "is" : "are"} awake. It wakes when one sleeps.` : ""}
                 {full === sel.c.id && <span className="mt-1 block font-medium" role="status" data-testid="usage-no-room">Still no room. Put a runtime that is awake to sleep, then try again.</span>}
               </Banner>
             )}
             <Facts rows={[
               ["State", <StatePill key="s" state={sel.r.state} label={sel.r.stateLabel} />],
               ...(sel.live?.wake_error_since ? [["Since", lastActive(sel.live.wake_error_since)] as [string, React.ReactNode]] : []),
+              ...(sel.c.status === "deleting" && (sel.r.deleteAttempts ?? 0) >= 1 && sel.c.last_delete_attempt_at ? [["Last try", when(sel.c.last_delete_attempt_at, Date.now())] as [string, React.ReactNode]] : []),
               ["Projects", sel.projects.length ? <span key="p" className="flex flex-col gap-0.5 wrap-anywhere">{sel.projects.map((p) => <span key={p.id}>{p.name}</span>)}</span> : "None"],
               ["Hosts", sel.r.hosts],
               ...(sel.live?.size?.memory_bytes || sel.storage ? [["Size", [sel.live?.size?.memory_bytes && `${gib(sel.live.size.memory_bytes)} memory`, typeof sel.storage === "number" && `${gib(sel.storage)} storage`].filter(Boolean).join(" · ")] as [string, React.ReactNode]] : []),
@@ -217,10 +241,16 @@ export function Usage({ org, user, runtime, show }: {
           if (!askRow) return;
           try { await api.deleteCluster(org.id, askRow.c.id); }
           catch (e) {
-            // Not gone yet: it is `deleting`, Quark keeps trying. Stay
-            // on the dialog and say so; a refresh here would clear the
-            // banner, so the person sees the failure and can try again.
-            fail(e); return false;
+            const out = deleteOutcome(e);
+            if (out === "unfinished") {
+              // Deletion has begun and goes on by itself: close, reload, say so plainly.
+              setAsk(null); show(null);
+              const fresh = await load();
+              setNotice({ id: askRow.c.id, text: `${whose(askRow)} is being deleted. Quark Cloud keeps trying${tryAgainPart(fresh, askRow.c.id)}.` });
+              return;
+            }
+            if (out === "gone") { setAsk(null); show(null); await load(); toast(`${whose(askRow)} is deleted`); return; }
+            throw e;
           }
           show(null); await load(); toast(`${whose(askRow)} was deleted`);
         }}>

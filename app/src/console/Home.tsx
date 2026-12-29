@@ -201,7 +201,7 @@ export function Home({ org, user, link, runtimeHref }: { org: CloudOrg; user: Cl
                     <span className="truncate text-s text-dim">{p.status !== "ready" ? `${p.status} · ` : ""}Updated {when(p.updated_at, Date.now()).toLowerCase()}</span>
                   </div>
                   {rt && <StatePill state={rt.state} label={rt.stateLabel} className="min-w-0" />}
-                  <ButtonLink href={quarkHref(p.runtime, `#/p/${encodeURIComponent(p.id)}`)} aria-label={`Open ${p.name}`}>Open</ButtonLink>
+                  {!rt?.deleting && <ButtonLink href={quarkHref(p.runtime, `#/p/${encodeURIComponent(p.id)}`)} aria-label={`Open ${p.name}`}>Open</ButtonLink>}
                 </div>
               );
             })}

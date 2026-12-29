@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { startFakePostHog, type FakePostHog } from "./fakePostHog";
+import { startFakePostHog, eventsOf, type FakePostHog } from "./fakePostHog";
 
 const good = (event: string) => ({ event, properties: { token: "phc_test_key", distinct_id: "install-1" } });
 const bad = (event: string) => ({ event, properties: { distinct_id: "install-1" } });
@@ -41,4 +41,21 @@ test("an array and a batch whose second event has no token are refused, and clos
   await expect(fake.close()).rejects.toThrow("the fake host refused an event");
   // The server stopped all the same.
   await expect(fetch(`${fake.url}/e/`, { method: "POST", body: "{}" })).rejects.toThrow();
+});
+
+test("eventsOf reads a batch", () => {
+  expect(eventsOf(JSON.stringify({ api_key: "k", batch: [{ event: "a" }, { event: "b" }] }))).toEqual([{ event: "a" }, { event: "b" }]);
+});
+
+test("eventsOf reads a plain list", () => {
+  expect(eventsOf(JSON.stringify([{ event: "a" }, { event: "b" }]))).toEqual([{ event: "a" }, { event: "b" }]);
+});
+
+test("eventsOf reads a single event", () => {
+  expect(eventsOf(JSON.stringify({ event: "a", timestamp: "2026-12-29T00:00:00.000Z" }))).toEqual([{ event: "a", timestamp: "2026-12-29T00:00:00.000Z" }]);
+});
+
+test("eventsOf throws on a body that cannot be read", () => {
+  expect(() => eventsOf("not json")).toThrow(/not JSON/);
+  expect(() => eventsOf("42")).toThrow(/neither a batch/);
 });

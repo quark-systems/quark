@@ -413,6 +413,9 @@ export const api = {
   suspendCluster: (o: string, id: string) => call<null>("POST", `${org(o)}/data-planes/${encodeURIComponent(id)}/suspend`),
   upgradeCluster: (o: string, id: string) => call<null>("POST", `${org(o)}/data-planes/${encodeURIComponent(id)}/upgrade`),
   deleteCluster: (o: string, id: string) => call<null>("DELETE", `${org(o)}/data-planes/${encodeURIComponent(id)}`),
+  /** Quark Cloud administrators only: forget a `deleting` runtime anyway. The id has to be typed back. */
+  removeClusterAnyway: (o: string, id: string, confirmId: string) =>
+    call<null>("POST", `${org(o)}/data-planes/${encodeURIComponent(id)}/remove`, { confirm_id: confirmId }),
 };
 
 /** How long Quark Cloud took to answer, for its health tile. */

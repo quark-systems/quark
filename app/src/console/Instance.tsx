@@ -6,13 +6,13 @@
 // alarm or follow its link. Names, states and use only, never what is in a project.
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  AlarmRow, Banner, Button, Dialog, Drawer, EmptyState, Facts, FilterChip, GroupChip, Icon, LineChart, Meter, NodeCard, PersonMark,
-  QuarkLoader, SearchBox, SegmentedControl, StackBar, StatePill, StatusDot, StatTile, TreeCell, buttonClass, meterLevel, useToast,
+  AlarmRow, Banner, Button, CopyField, Dialog, Drawer, EmptyState, Facts, Field, FilterChip, GroupChip, Icon, LineChart, Meter, NodeCard, PersonMark,
+  QuarkLoader, SearchBox, SegmentedControl, StackBar, StatePill, StatusDot, StatTile, TextInput, TreeCell, buttonClass, meterLevel, useToast,
   type StackSegment,
 } from "../ui";
-import { api, type HistoryWindow, type InstanceAlarm, type InstanceFleet, type InstanceHistory, type InstanceNode, type InstanceOrg } from "./api";
+import { api, ApiError, type HistoryWindow, type InstanceAlarm, type InstanceFleet, type InstanceHistory, type InstanceNode, type InstanceOrg, type InstanceRuntime } from "./api";
 import {
-  alarmNote, alarmWhen, bytes, checks, checksLine, clock, events, metricsNote, counted, healthLine, holds, hostWord, lasted, matches, nodeWord, onlyWakeNode, orgGroups, runtimeName,
+  alarmNote, alarmWhen, bytes, canRemoveAnyway, checks, checksLine, clock, deletingNote, events, metricsNote, counted, healthLine, holds, hostWord, lasted, matches, nodeWord, onlyWakeNode, orgGroups, runtimeName,
   runtimeWord, sortAlarms, troubled, wakeAction, worst, type Check,
 } from "./instanceModel";
 import { PageHead, SectionHead, Table, Td } from "./kit";
@@ -357,18 +357,22 @@ export function InstanceFleetPage({ runtime }: { runtime: (id: string) => LinkPr
         <SegmentedControl label="Show the fleet" value={view} onChange={setView} testid="instance-fleet-view"
           segments={[{ value: "org", label: "By org" }, { value: "node", label: "By node" }]} />
       </div>
-      {view === "org" ? <FleetByOrg fleet={fleet} openNode={setNode} runtime={runtime} /> : <FleetByNode fleet={fleet} open={setNode} />}
+      {view === "org" ? <FleetByOrg fleet={fleet} openNode={setNode} runtime={runtime} reload={load} /> : <FleetByNode fleet={fleet} open={setNode} />}
       <p className="m-0 text-s text-dim">A runtime is one person's, and holds all their projects in the org. Instance admins see names, states and resource use, never project content, transcripts or code.</p>
       <NodeDrawer fleet={fleet} name={node} close={() => setNode(null)} changed={load} />
     </div>
   );
 }
 
-function FleetByOrg({ fleet, openNode, runtime }: { fleet: InstanceFleet; openNode: (n: string) => void; runtime: (id: string) => LinkProps }) {
+function FleetByOrg({ fleet, openNode, runtime, reload }: { fleet: InstanceFleet; openNode: (n: string) => void; runtime: (id: string) => LinkProps; reload: () => Promise<void> }) {
+  const toast = useToast();
   const [q, setQ] = useState("");
   const [onlyTrouble, setOnlyTrouble] = useState(false);
   const [onlyAwake, setOnlyAwake] = useState(false);
   const [shut, setShut] = useState<Set<string>>(new Set());
+  const [remove, setRemove] = useState<{ r: InstanceRuntime; org: InstanceOrg } | null>(null);
+  const [typed, setTyped] = useState("");
+  useEffect(() => { setTyped(""); }, [remove?.r.id]);
   const bad = useMemo(() => troubled(fleet), [fleet]);
   const toggle = (id: string) => setShut((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   const searching = q.trim() !== "";
@@ -402,10 +406,16 @@ function FleetByOrg({ fleet, openNode, runtime }: { fleet: InstanceFleet; openNo
       rows.push(
         <tr key={r.id} data-testid="fleet-runtime">
           <Td grow><TreeCell depth={1} expanded={hosts.length ? ropen : undefined} onToggle={() => toggle(r.id)}
-            name={<span className="flex min-w-0 items-center gap-2"><PersonMark name={runtimeName(r)} login={r.owner?.login} avatarUrl={r.owner?.avatar_url} size={18} /><a {...runtime(r.id)} className="truncate text-link" data-testid="fleet-runtime-link">{runtimeName(r)}</a></span>}
-            sub={`${r.workers_running ? `${r.workers_running} ${r.workers_running === 1 ? "worker" : "workers"} at work · ` : ""}${r.projects.length ? `Projects: ${r.projects.map((p) => p.name).join(", ")}` : "No projects yet"}`} /></Td>
+            name={<span className="flex min-w-0 items-center gap-2"><PersonMark name={runtimeName(r)} login={r.owner?.login} avatarUrl={r.owner?.avatar_url} size={18} />{r.status === "deleting"
+              ? <span className="truncate" data-testid="fleet-runtime-link">{runtimeName(r)}</span>
+              : <a {...runtime(r.id)} className="truncate text-link" data-testid="fleet-runtime-link">{runtimeName(r)}</a>}</span>}
+            sub={r.status === "deleting" ? deletingNote(r) : `${r.workers_running ? `${r.workers_running} ${r.workers_running === 1 ? "worker" : "workers"} at work · ` : ""}${r.projects.length ? `Projects: ${r.projects.map((p) => p.name).join(", ")}` : "No projects yet"}`} /></Td>
           <Td className="text-s text-dim">Runtime</Td>
-          <Td><StatePill state={s.state} label={s.word} /></Td>
+          <Td>
+            <span className="flex flex-col items-start gap-1.5"><StatePill state={s.state} label={s.word} />
+              {canRemoveAnyway(r) && <Button kind="danger" onClick={() => setRemove({ r, org: o })} data-testid="fleet-remove-anyway">Remove from Quark Cloud anyway</Button>}
+            </span>
+          </Td>
           <Td className="font-mono text-s text-dim">{r.nodes.length ? [...new Set(r.nodes)].map((n) => (
             <button key={n} type="button" onClick={() => openNode(n)} className="mr-1 cursor-pointer border-0 bg-transparent p-0 font-mono text-s text-link hover:underline">{n}</button>)) : "—"}</Td>
           <Td right className="text-s tabular-nums text-dim">{bytes(r.memory_bytes)}</Td>
@@ -436,6 +446,38 @@ function FleetByOrg({ fleet, openNode, runtime }: { fleet: InstanceFleet; openNo
         empty={rows.length === 0 ? <EmptyState title={fleet.orgs.length ? "Nothing matches" : "No orgs yet"}>{fleet.orgs.length ? "Clear the search or the filters." : "Orgs show here once someone creates one."}</EmptyState> : undefined}>
         {rows}
       </Table>
+      <Dialog open={!!remove} onOpenChange={(o) => { if (!o) setRemove(null); }} danger form noCapture testid="remove-anyway"
+        title={remove ? `Remove ${runtimeName(remove.r)}'s runtime from Quark Cloud anyway?` : ""}
+        keep="Keep it" action="Remove from Quark Cloud" running="Removing…" canAct={!!remove && typed === remove.r.id}
+        consequences={["What may be left in the cloud account: the coordinator host, worker hosts, the Projects' encrypted secrets, the saved state and the Cluster's key."]}
+        onAction={async () => {
+          if (!remove) return;
+          try { await api.removeClusterAnyway(remove.org.id, remove.r.id, typed); }
+          catch (e) {
+            if (e instanceof ApiError && (e.code === "not_deleting" || e.status === 404)) {
+              setRemove(null); await reload(); toast("That runtime is no longer being deleted."); return;
+            }
+            if (e instanceof ApiError && e.code === "confirm_mismatch") throw new Error("That isn't the Cluster's id. Type it exactly as shown.");
+            if (e instanceof ApiError && e.code === "delete_not_attempted") throw new Error("No try to delete it has failed yet, so it can't be removed this way.");
+            if (e instanceof ApiError && e.status === 403) throw new Error("Only a Quark Cloud administrator can do this.");
+            throw e;
+          }
+          setRemove(null); await reload(); toast(`${runtimeName(remove.r)}'s runtime was removed from Quark Cloud`);
+        }}>
+        {remove && (
+          <div className="flex flex-col gap-3 ph-no-capture">
+            <p className="m-0">This is {runtimeName(remove.r)}'s runtime, in {remove.org.name}. Quark Cloud then forgets it, and this cannot be undone.</p>
+            <p className="m-0">Quark Cloud does not try again: what is left has to be removed by hand. If its org is being deleted and this is its last runtime, the org is deleted too.</p>
+            <div>
+              <span className="mb-1.5 block text-s text-dim">Cluster id</span>
+              <CopyField label="Cluster id" value={remove.r.id} testid="remove-anyway-id" />
+            </div>
+            <Field label={`Type the Cluster id exactly`}>
+              <TextInput value={typed} mono autoComplete="off" spellCheck={false} className="ph-no-capture" data-testid="remove-anyway-typed" onChange={(e) => setTyped(e.target.value)} />
+            </Field>
+          </div>
+        )}
+      </Dialog>
     </div>
   );
 }

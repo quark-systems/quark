@@ -257,7 +257,7 @@ export function Console() {
           changed={(deleted) => { if (deleted) go({ page: "home", org: null, runtime: null }); void loadMe(); }} />}
         {page === "instance" && <InstanceOverview link={(p) => link(p, org?.id ?? route.org)} go={(p) => go({ page: p, org: org?.id ?? route.org, runtime: null })} />}
         {page === "instance-fleet" && (runtime
-          ? <RuntimePage key={runtime} id={runtime} fleet={link("instance-fleet", org?.id ?? route.org)} />
+          ? <RuntimePage key={runtime} id={runtime} fleet={link("instance-fleet", org?.id ?? route.org)} leave={() => go({ page: "instance-fleet", org: org?.id ?? route.org, runtime: null })} />
           : <InstanceFleetPage runtime={(id) => linkTo({ page: "instance-fleet", org: org?.id ?? route.org, runtime: id })} />)}
         {page === "instance-alarms" && <InstanceAlarms />}
         {page === "instance-access" && <SignIn />}

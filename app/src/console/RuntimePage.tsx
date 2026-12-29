@@ -2,12 +2,12 @@
 // a column for the runtime and each of its worker hosts, a chip for each coordinator and worker, and
 // lines from a project's coordinator to its workers; or the same as a tree. The runtime reports its
 // workers with each heartbeat, so the map is at most a minute behind. Names, states and use only.
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlarmRow, Banner, Button, Dialog, Drawer, EmptyState, Facts, Field, FilterChip, GroupChip, HostColumn, Icon, MapLinks, Meter, QuarkLoader, SectionLabel, SegmentedControl, Select,
   StackBar, StatePill, StatTile, StatusDot, TreeCell, WorkerChip, mapHeight, mapWidth, meterLevel, useToast,
 } from "../ui";
-import { api, type InstanceAlarm, type RuntimeMap, type RuntimeMemory } from "./api";
+import { api, ApiError, type InstanceAlarm, type RuntimeMap, type RuntimeMemory } from "./api";
 import { alarmNote, alarmWhen, bytes, clock, lasted, runtimeName, runtimeWord } from "./instanceModel";
 import { Table, Td } from "./kit";
 import { columns, links, memoryByProject, memoryChoices, summary, upNext, type MapColumn } from "./runtimeMap";
@@ -15,16 +15,43 @@ import { columns, links, memoryByProject, memoryChoices, summary, upNext, type M
 const REFRESH_MS = 30_000;
 type View = "map" | "tree";
 
-export function RuntimePage({ id, fleet }: { id: string; fleet: { href: string; onClick: (e: React.MouseEvent) => void } }) {
+export function RuntimePage({ id, fleet, leave }: { id: string; fleet: { href: string; onClick: (e: React.MouseEvent) => void }; leave: () => void }) {
   const [map, setMap] = useState<RuntimeMap | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [view, setView] = useState<View>(() => (new URLSearchParams(location.search).get("view") === "tree" ? "tree" : "map"));
   const [project, setProject] = useState<string | null>(null);
   const [host, setHost] = useState<string | null>(null);
+  const toast = useToast();
+  const mapRef = useRef<RuntimeMap | null>(null);
+  mapRef.current = map;
+  const goneRef = useRef(false);
+  // A generation, not a flag: StrictMode's first cleanup is not a real
+  // unmount, so only an answer from the current generation may act.
+  const genRef = useRef(0);
+  useEffect(() => { genRef.current += 1; return () => { genRef.current += 1; }; }, []);
+  const leaveRef = useRef(leave);
+  leaveRef.current = leave;
   const load = useCallback(async () => {
-    try { setMap(await api.instanceRuntime(id)); setErr(null); }
-    catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
-  }, [id]);
+    const gen = genRef.current;
+    const alive = () => gen === genRef.current;
+    try {
+      const next = await api.instanceRuntime(id);
+      if (!alive()) return;
+      setMap(next); setErr(null);
+    } catch (e) {
+      if (!alive()) return;
+      // A 404 is Quark Cloud's clear answer that this runtime does not
+      // exist, but only a runtime this page has shown can be "deleted";
+      // a first-load 404 is an old or mistyped address, kept as an error.
+      if (e instanceof ApiError && e.status === 404 && mapRef.current && !goneRef.current) {
+        goneRef.current = true;
+        toast(`${runtimeName(mapRef.current)}'s runtime is deleted.`);
+        leaveRef.current();
+        return;
+      }
+      setErr(e instanceof Error ? e.message : String(e));
+    }
+  }, [id, toast]);
   useEffect(() => {
     void load();
     const t = setInterval(() => { if (!document.hidden) void load(); }, REFRESH_MS);
@@ -64,7 +91,9 @@ export function RuntimePage({ id, fleet }: { id: string; fleet: { href: string; 
         <SegmentedControl label="Show the runtime" value={view} onChange={setView} testid="runtime-view" segments={[{ value: "tree", label: "Tree" }, { value: "map", label: "Map" }]} />
       </div>
       {err && <Banner tone="danger" title="The last refresh didn't work.">{err}</Banner>}
-      {map.wake_error && <Banner tone="danger" title="This runtime can't wake.">{map.wake_error}</Banner>}
+      {map.status === "deleting"
+        ? <Banner tone="info" title="This runtime is being deleted." testid="runtime-deleting" />
+        : map.wake_error && <Banner tone="danger" title="This runtime can't wake.">{map.wake_error}</Banner>}
       {!map.reported_at
         ? <Banner title="Its workers aren't known yet.">{awake ? "This runtime hasn't reported them. One on an older release does once it is upgraded." : "It reports them once it wakes on a current release."}</Banner>
         : !awake && <Banner title={`${s.word}. This is what it last reported, ${lasted(map.reported_at)} ago.`} />}
@@ -77,7 +106,7 @@ export function RuntimePage({ id, fleet }: { id: string; fleet: { href: string; 
         <span className="text-xs font-semibold tracking-[0.04em] text-faint uppercase">Up next</span>
         <span className="min-w-0 flex-1 text-s text-fg wrap-anywhere">{upNext(map, picked)}</span>
       </div>
-      {map.memory && <Memory map={map} memory={map.memory} changed={load} />}
+      {map.memory && map.status !== "deleting" && <Memory map={map} memory={map.memory} changed={load} />}
       <p className="m-0 max-w-[760px] text-s text-dim">
         {view === "map" && "Lines join a project's coordinator to its workers; dashed, the worker's host is down or connecting. "}
         {more > 0 && `${more} more workers aren't shown. `}

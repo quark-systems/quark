@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { alarmNote, alarmWhen, bytes, checks, checksLine, events, metricsNote, healthLine, hostWord, lasted, matches, nodeWord, orgGroups, runtimeName, runtimeWord, sortAlarms, worst } from "./instanceModel";
+import { alarmNote, alarmWhen, bytes, canRemoveAnyway, checks, checksLine, deletingNote, events, healthLine, holds, hostWord, lasted, matches, metricsNote, nodeWord, orgGroups, runtimeName, runtimeWord, sortAlarms, troubled, worst } from "./instanceModel";
 import { isInstancePage, pageFor, pageHref, readRoute } from "./route";
 import type { InstanceAlarm, InstanceFleet, InstanceNode } from "./api";
 import { RULES } from "./SignIn";
@@ -61,6 +61,13 @@ describe("instance words", () => {
     expect(runtimeWord({ status: "active", state: "running", wake_error: null }).word).toBe("Awake");
     expect(runtimeWord({ status: "active", state: "suspended", wake_error: "no room" }).word).toBe("Can't wake");
     expect(runtimeWord({ status: "pending", state: null, wake_error: null }).word).toBe("Starting");
+    expect(runtimeWord({ status: "deleting", state: null, wake_error: null })).toEqual({ state: "queued", word: "Deleting" });
+    expect(runtimeWord({ status: "deleting", state: "running", wake_error: "no room" }).word).toBe("Deleting");
+    expect(deletingNote({ delete_attempts: 0, last_delete_attempt_at: "2026-12-18T09:59:00Z" }, NOW)).not.toMatch(/failed/i);
+    expect(deletingNote({ delete_attempts: 1, last_delete_attempt_at: "2026-12-18T09:35:00Z" }, NOW)).toContain("Last try was 25 min ago");
+    expect(canRemoveAnyway({ status: "deleting", delete_attempts: 0 })).toBe(false);
+    expect(canRemoveAnyway({ status: "deleting", delete_attempts: 1 })).toBe(true);
+    expect(canRemoveAnyway({ status: "active", delete_attempts: 1 })).toBe(false);
     expect(hostWord("failed")).toEqual({ state: "failed", word: "Down" });
     expect(nodeWord(node({ ready: false })).word).toBe("Not ready");
     expect(nodeWord(node({ memory: use(93) })).word).toBe("Memory pressure");
@@ -90,6 +97,15 @@ describe("checks and recent events", () => {
     const c = checks(fleet());
     expect(checksLine(c)).toBe(`${c.length} of ${c.length} pass`);
     expect(c.find((x) => x.name === "Releases")?.detail).toBe("2 of 3 runtimes on 2026.12.18.4; the rest move as they wake");
+  });
+  it("counts a deletion that has failed once as troubled, and a first try as not", () => {
+    const f = fleet();
+    const deleting = (id: string, attempts: number) => ({ id, status: "deleting", delete_attempts: attempts, last_delete_attempt_at: "2026-12-18T09:35:00Z", state: null, owner: null, last_seen: null, wake_error: null, wake_error_since: null, memory_bytes: null, nodes: [], worker_hosts: null, projects: [] });
+    f.orgs[0].runtimes.push(deleting("d0", 0) as never, deleting("d1", 1) as never);
+    const t = troubled(f);
+    expect(t.runtimes.has("d1")).toBe(true);
+    expect(t.runtimes.has("d0")).toBe(false);
+    expect(holds(node({ runtimes: ["d1", "r0"] }), f)).toBe("2 runtimes");
   });
   it("flags a silent gateway, nodes not ready, work waiting for room and missing metrics", () => {
     const f = fleet({ cluster_reachable: false, metrics: { ok: false, problem: "Prometheus timed out", problems: [] } });

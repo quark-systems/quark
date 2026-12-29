@@ -18,6 +18,10 @@ describe("a project's state", () => {
     expect(projectState({ status: "ready", activity: "needs_you" }, rt({}))).toMatchObject({ state: "needs", label: "Needs you", attention: true });
     expect(projectState({ status: "ready", activity: "idle" }, rt({})).label).toBe("Idle");
   });
+  it("is calm while its runtime is being deleted, not an error", () => {
+    expect(projectState({ status: "ready", activity: "working" }, rt({ state: "queued", stateLabel: "Deleting", filter: "attention", problem: "Being deleted.", deleting: true })))
+      .toEqual({ state: "queued", label: "Deleting", attention: false, problem: "Being deleted.", deleting: true });
+  });
   it("falls back to whether it is running", () => {
     expect(projectState({ status: "ready" }, rt({})).label).toBe("Running");
     expect(projectState({ status: "cloning" }, rt({})).label).toBe("Cloning");

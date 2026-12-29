@@ -125,6 +125,7 @@ export function waiting(m: Pick<RuntimeMap, "workers">, project: string | null =
 /** The "Up next" line. */
 export function upNext(m: RuntimeMap, project: string | null = null): string {
   const n = waiting(m, project).length;
+  if (m.status === "deleting") return "This runtime is being deleted, so nothing new starts here.";
   if (!n) return "No workers waiting.";
   const some = `${plural(n, "worker")} waiting: ${waiting(m, project).slice(0, 3).map((w) => w.title).join(", ")}${n > 3 ? ` and ${n - 3} more` : ""}.`;
   return m.state === "running" ? some : `${some} ${n === 1 ? "It starts" : "They start"} when the runtime wakes.`;

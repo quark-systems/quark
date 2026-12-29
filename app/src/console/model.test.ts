@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { clusterRow, hours, matches, summary, when } from "./model";
+import { clusterRow, deleteOutcome, deletingText, hours, matches, needsAttention, summary, when } from "./model";
+import { ApiError } from "./api";
 import type { CloudCluster, OrgMember } from "./api";
 
 const now = Date.parse("2026-12-13T12:00:00Z");
@@ -36,9 +37,36 @@ describe("clusterRow", () => {
   });
   it("shows a Cluster being deleted, with no way to open, wake or upgrade it", () => {
     expect(clusterRow(cluster({ status: "deleting" }), undefined, [], now)).toMatchObject({
-      state: "queued", stateLabel: "Deleting…", filter: "attention",
-      problem: "This runtime is being deleted. Quark will keep trying, and you can try again.",
+      state: "queued", stateLabel: "Deleting", filter: "attention", outdated: false,
+      problem: "This runtime is being deleted.",
+      deleteAttempts: 0,
     });
+  });
+  it("says nothing about a failure while the first try still runs", () => {
+    const r = clusterRow(cluster({ status: "deleting", delete_attempts: 0, last_delete_attempt_at: "2026-12-13T11:55:00Z" }), undefined, [], now);
+    expect(r.problem).not.toMatch(/failed|last try/i);
+    expect(r.state).toBe("queued");
+  });
+  it("says Quark Cloud keeps trying, with the last try, after a failed try", () => {
+    const r = clusterRow(cluster({ status: "deleting", delete_attempts: 2, last_delete_attempt_at: "2026-12-13T11:30:00Z" }), undefined, [], now);
+    expect(r.problem).toBe("Quark Cloud keeps trying to delete this runtime. Last try was 30 min ago.");
+    expect(r.problem).not.toContain("try again");
+    expect(r.lastDeleteAttempt).toBe("2026-12-13T11:30:00Z");
+  });
+  it("words the tries for other pages too", () => {
+    expect(deletingText(0, null, now)).not.toMatch(/failed/i);
+    expect(deletingText(1, "2026-12-13T11:59:00Z", now)).toContain("Last try was 1 min ago");
+  });
+  it("tells a delete that is not finished from one that is already gone", () => {
+    expect(deleteOutcome(new ApiError("not finished", 502, "delete_unfinished"))).toBe("unfinished");
+    expect(deleteOutcome(new ApiError("gone", 404, "not_found"))).toBe("gone");
+    expect(deleteOutcome(new ApiError("other", 500, "boom"))).toBeNull();
+    expect(deleteOutcome(new Error("nope"))).toBeNull();
+  });
+  it("needs attention only once a deletion try has failed", () => {
+    expect(needsAttention(clusterRow(cluster({ status: "deleting", delete_attempts: 0 }), undefined, [], now))).toBe(false);
+    expect(needsAttention(clusterRow(cluster({ status: "deleting", delete_attempts: 1 }), undefined, [], now))).toBe(true);
+    expect(needsAttention(clusterRow(cluster({ status: "failed" }), undefined, [], now))).toBe(true);
   });
   it("says so when the owner isn't known", () => {
     expect(clusterRow(cluster({ created_by: null }), undefined, [matt], now).owner).toBe("—");
