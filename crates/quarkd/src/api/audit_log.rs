@@ -421,49 +421,21 @@ pub async fn put_settings(
             ));
         }
     };
-    let person = person.map(|Extension(p)| p);
-    let access = access.map(|Extension(a)| a);
-    // The declared person, when this Quark has one and the request
-    // carried no person: resolved before the transaction, which
-    // cannot call back into the store. `local_person()` returns
-    // `None` where a gate verifies people.
-    let declared = if person.is_none() {
-        db(&state, |s| s.local_person()).await.unwrap_or(None)
-    } else {
-        None
-    };
+    // Actor and accountable person come from `AuditCall`, as for
+    // every other audit entry: resolved before the transaction,
+    // which cannot call back into the store. No project, so the
+    // writer's fallback is the declared person on the entry.
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     let retention = db(&state, move |s| {
         s.change_audit_retention(new, |old, new| {
             let fmt = |d: Option<i64>| d.map_or_else(|| "keep_all".to_string(), |d| d.to_string());
-            let mut entry = crate::store::AuditEntry::new(
+            let entry = crate::store::AuditEntry::new(
                 "audit_log.change_retention",
                 "audit_log",
                 format!("retention:{}->{}", fmt(old), fmt(new)),
             )
             .with_result(crate::store::AuditResult::Done);
-            let actor = person.clone().or_else(|| declared.clone());
-            match actor {
-                Some(person) => {
-                    let device = access.as_ref().map(|a| a.device.clone());
-                    entry = entry.by_person(person.clone(), device);
-                    if person.is_proven() {
-                        entry = entry.asked_by(person);
-                    } else {
-                        // No project, so the writer's fallback is
-                        // the declared person on the entry.
-                        entry.declared = Some(person);
-                    }
-                }
-                None => match &access {
-                    Some(a) => {
-                        entry = entry.by_device(a.device.clone());
-                    }
-                    None => {
-                        entry.actor_kind = crate::store::AuditActorKind::Unknown;
-                    }
-                },
-            }
-            entry
+            audit.apply_actor(entry)
         })
     })
     .await?;

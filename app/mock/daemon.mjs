@@ -1916,6 +1916,12 @@ const AUDIT_ENTRIES = [
     accountable: { source: "asked", ...auditPerson({ name: null, email: "only-email@example.test" }) }, before: null, after: null, count: null },
   { seq: 49, id: "audit-49", format_version: 1, unknown_format: false, ts: "2026-12-28T09:00:00Z", action: "audit_log.change_retention", result: "done", target_kind: "audit_log", target_id: "retention:90->365", project_id: null,
     actor: { kind: "person", ...auditPerson() }, accountable: { source: "asked", ...auditPerson() }, before: null, after: null, count: null },
+  { seq: 50, id: "audit-50", format_version: 1, unknown_format: false, ts: "2026-12-24T13:00:00Z", action: "secret.create", result: "done", target_kind: "project_secret", target_id: "sec_declared1", project_id: "quark",
+    actor: { kind: "person", issuer: "urn:quark:instance:inst_1", subject: "rand_1", name: null, email: null, proof: "declared", proven: false },
+    accountable: { source: "declared", issuer: "urn:quark:instance:inst_1", subject: "rand_1", name: null, email: null, proof: "declared", proven: false }, before: null, after: null, count: null },
+  { seq: 51, id: "audit-51", format_version: 1, unknown_format: false, ts: "2026-12-24T14:00:00Z", action: "secret.delete", result: "done", target_kind: "project_secret", target_id: "sec_dev1", project_id: "quark",
+    actor: { kind: "device", issuer: null, subject: null, name: null, email: null, proof: null, proven: false, device_id: "dev_phone_1", id: null },
+    accountable: { source: "declared", issuer: "urn:quark:instance:inst_1", subject: "rand_1", name: null, email: null, proof: "declared", proven: false }, before: null, after: null, count: null },
 ];
 const telemetryEvents = [];
 const telemetryStatus = () => ({

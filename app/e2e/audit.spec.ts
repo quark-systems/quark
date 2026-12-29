@@ -42,7 +42,7 @@ test("list is newest first by default and oldest first on switch, with a pruned 
   await open(page);
   const list = page.getByTestId("audit-list");
   await expect(list).toBeVisible();
-  await expect(list.getByTestId("audit-entry").first()).toHaveAttribute("data-seq", "49");
+  await expect(list.getByTestId("audit-entry").first()).toHaveAttribute("data-seq", "51");
   await expect(list.getByTestId("audit-entry").last()).toHaveAttribute("data-seq", "41");
   await expect(page.getByTestId("audit-pruned-note")).toContainText("deleted by age");
   await expect(page.getByTestId("audit-intro")).toContainText("365 days");
@@ -50,7 +50,7 @@ test("list is newest first by default and oldest first on switch, with a pruned 
   await page.getByTestId("audit-order").click();
   await page.getByRole("option", { name: "Oldest first" }).click();
   await expect(list.getByTestId("audit-entry").first()).toHaveAttribute("data-seq", "41");
-  await expect(list.getByTestId("audit-entry").last()).toHaveAttribute("data-seq", "49");
+  await expect(list.getByTestId("audit-entry").last()).toHaveAttribute("data-seq", "51");
   await expect(page.getByTestId("audit-entry").filter({ hasText: "Changed how long entries are kept" }).first())
     .toContainText("90 days to 365 days");
 });
@@ -67,7 +67,7 @@ test("filters by action domain and result, and paging appends", async ({ page })
   await page.getByTestId("audit-filter-action").click();
   await page.getByRole("option", { name: "Secret actions" }).click();
   await expect(page.getByTestId("audit-entry")).toHaveCount(3);
-  await expect(page.getByTestId("audit-entry").first()).toContainText("Set a secret");
+  await expect(page.getByTestId("audit-entry").first()).toContainText("Deleted a secret");
   await page.getByTestId("audit-filter-result").click();
   await page.getByRole("option", { name: "Failed" }).click();
   await expect(page.getByTestId("audit-entry")).toHaveCount(1);
@@ -76,7 +76,7 @@ test("filters by action domain and result, and paging appends", async ({ page })
 
 test("details show sign-in ids, an unconfirmed person, and Only this person chips", async ({ page }) => {
   await open(page);
-  await page.getByTestId("audit-entry").filter({ hasText: "Deleted a secret" }).click();
+  await page.getByTestId("audit-entry").filter({ hasText: "sec_cosign" }).click();
   await expect(page.getByTestId("audit-details")).toBeVisible();
   await expect(page.getByTestId("audit-unconfirmed-help")).toContainText("Not confirmed by a sign-in");
   await expect(page.getByTestId("audit-details")).toContainText("user-ada");
@@ -87,6 +87,30 @@ test("details show sign-in ids, an unconfirmed person, and Only this person chip
   // Grace Hopper's entry is gone.
   await expect(page.getByTestId("audit-entry")).not.toHaveCount(0);
   await expect(page.getByTestId("audit-list")).not.toContainText("Grace Hopper");
+});
+
+test("a declared entry reads as this computer, and a device stays a device", async ({ page }) => {
+  await open(page);
+  // The list: a declared actor is this computer, not confirmed; a
+  // device actor stays a device.
+  const declared = page.getByTestId("audit-entry").filter({ hasText: "sec_declared1" }).first();
+  await expect(declared).toContainText("This computer");
+  await expect(declared).toContainText("not confirmed by a sign-in");
+  const device = page.getByTestId("audit-entry").filter({ hasText: "sec_dev1" }).first();
+  // Actor is the device; the accountable column is the declared
+  // person, so "This computer" appears only for the accountable.
+  await expect(device).toContainText("A device");
+  await expect(device).toContainText("This computer");
+  // Details for the declared entry: why, in plain words.
+  await declared.click();
+  await expect(page.getByTestId("audit-details")).toContainText("nobody signs in on this Quark");
+  await page.keyboard.press("Escape");
+  // Details for the device entry: the device id, and the same why
+  // for its declared accountable person.
+  await device.click();
+  await expect(page.getByTestId("audit-details")).toContainText("dev_phone_1");
+  await expect(page.getByTestId("audit-details")).toContainText("nobody signs in on this Quark");
+  await expect(page.getByTestId("audit-details")).toContainText("not confirmed by a sign-in");
 });
 
 test("details for a newer-format entry say so, and refused shows its count", async ({ page }) => {
@@ -246,14 +270,14 @@ test("switching connection drops the old filter and rows", async ({ page }) => {
     await page.goto("/?daemon=http://127.0.0.1:7521#/about");
     await page.evaluate(() => { location.hash = "#/audit-log"; });
     await expect(page.getByTestId("audit-entry")).toHaveCount(3);
-    await page.getByTestId("audit-entry").filter({ hasText: "Set a secret" }).click();
+    await page.getByTestId("audit-entry").filter({ hasText: "sec_declared1" }).click();
     await page.getByTestId("audit-only-person").click();
     await expect(page.getByTestId("audit-chip-person")).toBeVisible();
     const seen: any[] = [];
     page.on("request", (r) => { if (r.url().includes("7392/v1/audit-log/search")) seen.push(r.postDataJSON?.()); });
     await page.goto("/?daemon=http://127.0.0.1:7392#/audit-log");
-    await expect(page.getByTestId("audit-entry").first()).toHaveAttribute("data-seq", "49");
-    await expect(page.getByTestId("audit-entry")).toHaveCount(9);
+    await expect(page.getByTestId("audit-entry").first()).toHaveAttribute("data-seq", "51");
+    await expect(page.getByTestId("audit-entry")).toHaveCount(11);
     await expect(page.getByTestId("audit-chip-person")).toHaveCount(0);
     expect(seen.length).toBeGreaterThan(0);
     for (const b of seen) expect(b?.subject).toBeUndefined();
@@ -265,7 +289,7 @@ test("phone width: who and result stay visible and filters stay usable", async (
   await open(page);
   await expect(page.getByTestId("audit-list")).toBeVisible();
   await expect(page.getByTestId("audit-entry").first()).toContainText("Done");
-  await expect(page.getByTestId("audit-entry").first()).toContainText("Ada Lovelace");
+  await expect(page.getByTestId("audit-entry").filter({ hasText: "Ada Lovelace" }).first()).toContainText("Done");
   const overflow = await page.evaluate(() => {
     const el = document.querySelector(".screen.scroll") as HTMLElement;
     const row = document.querySelector("[data-testid='audit-entry']") as HTMLElement;
@@ -283,7 +307,7 @@ test("1024px: nothing is cut without a way to read it", async ({ page }) => {
   await open(page);
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   expect(overflow).toBeLessThanOrEqual(1);
-  await expect(page.getByTestId("audit-entry").first()).toContainText("confirmed by sign-in");
+  await expect(page.getByTestId("audit-entry").filter({ hasText: "confirmed by sign-in" }).first()).toBeVisible();
 });
 
 test("a filter change while Load more is running resets the button and drops the late page", async ({ page }) => {
@@ -330,7 +354,7 @@ test("switching connection in the app drops rows, drawer and filter without a re
     // hash so the app records this connection's last route.
     await page.goto("/?daemon=http://127.0.0.1:7392#/about");
     await page.evaluate(() => { location.hash = "#/audit-log"; });
-    await expect(page.getByTestId("audit-entry")).toHaveCount(9);
+    await expect(page.getByTestId("audit-entry")).toHaveCount(11);
     // Second connection: capped, last left on the audit page too.
     const capSet = await fetch("http://127.0.0.1:7521/mock/audit-mode", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ audit_limit_cap: 3 }) });
     expect(capSet.ok).toBe(true);
@@ -339,7 +363,7 @@ test("switching connection in the app drops rows, drawer and filter without a re
     await page.goto("/?daemon=http://127.0.0.1:7521#/about");
     await page.evaluate(() => { location.hash = "#/audit-log"; });
     await expect(page.getByTestId("audit-entry")).toHaveCount(3);
-    await page.getByTestId("audit-entry").filter({ hasText: "Set a secret" }).click();
+    await page.getByTestId("audit-entry").filter({ hasText: "sec_declared1" }).click();
     await expect(page.getByTestId("audit-details")).toBeVisible();
     await page.getByTestId("audit-only-person").click();
     await expect(page.getByTestId("audit-chip-person")).toBeVisible();
@@ -352,8 +376,8 @@ test("switching connection in the app drops rows, drawer and filter without a re
     // Switch back through the app's own connection switcher, no reload.
     await page.getByTestId("connection-switcher").click();
     await page.getByTestId("ui-menu").getByTestId("connection-daemon:http://127.0.0.1:7392").click();
-    await expect(page.getByTestId("audit-entry")).toHaveCount(9);
-    await expect(page.getByTestId("audit-entry").first()).toHaveAttribute("data-seq", "49");
+    await expect(page.getByTestId("audit-entry")).toHaveCount(11);
+    await expect(page.getByTestId("audit-entry").first()).toHaveAttribute("data-seq", "51");
     await expect(page.getByTestId("audit-chip-person")).toHaveCount(0);
     await expect(page.getByTestId("audit-details")).toHaveCount(0);
     expect(await page.evaluate(() => (window as unknown as Record<string, string>).__mark)).toBe(mark);
@@ -549,12 +573,12 @@ test("a late page of entries from a former sign-in does not land", async ({ page
   await setMode(page, { mode: "ok", audit_limit_cap: 3, audit_delay_ms: 0 });
   await page.getByTestId("sign-in-again").click();
   await expect(page.getByTestId("audit-entry")).toHaveCount(3);
-  await expect(page.getByTestId("audit-entry").first()).toHaveAttribute("data-seq", "49");
+  await expect(page.getByTestId("audit-entry").first()).toHaveAttribute("data-seq", "51");
   // The delayed page arrives as data, after the new sign-in's load: it must
   // be dropped, not appended to the new sign-in's rows.
   await settle(page, await latePage);
   await expect(page.getByTestId("audit-entry")).toHaveCount(3);
-  await expect(page.getByTestId("audit-entry").first()).toHaveAttribute("data-seq", "49");
+  await expect(page.getByTestId("audit-entry").first()).toHaveAttribute("data-seq", "51");
 });
 
 test("while signed out the audit page makes no further requests", async ({ page }) => {
@@ -597,7 +621,7 @@ test("a retention save answered after a connection switch sends no old filter to
     });
     // First Quark: person filter set, retention save delayed.
     await page.goto("/?daemon=http://127.0.0.1:7392#/audit-log");
-    await page.getByTestId("audit-entry").filter({ hasText: "Set a secret" }).click();
+    await page.getByTestId("audit-entry").filter({ hasText: "sec_declared1" }).click();
     await expect(page.getByTestId("audit-details")).toBeVisible();
     await page.getByTestId("audit-only-person").click();
     await expect(page.getByTestId("audit-chip-person")).toBeVisible();

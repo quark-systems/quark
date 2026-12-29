@@ -63,21 +63,24 @@ The actor also has a `kind` (`AuditActorKind`): `person`, `device`,
 `coordinator`, `worker`, `automatic_rule`, `issue_tracker`, `quark`, or
 `unknown`.
 A person and a device can both be present — a paired device acting as
-the person it was tied to keeps its device id beside the person. When
-a caller made the change, no person came with it, and
-`Store::local_person()` returns the declared person (a plain desktop,
-`Paired` or `Open` Quark), the actor is that person: kind `person`,
-proof `declared`, never proven, with no name and no email, and a
-paired device's id stays beside them. The declared person is made by
-Quark itself from the stored instance identity, never claimed by a
-caller, and `declared` means nobody checked — an agent's local call
-included. Where a gate checks people (Quark Cloud, OIDC, a trusted
-gateway with or without the signed note) there is no declared
-person, so a call without a person stays `unknown`. When Quark proves
-neither, the actor is `unknown` and every identity field is null; a
-claimed identity from a header is never written as a person. Quark's
-own background work is not a call a caller made and never names the
-declared person.
+the person it was tied to keeps its device id beside the person. A
+paired device with no person stays the actor: kind `device` with its
+id, as before, because Quark knows it was that device; the declared
+person never stands in for it. Only a call with neither a person nor
+a device, made by a caller, takes the declared person as actor: when
+`Store::local_person()` returns one (a plain desktop, `Paired` or
+`Open` Quark), the actor is that person — kind `person`, proof
+`declared`, never proven, with no name and no email. The accountable
+person does not change with the actor: the owner, else the declared
+person. The declared person is made by Quark itself from the stored
+instance identity, never claimed by a caller, and `declared` means
+nobody checked — an agent's local call included. Where a gate checks
+people (Quark Cloud, OIDC, a trusted gateway with or without the
+signed note) there is no declared person, so a call without a person
+stays `unknown`. When Quark proves neither, the actor is `unknown`
+and every identity field is null; a claimed identity from a header
+is never written as a person. Quark's own background work is not a
+call a caller made and never names the declared person.
 
 `action` is a plain verb for what was tried (§ Names). `result` carries
 how it went: `done`, `failed`, `refused` (the gate said no before the

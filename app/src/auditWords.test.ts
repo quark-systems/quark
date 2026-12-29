@@ -43,7 +43,7 @@ describe("proof and people", () => {
     // A declared person reads as this computer, not confirmed, and
     // why they are accountable says so without claiming a sign-in.
     expect(accountableWords({ source: "declared", ...person({ name: null, email: null, proof: "declared", proven: false }) }))
-      .toBe("This computer · not confirmed by a sign-in · the declared person on this Quark");
+      .toBe("This computer · not confirmed by a sign-in · nobody signs in on this Quark");
     expect(accountableWords({ source: "not_known", proven: false })).toBe("Not known");
     expect(accountableWords({ source: "not_recorded", proven: false })).toBe("Not known");
   });

@@ -31,12 +31,6 @@ pub(crate) struct AuditCall {
 }
 
 impl AuditCall {
-    /// The person behind this call, when Quark names one: the
-    /// verified person from the request, else the declared person.
-    fn actor_person(&self) -> Option<Person> {
-        self.person.clone().or_else(|| self.declared.clone())
-    }
-
     /// The declared person to fall back to for accountability: the
     /// declared person, or a person the request carried that was
     /// not proven. A proven person is `asked`, never this.
@@ -61,25 +55,39 @@ impl AuditCall {
         ))
     }
 
-    /// Sets the actor from the person behind the call (verified, or
-    /// declared), keeping a paired device's id beside them; a
-    /// device alone stays a device, and no person at all is
-    /// unknown.
-    fn actor(&self, entry: AuditEntry) -> AuditEntry {
-        match self.actor_person() {
-            Some(person) => {
-                let device = self.access.as_ref().map(|a| a.device.clone());
-                entry.by_person(person, device)
-            }
-            None => match &self.access {
-                Some(a) => entry.by_device(a.device.clone()),
-                None => {
-                    let mut entry = entry;
-                    entry.actor_kind = crate::store::AuditActorKind::Unknown;
-                    entry
-                }
-            },
+    /// Sets the actor from the call: a verified person, keeping a
+    /// paired device's id beside them; else a paired device on its
+    /// own, as a device (Quark knows it was that device); else the
+    /// declared person, when the call had neither a person nor a
+    /// device; else unknown. The declared person is an accountable
+    /// fallback, not a device's stand-in.
+    pub(crate) fn actor(&self, entry: AuditEntry) -> AuditEntry {
+        if let Some(person) = &self.person {
+            let device = self.access.as_ref().map(|a| a.device.clone());
+            return entry.by_person(person.clone(), device);
         }
+        if let Some(a) = &self.access {
+            return entry.by_device(a.device.clone());
+        }
+        if let Some(declared) = &self.declared {
+            return entry.by_person(declared.clone(), None);
+        }
+        let mut entry = entry;
+        entry.actor_kind = crate::store::AuditActorKind::Unknown;
+        entry
+    }
+
+    /// Sets the actor, then the accountable person when a proven
+    /// person asked; otherwise the declared person is carried on
+    /// the entry, for the writer's owner-then-declared fallback.
+    pub(crate) fn apply_actor(&self, entry: AuditEntry) -> AuditEntry {
+        let mut entry = self.actor(entry);
+        if let Some(person) = self.person.as_ref().filter(|p| p.is_proven()) {
+            entry = entry.asked_by(person.clone());
+        } else {
+            entry.declared = self.declared_candidate();
+        }
+        entry
     }
 }
 
@@ -88,9 +96,10 @@ impl AuditCall {
     /// pair is mapped to the plain verb plus a result: `deleted`
     /// becomes `secret.delete` with result `done`, `delete_failed`
     /// becomes the same action with result `failed`, and
-    /// `delete_requested` with result `requested`. The actor is the
-    /// person behind the call, the declared person included. The
-    /// accountable person is a proven person who asked; otherwise
+    /// `delete_requested` with result `requested`. The actor is a
+    /// verified person, else a paired device, else the declared
+    /// person. The accountable person is a proven person who
+    /// asked; otherwise
     /// the writer falls back to the Project's owner, then to the
     /// declared person carried on the entry, then to not known.
     pub fn record(
@@ -114,15 +123,9 @@ impl AuditCall {
         let mut entry =
             AuditEntry::new(format!("{domain}.{verb}"), kind, secret_name).with_result(result);
         entry.project_id = project_id;
-        entry = self.actor(entry);
-        if let Some(person) = self.person.as_ref().filter(|p| p.is_proven()) {
-            entry = entry.asked_by(person.clone());
-        } else {
-            // The owner is not known here, so the writer decides
-            // owner, then declared, then not known.
-            entry.declared = self.declared_candidate();
-        }
-        entry
+        // The owner is not known here, so the writer decides owner,
+        // then declared, then not known.
+        self.apply_actor(entry)
     }
 
     /// [`AuditCall::record`], but with a Project owner captured before
@@ -278,7 +281,16 @@ impl AuditCall {
             declared: None,
         };
         if call.person.is_none() {
-            call.declared = db(state, |s| s.local_person()).await.unwrap_or(None);
+            call.declared = match db(state, |s| s.local_person()).await {
+                Ok(declared) => declared,
+                Err(e) => {
+                    tracing::warn!(
+                        error = ?e,
+                        "could not resolve the declared person for an audit entry"
+                    );
+                    None
+                }
+            };
         }
         call
     }
@@ -603,6 +615,32 @@ mod tests {
         assert!(!row.actor_known);
         assert_eq!(row.accountable_source, "not_known");
         assert_eq!(row.accountable_subject, None);
+    }
+
+    #[test]
+    fn a_paired_device_stays_the_actor_not_the_declared_person() {
+        let (store, id) = store_with_project("PairedDevice");
+        // The pairing store is unused here: only the device id
+        // matters for the actor.
+        let pairing = std::sync::Arc::new(crate::pairing::Pairing::new(
+            std::sync::Arc::new(Store::open_in_memory().unwrap()),
+            std::net::SocketAddr::from(([127, 0, 0, 1], 7380)),
+            None,
+        ));
+        let audit = AuditCall {
+            person: None,
+            access: Some(crate::pairing::Access::for_device(
+                "dev_phone_1".into(),
+                pairing,
+            )),
+            declared: Some(declared_person()),
+        };
+        let row = write_record(&store, &audit, Some(&id));
+        assert_eq!(row.actor_kind, "device");
+        assert_eq!(row.actor_device_id.as_deref(), Some("dev_phone_1"));
+        assert_eq!(row.issuer, None);
+        // Accountability is unchanged: no owner, so declared.
+        assert_eq!(row.accountable_source, "declared");
     }
 
     #[test]
