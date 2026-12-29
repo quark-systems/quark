@@ -10,6 +10,7 @@ import { initRemote } from "./remote";
 import { initConnections, reportConnectionState } from "./connections";
 import { connectionId } from "./api/client";
 import { startActivityPings } from "./activity";
+import { watchWebSession } from "./webSession";
 import { startAwayWatch } from "./away";
 import { watchParts } from "./parts";
 
@@ -28,6 +29,7 @@ subscribe(() => {
     reportConnectionState({ asleep: false, last_error: null, projects, ...(signIn ? { signed_in: true } : {}) });
   } else if (s.error && !s.health) reportConnectionState({ last_error: s.error });
 });
+watchWebSession();
 void start();
 startActivityPings();
 startAwayWatch();

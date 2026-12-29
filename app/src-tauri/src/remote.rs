@@ -5,9 +5,10 @@
 //! lives in the Keychain, shared with QuarkBar. The webview only ever holds
 //! short-lived Cluster tokens.
 
+use crate::connections::{emit_signin_changed, signin_changed};
 use quark_client::{Cloud, DataPlaneEntry, DataPlaneToken};
 use serde_json::Value;
-use tauri::AppHandle;
+use tauri::{AppHandle, WebviewWindow};
 
 pub fn cloud() -> Cloud {
     let store = quark_client::Store::open_default();
@@ -17,19 +18,25 @@ pub fn cloud() -> Cloud {
 
 #[tauri::command]
 pub async fn remote_sign_in(
+    window: WebviewWindow,
     app: AppHandle,
     cloud: tauri::State<'_, Cloud>,
     control: String,
 ) -> Result<Value, String> {
     use tauri_plugin_opener::OpenerExt;
     let device = quark_client::cloud::device_name("Quark app");
-    cloud
+    let me = cloud
         .sign_in(&control, &device, |url| {
             app.opener()
                 .open_url(url, None::<&str>)
                 .map_err(|e| e.to_string())
         })
-        .await
+        .await?;
+    emit_signin_changed(
+        &app,
+        signin_changed("cloud", Some(&control), None, Some(window.label())),
+    );
+    Ok(me)
 }
 
 #[tauri::command]
@@ -88,10 +95,17 @@ pub async fn remote_link_github(
 
 #[tauri::command]
 pub async fn remote_sign_out(
+    window: WebviewWindow,
+    app: AppHandle,
     cloud: tauri::State<'_, Cloud>,
     control: String,
 ) -> Result<(), String> {
-    cloud.sign_out(&control).await
+    cloud.sign_out(&control).await?;
+    emit_signin_changed(
+        &app,
+        signin_changed("cloud", Some(&control), None, Some(window.label())),
+    );
+    Ok(())
 }
 
 #[tauri::command]
@@ -127,12 +141,14 @@ pub fn pairings() -> Pairings {
 /// Trades a code from `quarkd pair` for this computer's sign-in to `address`.
 #[tauri::command]
 pub async fn pairing_pair(
+    window: WebviewWindow,
+    app: AppHandle,
     pairings: tauri::State<'_, Pairings>,
     address: String,
     code: String,
 ) -> Result<String, String> {
     let name = quark_client::cloud::device_name("Quark app");
-    quark_client::pairing::pair(
+    let token = quark_client::pairing::pair(
         &pairings.store,
         &*pairings.secrets,
         &address,
@@ -140,7 +156,12 @@ pub async fn pairing_pair(
         &name,
         "desktop",
     )
-    .await
+    .await?;
+    emit_signin_changed(
+        &app,
+        signin_changed("pairing", None, Some(&address), Some(window.label())),
+    );
+    Ok(token)
 }
 
 /// This computer's token for `address`, or null when it hasn't signed in.
@@ -154,10 +175,22 @@ pub async fn pairing_token(
 
 #[tauri::command]
 pub async fn pairing_sign_out(
+    window: WebviewWindow,
+    app: AppHandle,
     pairings: tauri::State<'_, Pairings>,
     address: String,
 ) -> Result<(), String> {
-    quark_client::pairing::sign_out(&pairings.store, &*pairings.secrets, &address).await
+    // Forget first, so every window hears at once; ending it at the Quark
+    // can take as long as it takes to answer.
+    let kept = quark_client::pairing::forget(&pairings.store, &*pairings.secrets, &address)?;
+    emit_signin_changed(
+        &app,
+        signin_changed("pairing", None, Some(&address), Some(window.label())),
+    );
+    if let Some(token) = kept {
+        quark_client::pairing::end_at_quark(&address, &token).await?;
+    }
+    Ok(())
 }
 
 /// `quark://device?control=…&code=…` (a device sign-in QR code): the script

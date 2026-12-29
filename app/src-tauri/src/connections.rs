@@ -9,6 +9,70 @@ use tauri::{AppHandle, Emitter, Manager};
 
 pub const CHANGED: &str = "connections-changed";
 
+pub const SIGNIN_CHANGED: &str = "signin-changed";
+
+/// A sign-in or pairing began, ended or was replaced. Carries only which
+/// connection or Quark Cloud address it concerns, never a token or a name.
+#[derive(serde::Serialize, Clone, PartialEq, Eq, Debug)]
+pub struct SigninChanged {
+    pub kind: String,
+    pub control: Option<String>,
+    pub address: Option<String>,
+    /// The window that did the change, so it does not start again for its own event.
+    pub source: Option<String>,
+}
+
+pub fn signin_changed(
+    kind: &str,
+    control: Option<&str>,
+    address: Option<&str>,
+    source: Option<&str>,
+) -> SigninChanged {
+    let norm = |v: Option<&str>| {
+        v.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_end_matches('/').to_string())
+    };
+    SigninChanged {
+        kind: kind.to_string(),
+        control: norm(control),
+        address: norm(address),
+        source: norm(source),
+    }
+}
+
+pub fn emit_signin_changed(app: &AppHandle, payload: SigninChanged) {
+    let _ = app.emit(SIGNIN_CHANGED, payload);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_signin_change_names_only_the_connection_it_concerns() {
+        let p = signin_changed("cloud", Some("https://cloud.example/"), None, Some("main"));
+        assert_eq!(
+            p,
+            SigninChanged {
+                kind: "cloud".into(),
+                control: Some("https://cloud.example".into()),
+                address: None,
+                source: Some("main".into()),
+            }
+        );
+        let p = signin_changed("pairing", None, Some("https://box.example/"), None);
+        assert_eq!(p.control, None);
+        assert_eq!(p.address.as_deref(), Some("https://box.example"));
+        let json =
+            serde_json::to_value(signin_changed("cloud", Some("https://c"), None, None)).unwrap();
+        assert_eq!(
+            json.as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["address", "control", "kind", "source"]
+        );
+    }
+}
+
 /// Keeps the folder watcher alive for the app's lifetime.
 pub struct Watch(#[allow(dead_code)] Option<notify::RecommendedWatcher>);
 

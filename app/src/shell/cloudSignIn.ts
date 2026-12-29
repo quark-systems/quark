@@ -2,12 +2,12 @@
 // waits, says so, and can be left at any time. Signing in never moves the window by itself.
 import { useEffect, useRef, useState } from "react";
 import { checkConnection, listConnections, reportConnectionState } from "../connections";
-import { remoteConnection } from "../api/client";
+import { remoteConnection, sameAddress } from "../api/client";
 import { signIn } from "../remote";
 import { start } from "../store";
 import { errText } from "../util";
 
-export const sameCloud = (a?: string | null, b?: string | null) => !!a && !!b && a.trim().replace(/\/$/, "") === b.trim().replace(/\/$/, "");
+export const sameCloud = (a?: string | null, b?: string | null) => sameAddress(a, b);
 
 /** `run(control)` signs in and resolves to who, or null when it failed or the screen was left. */
 export function useSignIn() {

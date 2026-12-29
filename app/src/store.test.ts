@@ -6,6 +6,7 @@ import {
 } from "./store";
 import { api, ASLEEP_HEADER, DEFAULT_DAEMON, type DaemonEvent, type Health, SAVING_HEADER, setDaemonUrl, type Task, WAKE_HEADER } from "./api";
 import { liveStatus } from "./shell/connectionStatus";
+import { checkWebSession, resetWebSessionForTests, setUnknownWebSessionHandler } from "./webSession";
 
 const task = (over: Partial<Task> = {}): Task => ({
   id: "t1", project_id: "p1", title: "Fix the parser", state: "queued",
@@ -222,9 +223,47 @@ describe("capabilities, session pause, wake, and instance_id", () => {
   }
 
   afterEach(() => {
+    resetWebSessionForTests();
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("does not check the sign-in from the interval tick, only from an occasion", async () => {
+    vi.stubGlobal("document", { querySelector: (sel: string) => (sel === 'meta[name="quark-hosted"]' ? {} : null), visibilityState: "visible" });
+    const sessionFetch = vi.fn(async () => new Response(JSON.stringify({ access_token: "tok", expires_in: 900, session: "s-a" }), { status: 200 }));
+    vi.stubGlobal("fetch", vi.fn(async (input: unknown) => {
+      if (String(input).includes("/v1/auth/web/session")) return sessionFetch();
+      return new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
+    }));
+    // Interval ticks pass sessionCheck: false, so a minute of idle checks nothing.
+    await checkStream({ sessionCheck: false });
+    await checkStream({ sessionCheck: false });
+    await checkStream({ sessionCheck: false });
+    expect(sessionFetch).not.toHaveBeenCalled();
+    // One occasion (focus/visibility) checks once.
+    await checkStream();
+    expect(sessionFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("through start(), a minute idle makes no session request beyond the start's two", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("document", { querySelector: (sel: string) => (sel === 'meta[name="quark-hosted"]' ? {} : null), visibilityState: "visible", addEventListener: vi.fn() });
+    vi.stubGlobal("window", { addEventListener: vi.fn() });
+    const sessionFetch = vi.fn(async () => new Response(JSON.stringify({ access_token: "tok", expires_in: 900, session: "s-a" }), { status: 200 }));
+    stubDaemon((path) => {
+      if (path === "/v1/auth/web/session") return sessionFetch();
+      if (path === "/v1/health") return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: 0, instance_id: "inst-1" });
+      return jsonResponse([]);
+    });
+    await start();
+    for (let i = 0; FakeWebSocket.instances.length === 0 && i < 50; i++) await Promise.resolve();
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    FakeWebSocket.instances[0].emitOpen();
+    // One start checks twice: before the first health ask, and before the stream.
+    expect(sessionFetch).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sessionFetch).toHaveBeenCalledTimes(2);
   });
 
   it("defaults capabilities to enabled when absent and honors explicit flags", () => {
@@ -321,6 +360,50 @@ describe("capabilities, session pause, wake, and instance_id", () => {
       expect(getState().signinEpoch).toBe(epoch + 2);
       expect(cleared).toBe(3);
     } finally { off(); }
+  });
+
+  it("a late first id during start's own check starts exactly one more time, and the old start sends nothing more", async () => {
+    vi.stubGlobal("document", { querySelector: (sel: string) => (sel === 'meta[name="quark-hosted"]' ? {} : null), visibilityState: "visible", addEventListener: vi.fn() });
+    setUnknownWebSessionHandler(() => { void start(); });
+    let sessionCalls = 0;
+    let healthCalls = 0;
+    stubDaemon((path) => {
+      if (path === "/v1/auth/web/session") {
+        sessionCalls++;
+        return sessionCalls === 1 ? jsonResponse({ error: "unavailable" }, 503) : jsonResponse({ access_token: "tok", expires_in: 900, session: "s-a" });
+      }
+      if (path === "/v1/health") { healthCalls++; return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: 5, instance_id: "inst-1" }); }
+      return jsonResponse([]);
+    });
+    await checkWebSession(); // the load check fails; the page goes on without an id
+    const epoch = getState().signinEpoch;
+    await start();
+    await vi.waitFor(() => expect(getState().signinEpoch).toBe(epoch + 2));
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    expect(healthCalls).toBe(1); // the old start never asked for health
+    expect(sessionCalls).toBe(4); // load, old start, fresh start, its stream check
+  });
+
+  it("a late first id during connect's check starts exactly one more time, and the old connect opens no stream", async () => {
+    vi.stubGlobal("document", { querySelector: (sel: string) => (sel === 'meta[name="quark-hosted"]' ? {} : null), visibilityState: "visible", addEventListener: vi.fn() });
+    setUnknownWebSessionHandler(() => { void start(); });
+    let sessionCalls = 0;
+    let healthCalls = 0;
+    stubDaemon((path) => {
+      if (path === "/v1/auth/web/session") {
+        sessionCalls++;
+        return sessionCalls <= 2 ? jsonResponse({ error: "unavailable" }, 503) : jsonResponse({ access_token: "tok", expires_in: 900, session: "s-a" });
+      }
+      if (path === "/v1/health") { healthCalls++; return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: 5, instance_id: "inst-1" }); }
+      return jsonResponse([]);
+    });
+    await checkWebSession();
+    const epoch = getState().signinEpoch;
+    await start();
+    await vi.waitFor(() => expect(getState().signinEpoch).toBe(epoch + 2));
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    expect(healthCalls).toBe(2); // the old start's health, then the fresh start's
+    expect(sessionCalls).toBe(5); // load, old start, old connect, fresh start, its stream check
   });
 
   it("says a snapshot is being saved, and is back from the last event when it is over", async () => {

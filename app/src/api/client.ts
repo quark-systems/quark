@@ -89,10 +89,33 @@ function resolveConnection(id: string): WindowConnection | null {
 export const LAUNCH_KEY = "quark.launch";
 const LAUNCHED_KEY = "quark.launched";
 /** The desktop app's first window; the shell opens the others as `window-<n>`. */
-function isMainWindow(): boolean {
-  if (typeof window === "undefined") return false;
+export function windowLabel(): string | null {
+  if (typeof window === "undefined") return null;
   const t = (window as unknown as { __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } } }).__TAURI_INTERNALS__;
-  return t?.metadata?.currentWindow?.label === "main";
+  return t?.metadata?.currentWindow?.label ?? null;
+}
+function isMainWindow(): boolean {
+  return windowLabel() === "main";
+}
+
+/**
+ * Whether two addresses name the same place, however they were written: a host's
+ * capitals, a default port and a trailing slash do not matter. Addresses the app
+ * stores come from `parseAddress` (origin, default port already dropped), but
+ * callers also pass what a window was opened with or what the shell reported.
+ */
+export function sameAddress(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false;
+  const key = (v: string): string | null => {
+    try {
+      const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(v.trim()) ? v.trim() : `https://${v.trim()}`);
+      return `${u.protocol}//${u.host.toLowerCase()}${u.pathname.replace(/\/+$/, "")}`;
+    } catch {
+      return v.trim().toLowerCase().replace(/\/+$/, "") || null;
+    }
+  };
+  const ka = key(a), kb = key(b);
+  return !!ka && ka === kb;
 }
 /**
  * Puts the main window on the connection chosen for when Quark starts, once per launch: a
