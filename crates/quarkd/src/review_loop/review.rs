@@ -95,6 +95,8 @@ impl ReviewLoop {
             .start_review(run.ws, run.task, &request)
             .await
             .map_err(|e| format!("the reviewer did not start: {e}"))?;
+        self.record_review_start(&run.ws.project_id, run.task, &reviewer, "review")
+            .await;
         let show = |now: Working| {
             Shown::Review(RoundReview {
                 harness: now.harness,
@@ -116,6 +118,71 @@ impl ReviewLoop {
         };
         self.keep(run, &review, &reviewer).await;
         Ok(review)
+    }
+
+    /// Records what started a task the review loop starts on its own
+    /// (a reviewer or a verification driver): Quark is the starter,
+    /// with the cause `review` or `verification`. Accountable is
+    /// first the accountable person of the task under review (kept
+    /// in the shape it was recorded, so the source does not change),
+    /// else the Project's owner as they are now, else the declared
+    /// person on a Quark without sign-in, else not known — the same
+    /// fallbacks as `accountable_for`. A start under review whose
+    /// accountable is not known falls through the same way. A
+    /// failure must not lose the start itself.
+    pub(super) async fn record_review_start(
+        &self,
+        project_id: &str,
+        source_task: &str,
+        task_id: &str,
+        cause: &str,
+    ) {
+        let (project_id, source_task, task_id, cause) = (
+            project_id.to_owned(),
+            source_task.to_owned(),
+            task_id.to_owned(),
+            cause.to_owned(),
+        );
+        if let Err(e) = self
+            .db(move |store| {
+                let owner = store.project_owner(&project_id)?;
+                let local = store.local_person()?;
+                let prior = store.task_accountable(&project_id, &source_task)?;
+                let (asked, owner_in, declared_in) = match &prior {
+                    Some(crate::store::attribution::PriorAccountable::Asked(p)) => {
+                        (Some(p), None, None)
+                    }
+                    Some(crate::store::attribution::PriorAccountable::Owner(o)) => {
+                        (None, Some(o), None)
+                    }
+                    Some(crate::store::attribution::PriorAccountable::Declared(p)) => {
+                        (None, None, Some(p))
+                    }
+                    None => (None, None, None),
+                };
+                let accountable = if let Some(o) = owner_in {
+                    crate::store::attribution::AccountableInput::Owner(o)
+                } else if let Some(p) = declared_in {
+                    crate::store::attribution::AccountableInput::Declared(p)
+                } else {
+                    crate::store::attribution::accountable_for(
+                        asked,
+                        owner.as_ref(),
+                        local.as_ref(),
+                    )
+                };
+                store.record_task_start(
+                    &project_id,
+                    &task_id,
+                    crate::store::attribution::StarterInput::Quark(&cause),
+                    &accountable,
+                    None,
+                )
+            })
+            .await
+        {
+            tracing::warn!(error = %e, "recording review task start attribution failed");
+        }
     }
 
     /// Waits for what the review task `reviewer` says. `show` keeps which

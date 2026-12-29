@@ -2049,6 +2049,7 @@ mod tests {
                 time::OffsetDateTime::now_utc(),
             )
             .unwrap();
+        let app2 = app.clone();
         let req = axum::http::Request::builder()
             .method("POST")
             .uri("/v1/projects")
@@ -2071,6 +2072,51 @@ mod tests {
         assert_eq!(body["accountable"]["source"], "asked");
         assert_eq!(body["accountable"]["person"]["name"], "Ada");
         assert!(!serde_json::to_string(&body).unwrap().contains("sub_9"));
+        // The gateway-proven caller is the Project's owner, without
+        // running its work.
+        let owner = store
+            .project_owner(body["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (owner.user_id.as_str(), owner.proof.as_str()),
+            ("sub_9", "gateway")
+        );
+        assert!(!owner.runs_work);
+        // The owner API hands out the opaque id and name, not the
+        // subject or issuer.
+        let req = axum::http::Request::builder()
+            .uri(format!(
+                "/v1/projects/{}/owner",
+                body["id"].as_str().unwrap()
+            ))
+            .header(GATEWAY_IDENTITY_HEADER, &token)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = app2.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let owner_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(owner_body["user_id"].as_str().unwrap().starts_with("per_"));
+        assert_eq!(
+            (
+                owner_body["issuer"].as_str(),
+                owner_body["name"].as_str(),
+                owner_body["proof"].as_str(),
+                owner_body["runs_work"].as_bool(),
+            ),
+            (Some(""), Some("Ada"), Some("gateway"), Some(false))
+        );
+        assert!(!serde_json::to_string(&owner_body)
+            .unwrap()
+            .contains("sub_9"));
+        assert!(!serde_json::to_string(&owner_body)
+            .unwrap()
+            .contains("https://id.example"));
     }
 
     #[tokio::test]
@@ -2969,6 +3015,7 @@ mod tests {
                 async move { check(req, next, &verifier).await }
             },
         ));
+        let app2 = app.clone();
         let token = sign(
             Alg::RS256,
             &rsa.0,
@@ -2999,5 +3046,187 @@ mod tests {
         assert_eq!(body["accountable"]["source"], "asked");
         assert_eq!(body["accountable"]["person"]["name"], "Grace Hopper");
         assert!(!serde_json::to_string(&body).unwrap().contains("sub_oidc_1"));
+        // The OIDC-proven caller is the Project's owner, without
+        // running its work, and the owner API hands out only the
+        // opaque id and name.
+        let owner = store
+            .project_owner(body["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (owner.user_id.as_str(), owner.proof.as_str()),
+            ("sub_oidc_1", "oidc")
+        );
+        assert!(!owner.runs_work);
+        let public = store
+            .public_project_owner(body["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(public.user_id.starts_with("per_"));
+        assert_eq!(
+            (public.issuer.as_str(), public.name.as_str()),
+            ("", "Grace Hopper")
+        );
+        assert!(!public.user_id.contains("sub_oidc_1"));
+        // The owner API over HTTP hands out the same opaque copy.
+        let req = axum::http::Request::builder()
+            .uri(format!(
+                "/v1/projects/{}/owner",
+                body["id"].as_str().unwrap()
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = app2.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let owner_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(owner_body["user_id"].as_str().unwrap().starts_with("per_"));
+        assert_eq!(
+            (
+                owner_body["issuer"].as_str(),
+                owner_body["name"].as_str(),
+                owner_body["proof"].as_str(),
+            ),
+            (Some(""), Some("Grace Hopper"), Some("oidc"))
+        );
+        assert!(!serde_json::to_string(&owner_body)
+            .unwrap()
+            .contains("sub_oidc_1"));
+        assert!(!serde_json::to_string(&owner_body)
+            .unwrap()
+            .contains("https://id.example"));
+    }
+
+    async fn oidc_app(home: &std::path::Path) -> (axum::Router, Arc<crate::store::Store>, TestKey) {
+        let rsa = rsa_key();
+        let (verifier, store) = store_verifier(test_config(), rsa.1.clone()).await;
+        let state = crate::api::AppState {
+            store: store.clone(),
+            engine: Arc::new(crate::engine::StubEngine::new()),
+            harnesses: Arc::new(crate::harness::HarnessRegistry::new(
+                crate::harness::builtin(),
+                agent_host(home),
+            )),
+            accounts: Arc::new(crate::accounts::Accounts::new(
+                store.clone(),
+                Arc::new(crate::harness::HarnessRegistry::new(
+                    crate::harness::builtin(),
+                    agent_host(home),
+                )),
+                Arc::new(crate::accounts::StubQuota::new()),
+                &["CLAUDE_CONFIG_DIR"],
+            )),
+            sessions: crate::sessions::Sessions::disabled("unused"),
+            layout: crate::provision::Layout::new(home.join("quark-home")),
+            chat: Arc::new(crate::chat::RecordingInput::new()),
+            forge: Arc::new(crate::forge::StubForge::new()),
+            events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+            triggers: None,
+            compaction: Default::default(),
+            beads: Default::default(),
+            coordinator: None,
+            side_chats: None,
+            pushes: false,
+        };
+        store.set_local_calls_are_declared("inst_1", false);
+        let app = crate::api::router_with_runtime(
+            state,
+            Arc::new(crate::runtime::DaemonRuntime::default()),
+            &[],
+        )
+        .layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let verifier = verifier.clone();
+                async move { check(req, next, &verifier).await }
+            },
+        ));
+        (app, store, rsa.0)
+    }
+
+    fn oidc_token(key: &TestKey, sub: &str, name: &str) -> String {
+        sign(
+            Alg::RS256,
+            key,
+            &claims(now() + 300).modify(|c| {
+                c["sub"] = json!(sub);
+                c["name"] = json!(name);
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_import_through_the_oidc_gate_makes_the_person_the_owner() {
+        use axum::http::StatusCode;
+        use tower::ServiceExt as _;
+        let src_home = tempfile::tempdir().unwrap();
+        let (src_app, _src_store, src_key) = oidc_app(src_home.path()).await;
+        let src_token = oidc_token(&src_key, "sub_src", "Src Person");
+        let src_ws = src_home.path().join("ws");
+        std::fs::create_dir_all(&src_ws).unwrap();
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/projects")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {src_token}"))
+            .body(axum::body::Body::from(
+                json!({"name": "Src", "workspace_path": src_ws.to_string_lossy()}).to_string(),
+            ))
+            .unwrap();
+        let res = src_app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let src_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let src_id = src_body["id"].as_str().unwrap().to_string();
+        // Export the Project from the source Quark.
+        let req = axum::http::Request::builder()
+            .uri(format!("/v1/projects/{src_id}/export"))
+            .header("authorization", format!("Bearer {src_token}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = src_app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bundle = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+
+        // Import it into another Quark, as a different OIDC person.
+        let dst_home = tempfile::tempdir().unwrap();
+        let (dst_app, dst_store, dst_key) = oidc_app(dst_home.path()).await;
+        let dst_token = oidc_token(&dst_key, "sub_importer", "Importer");
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/imports/project")
+            .header("content-type", "application/gzip")
+            .header("authorization", format!("Bearer {dst_token}"))
+            .body(axum::body::Body::from(bundle))
+            .unwrap();
+        let res = dst_app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let imported_id = body["targets"][0]["project_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let owner = dst_store.project_owner(&imported_id).unwrap().unwrap();
+        assert_eq!(
+            (owner.user_id.as_str(), owner.proof.as_str()),
+            ("sub_importer", "oidc")
+        );
+        assert!(!owner.runs_work);
     }
 }

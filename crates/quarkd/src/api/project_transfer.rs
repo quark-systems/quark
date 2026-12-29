@@ -133,7 +133,8 @@ pub async fn save_transfer(
     Path(id): Path<String>,
     Json(input): Json<SaveProjectTransfer>,
 ) -> Result<Json<ProjectTransfer>, ApiError> {
-    let by = super::owners::caller_as_owner(claims.as_deref()).map_or("you".into(), |o| o.name);
+    let by =
+        super::owners::caller_as_owner(claims.as_deref(), None).map_or("you".into(), |o| o.name);
     let project = get(&state, &id).await?;
     work_out(&sources(&state), &project, &input.spec).await?;
     super::routes::owner_or_admin(&state, claims.as_deref(), &input.spec.to).await?;

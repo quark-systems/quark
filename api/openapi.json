@@ -3925,7 +3925,7 @@
           "projects"
         ],
         "summary": "Create a Project.",
-        "description": "With `repos`, returns at once with status `provisioning` and provisions in\nthe background: clones the repos into a new Project workspace, writes the\nProject repo and starts the coordinator. `project.updated` events report\neach step and the final `ready` or `failed` status. The Project's Beads\ndatabase is set up beside it; `beads.status` events report that.\n\nA Project needs at least one agent set up (a harness installed with an\nenabled, signed-in account). A Project on the default dispatch preset\ngets its own copy of the default rules, each rule's candidates filled\nfrom the agents set up then.",
+        "description": "With `repos`, returns at once with status `provisioning` and provisions in\nthe background: clones the repos into a new Project workspace, writes the\nProject repo and starts the coordinator. `project.updated` events report\neach step and the final `ready` or `failed` status. The Project's Beads\ndatabase is set up beside it; `beads.status` events report that.\n\nThe caller who created it becomes its owner when they were proven:\na Quark Cloud sign-in runs the work as their owner, and a person\nproven by OIDC or by the gateway's note becomes an\naccountable-only owner (`runs_work` false). A call without a\nproven person creates a Project with no owner.\n\nA Project needs at least one agent set up (a harness installed with an\nenabled, signed-in account). A Project on the default dispatch preset\ngets its own copy of the default rules, each rule's candidates filled\nfrom the agents set up then.",
         "operationId": "create_project",
         "requestBody": {
           "content": {
@@ -8976,7 +8976,7 @@
         "tags": [
           "projects"
         ],
-        "summary": "The Project's owner; 404 when it has none.",
+        "summary": "The Project's owner; 404 when it has none. An owner who was\nproven by OIDC, by the gateway's note or as a declared person is\nhanded out with the opaque person id and a cleaned name instead\nof their `user_id` and `issuer`, which stay in the store: with\nsome providers the stored subject is an email address.",
         "operationId": "get",
         "parameters": [
           {
@@ -24792,7 +24792,7 @@
           },
           "issuer": {
             "type": "string",
-            "description": "The issuer that vouched for them (the control plane's address, no\ntrailing slash). Empty means this Quark's own Quark Cloud."
+            "description": "The issuer that vouched for them (the control plane's address, no\ntrailing slash). Empty means this Quark's own Quark Cloud for a\nQuark Cloud owner; for every other proof the owner API leaves\nit out (empty)."
           },
           "name": {
             "type": "string",
@@ -24804,11 +24804,11 @@
           },
           "runs_work": {
             "type": "boolean",
-            "description": "Whether the owner also runs the work: their agent sign-ins run it\nand its commits carry them. False for declared and OIDC owners,\nfor anyone filled in automatically, and for a Project whose\nowner only accounts for it."
+            "description": "Whether the owner also runs the work: their agent sign-ins run it\nand its commits carry them. False for declared, OIDC and gateway\nowners, for anyone filled in automatically, and for a Project\nwhose owner only accounts for it."
           },
           "user_id": {
             "type": "string",
-            "description": "Their Quark Cloud user id: the issuer's subject for them."
+            "description": "For a Quark Cloud owner, their Quark Cloud user id (the\nissuer's subject for them). For every other proof the owner\nAPI gives an opaque person id instead of this stored subject."
           }
         }
       },

@@ -125,7 +125,8 @@ person is always passed explicitly: the proven person who made the
 change (`asked`), else the owner before the change (`owner`), else
 `not_known`. The writer's fallback is not used here, because after the
 update it would name the new owner. The repair at start writes no
-entry: it corrects the record, the owner stays the same. Nothing else
+entry: a change of owner made by an older version after a rollback is
+not recorded. Nothing else
 keeps the former owner's id.
 
 `project.delete` is used now: the handler builds it through

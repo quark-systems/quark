@@ -22,6 +22,8 @@ page lists every merged pull request.
 - The audit log now also records when a Project is deleted, who deleted it and who owned it, so the removal of its secrets is no longer the only trace.
 - Administrators can now view the audit log, with filters and paging, and choose how long it is kept (one year by default, or everything); older entries are then deleted on their own.
 - Projects and tasks now say what started them and who is accountable for them: the person who asked, or else the Project's owner, kept as a snapshot so a later change of owner does not rewrite history. On a Quark without sign-in, a local start names its one declared person. No email is shown in the API.
+- Creating or importing a Project as a person signed in through OIDC or a gateway now makes them its owner, so its tasks name them as accountable; it changes nothing about sign-ins, commit authors or permissions. After going back to 0.5.0-beta.5 or older, that version treats such an owner like any other: it shows their stored sign-in id, which with some providers is an email address, to people who can use this Quark, and puts their name on tracker issues, and they gain no rights; who does not want that restores the backup made before the update.
+- Reviewers and verification drivers that Quark starts now also say what started them and who is accountable: the person accountable for the task under review, or else the Project's owner.
 - The audit log can now be viewed in the app, on a page of its own, shown only to admins; sign-in ids stay on that page.
 
 ### Changed

@@ -10,7 +10,9 @@ use crate::now_rfc3339;
 /// The person a Project's commits are authored and committed as.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 pub struct ProjectOwner {
-    /// Their Quark Cloud user id: the issuer's subject for them.
+    /// For a Quark Cloud owner, their Quark Cloud user id (the
+    /// issuer's subject for them). For every other proof the owner
+    /// API gives an opaque person id instead of this stored subject.
     pub user_id: String,
     /// The name commits carry.
     pub name: String,
@@ -21,7 +23,9 @@ pub struct ProjectOwner {
     /// Their GitHub login.
     pub github: String,
     /// The issuer that vouched for them (the control plane's address, no
-    /// trailing slash). Empty means this Quark's own Quark Cloud.
+    /// trailing slash). Empty means this Quark's own Quark Cloud for a
+    /// Quark Cloud owner; for every other proof the owner API leaves
+    /// it out (empty).
     #[serde(default)]
     pub issuer: String,
     /// How they were verified: `quark_cloud`, `oidc`, `gateway` or
@@ -34,9 +38,9 @@ pub struct ProjectOwner {
     #[serde(default)]
     pub contact_email: String,
     /// Whether the owner also runs the work: their agent sign-ins run it
-    /// and its commits carry them. False for declared and OIDC owners,
-    /// for anyone filled in automatically, and for a Project whose
-    /// owner only accounts for it.
+    /// and its commits carry them. False for declared, OIDC and gateway
+    /// owners, for anyone filled in automatically, and for a Project
+    /// whose owner only accounts for it.
     #[serde(default)]
     pub runs_work: bool,
 }
@@ -496,6 +500,53 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].action, "owner.change");
         assert_eq!(rows[0].after_subject.as_deref(), Some("usr_1"));
+    }
+
+    #[test]
+    fn a_public_owner_with_an_unknown_proof_is_opaque() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        // A proof this version does not know: as stored would hand
+        // out the subject and issuer, so the public copy is opaque.
+        s.set_project_owner(
+            &p.id,
+            &ProjectOwner {
+                user_id: "ada@example.com".into(),
+                name: "ada@example.com".into(),
+                email: String::new(),
+                github: String::new(),
+                issuer: "https://future.example".into(),
+                proof: "future-proof".into(),
+                contact_email: String::new(),
+                runs_work: false,
+            },
+        )
+        .unwrap();
+        let public = s.public_project_owner(&p.id).unwrap().unwrap();
+        assert!(public.user_id.starts_with("per_"));
+        assert_eq!((public.issuer.as_str(), public.name.as_str()), ("", ""));
+        assert!(!serde_json::to_string(&public)
+            .unwrap()
+            .contains("ada@example.com"));
+        // The stored row is unchanged.
+        let stored = s.project_owner(&p.id).unwrap().unwrap();
+        assert_eq!(stored.user_id, "ada@example.com");
+        // A Quark Cloud owner still goes out as stored.
+        s.set_project_owner(
+            &p.id,
+            &ProjectOwner::from_github("https://cp.example", "usr_1", Some("Ada"), "42", "ada"),
+        )
+        .unwrap();
+        let public = s.public_project_owner(&p.id).unwrap().unwrap();
+        assert_eq!(
+            (public.user_id.as_str(), public.issuer.as_str()),
+            ("usr_1", "https://cp.example")
+        );
     }
 
     #[test]
