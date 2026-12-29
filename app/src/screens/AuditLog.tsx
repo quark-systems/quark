@@ -7,14 +7,14 @@
 // route is empty (see shell/askContext.ts), so nothing from an entry,
 // filter or detail goes into what a side chat sends. The page, drawer and
 // dialogs carry ph-no-capture, so usage analytics never sees them.
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type AuditEntry, type AuditFilters, type AuditQuery } from "../api";
 import { isAuditDisabled, isAuditForbidden, isAuditUnauthorized, isAuditUnavailable, type AuditPrune } from "../api/audit";
 import { forgetAuditAccess } from "../auditAccess";
 import { useStore } from "../store";
 import { errText } from "../util";
 import { Button, Dialog, Drawer, EmptyState, Facts, Fit, Select, StatePill, TextInput } from "../ui";
-import { accountableSourceWords, actorWords, countWords, entryWhatWords, isValidRetention, listPersonDisplay, personDisplay, prunedNote, proofLine, retentionCutoff, retentionShort, retentionWords, resultWords, targetWords, timeWords } from "../auditWords";
+import { accountableSourceWords, actorWords, countWords, entryWhatWords, isValidRetention, listPersonDisplay, missingEntryNotes, personDisplay, prunedNote, proofLine, retentionCutoff, retentionShort, retentionWords, resultWords, targetWords, timeWords } from "../auditWords";
 
 type LoadState = "loading" | "ok" | "forbidden" | "disabled" | "unavailable" | "failed";
 type PersonFilter = { issuer: string; subject: string; label: string };
@@ -57,7 +57,18 @@ export function AuditLog() {
   const [hasMore, setHasMore] = useState(false);
   const [nextCursor, setNextCursor] = useState<number | null>(null);
   const [retention, setRetention] = useState<number | null | undefined>(undefined);
-  const [pruned, setPruned] = useState<AuditPrune | null>(null);
+  // `null` (nothing was ever deleted by age) is not `undefined` (the
+  // answer carried no `pruned` field): only the latter says nothing.
+  const [pruned, setPruned] = useState<AuditPrune | null | undefined>(undefined);
+  // Whether the answer the shown entries came from was filtered. The
+  // list can lag the filter state by one render (filter cleared, entries
+  // still the filtered ones), so the missing-line decision uses this
+  // recorded flag as well as the current filters.
+  const [entriesFiltered, setEntriesFiltered] = useState(false);
+  // The order the shown entries came from, like entriesFiltered: during
+  // a reload the select can already hold the new order while the old
+  // entries are still on screen.
+  const [loadedOrder, setLoadedOrder] = useState<"newest" | "oldest">("newest");
   const [filters, setFilters] = useState<AuditFilters>({});
   const [fromText, setFromText] = useState("");
   const [toText, setToText] = useState("");
@@ -99,6 +110,7 @@ export function AuditLog() {
     setFromText((v) => (v ? "" : v)); setToText((v) => (v ? "" : v));
     setPersonFilter((v) => (v ? null : v)); setTargetFilter((v) => (v ? null : v));
     setMoreError(""); setHasMore(false); setNextCursor(null); setError("");
+    setPruned(undefined); setEntriesFiltered(false); setLoadedOrder("newest");
   }, []);
   const onAuthError = useCallback((e: unknown): boolean => {
     if (!isAuditUnauthorized(e) && !isAuditForbidden(e)) return false;
@@ -121,12 +133,14 @@ export function AuditLog() {
     if (authExpired) return; // Signed out: asking again would only get a 401.
     const my = ++seqRef.current;
     setState("loading"); setEntries([]); setSelected(null); setMoreError(""); setLoadingMore(false);
+    setPruned(undefined); setEntriesFiltered(false); setLoadedOrder(order);
+    const wasFiltered = Object.values(filters).some(Boolean) || !!personFilter || !!targetFilter;
     try {
       const r = await api.auditLog(queryFor(filters, order));
       if (seqRef.current !== my) return;
-      setEntries(r.entries); setHasMore(!!r.has_more); setNextCursor(r.next_cursor ?? null);
+      setEntries(r.entries); setEntriesFiltered(wasFiltered); setHasMore(!!r.has_more); setNextCursor(r.next_cursor ?? null);
       if (r.retention_days !== undefined) setRetention(r.retention_days);
-      setPruned(r.pruned ?? null);
+      setPruned(r.pruned); // Keep null (nothing ever pruned) apart from undefined (field absent).
       setState("ok");
     } catch (e) {
       if (seqRef.current !== my) return;
@@ -136,7 +150,7 @@ export function AuditLog() {
       else if (isAuditUnavailable(e)) setState("unavailable");
       else { setError(errText(e)); setState("failed"); }
     }
-  }, [queryFor, filters, order, onAuthError, authExpired]);
+  }, [queryFor, filters, order, onAuthError, authExpired, personFilter, targetFilter]);
 
   useEffect(() => {
     if (!authExpired) void loadFirst();
@@ -155,7 +169,7 @@ export function AuditLog() {
       if (seqRef.current !== my) return;
       setEntries((prev) => [...prev, ...r.entries.filter((e) => !prev.some((p) => p.seq === e.seq))]);
       setHasMore(!!r.has_more); setNextCursor(r.next_cursor ?? null);
-      if (r.pruned !== undefined) setPruned(r.pruned ?? null);
+      if (r.pruned !== undefined) setPruned(r.pruned); // null stays null; an absent field leaves the first page's answer.
     } catch (e) {
       if (seqRef.current !== my) return;
       if (onAuthError(e)) return;
@@ -176,6 +190,19 @@ export function AuditLog() {
   }, [state, hasMore, nextCursor, moreError, loadMore]);
 
   const anyFilter = Object.values(filters).some(Boolean) || !!personFilter || !!targetFilter;
+  // One pass over the loaded entries; a hole above max_deleted_seq is a
+  // deletion other than by age. Suppressed while any filter is on, or
+  // while the shown entries themselves came from a filtered answer
+  // (they can lag the filter state by one render after clearing).
+  const missingNotes = useMemo(
+    () => missingEntryNotes(entries, pruned, anyFilter || entriesFiltered, { order: loadedOrder, hasMore }),
+    [entries, pruned, anyFilter, entriesFiltered, loadedOrder, hasMore],
+  );
+  const missingByIndex = useMemo(
+    () => new Map(missingNotes.filter((n) => n.index >= 0).map((n) => [n.index, n])),
+    [missingNotes],
+  );
+  const startMissing = missingNotes.find((n) => n.index === -1);
 
   const clearFilters = () => {
     setFilters({}); setFromText(""); setToText(""); setPersonFilter(null); setTargetFilter(null);
@@ -332,10 +359,15 @@ export function AuditLog() {
                 <li className="hidden md:grid md:grid-cols-[150px_minmax(0,1.3fr)_minmax(0,1.2fr)_minmax(0,1.2fr)_minmax(0,1.2fr)_110px] md:gap-3 md:border-b md:border-line md:px-3 md:py-2 md:text-xs md:font-semibold md:text-faint" aria-hidden="true">
                   <span>When</span><span>What</span><span>Who</span><span>Accountable</span><span>On</span><span>Result</span>
                 </li>
-                {entries.map((e) => {
+                {startMissing && (
+                  <li className="border-b border-line px-3 py-3 text-s text-dim" data-testid="audit-missing">
+                    {startMissing.text}
+                  </li>
+                )}
+                {entries.flatMap((e, index) => {
                   const t = timeWords(e.ts);
                   const ps = pillState(e.result);
-                  return (
+                  const row = (
                     <li key={e.seq} className="border-b border-line">
                       <button type="button" className="flex w-full cursor-pointer flex-col items-start gap-0.5 border-0 bg-transparent px-3 py-3 text-left hover:bg-selection focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent md:grid md:grid-cols-[150px_minmax(0,1.3fr)_minmax(0,1.2fr)_minmax(0,1.2fr)_minmax(0,1.2fr)_110px] md:items-baseline md:gap-3"
                         onClick={() => setSelected(e)} data-testid="audit-entry" data-seq={e.seq}>
@@ -360,6 +392,12 @@ export function AuditLog() {
                       </button>
                     </li>
                   );
+                  const missing = missingByIndex.get(index);
+                  return missing ? [row, (
+                    <li key={`missing-${e.seq}`} className="border-b border-line px-3 py-3 text-s text-dim" data-testid="audit-missing">
+                      {missing.text}
+                    </li>
+                  )] : [row];
                 })}
               </ul>
               {hasMore && (
