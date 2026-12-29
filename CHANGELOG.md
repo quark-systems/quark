@@ -31,6 +31,7 @@ page lists every merged pull request.
 
 - Usage analytics no longer send ids in page addresses at either level, or a person's name in a Copy button's label at `content`; values shown once (secrets, one-time links and sign-in codes) are left out at both levels, and session replay is off. Host names other than local ones are no longer sent either.
 - Deleting a Project now also removes its secrets from the Quark Cluster, so they do not stay behind after the Project is gone. If the Quark Cluster cannot be reached, the Project stays archived and deleting it again finishes the removal.
+- After a Quark Cluster was restored to an earlier point, an open conversation or worker transcript did not load again until the page was reloaded. It now does.
 - Quark now also cleans up secrets of Projects deleted earlier.
 - Deleting a Quark Cluster now finishes completely, its Projects' secrets included, also when it is interrupted half-way.
 - A message left unanswered when a worker is replaced no longer blocks its pull request's automatic merge for good: the new worker gets the message again, and the merge waits only until the new worker answers it.

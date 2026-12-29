@@ -1,7 +1,7 @@
 // J3: the project's Agents tab (its coordinator) and Work tab (its board, live from the event stream).
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, CoordinatorCommand, Project, Task, TranscriptItem } from "../api";
-import { clearWorkers, loadChat, noteOutbox, useStore } from "../store";
+import { clearWorkers, loadChat, noteOutbox, registerOpenLoad, useStore } from "../store";
 import { useOutboxPrompts } from "../components/CoordinatorOutbox";
 import { errText, STATES } from "../util";
 import { Unavailable } from "../components/Unavailable";
@@ -280,7 +280,10 @@ export function CoordinatorChat({ cid, welcome = false, about = null }: { cid: s
   const label = useCallback((c: CoordinatorCommand) => commandLabel(l, c), [l]);
 
   useEffect(() => {
-    loadChat(cid).then(setStatus).catch((e) => { setStatus("error"); setErr(errText(e)); });
+    const load = () => loadChat(cid).then(setStatus).catch((e) => { setStatus("error"); setErr(errText(e)); });
+    const unregister = registerOpenLoad(`chat:${cid}`, load, (s) => cid in s.projects);
+    void load();
+    return unregister;
   }, [cid]);
 
   // Drop a pending message or command once the log records it.
