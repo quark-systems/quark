@@ -3,7 +3,7 @@
 import { useMemo, useSyncExternalStore } from "react";
 import {
   Account, AccountQuotaChanged, api, ApiError, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, Capabilities, ConnectionKind, connectionId, connectionKind, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, needsCode, NotAvailable, Notice, Preferences, Project, PullRequest,
-  COMMENT_THREAD_ANCHOR, ISSUE_DRAFT_ANCHOR, OutboxMessage, ReviewUpdated, setAuthExpiredHandler, setSavingHandler, setWorkspaceAsleepHandler, SideChat, socketTo, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, WorkspaceAsleepError,
+  beginSignin, COMMENT_THREAD_ANCHOR, currentSignin, ISSUE_DRAFT_ANCHOR, OutboxMessage, ReviewUpdated, setAuthExpiredHandler, setSavingHandler, setWorkspaceAsleepHandler, SideChat, SigninMovedError, signinMovedSince, socketTo, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, WorkspaceAsleepError,
 } from "./api";
 
 export interface AppState {
@@ -14,6 +14,10 @@ export interface AppState {
   authExpired: boolean;
   /** Raised whenever a sign-in here ends or begins again (markAuthExpired, start). Pages keyed on it remount. */
   authEpoch: number;
+  /** Raised when a new sign-in begins here. Unlike `authEpoch`, `start()` does not raise it when the
+   *  caller knows the sign-in is the same one (a wake, a restore, a retry after a lost connection);
+   *  a sign-in that had ended always counts as new. RouteView and module caches key on it. */
+  signinEpoch: number;
   /** With `authExpired`: this device signs in with a code from `quarkd pair`. */
   codeNeeded: boolean;
   instanceId: string | null;
@@ -83,7 +87,7 @@ export interface AppState {
 export const NOTICES_KEPT = 50;
 
 export const initialState: AppState = {
-  connected: false, asleep: false, saving: false, authExpired: false, authEpoch: 0, codeNeeded: false, instanceId: null, lastSeq: 0, error: null, health: null,
+  connected: false, asleep: false, saving: false, authExpired: false, authEpoch: 0, signinEpoch: 0, codeNeeded: false, instanceId: null, lastSeq: 0, error: null, health: null,
   projects: {}, tasks: {}, reviewers: {}, decisions: {}, rules: {}, memoryProposals: {}, artifacts: {}, artifactComments: {}, chat: {}, outbox: {}, transcripts: {}, taskActivity: {}, dispatch: {},
   pullRequests: {}, prsAvailable: null, prActivity: {}, merges: {},
   accounts: {}, accountOrder: [], accountsAvailable: null,
@@ -420,10 +424,12 @@ export function putArtifact(a: Artifact) {
 
 /** Loads a Project's side chats, archived ones too; `side_chat.updated` events keep them current. */
 export async function loadSideChats(pid: string): Promise<void> {
-  const [open, archived] = await Promise.all([api.sideChats(pid), api.sideChats(pid, true)]);
-  const sideChats = { ...state.sideChats };
-  for (const c of [...open, ...archived]) sideChats[c.id] = c;
-  set({ sideChats, sideChatsLoaded: { ...state.sideChatsLoaded, [pid]: true } });
+  try {
+    const [open, archived] = await Promise.all([api.sideChats(pid), api.sideChats(pid, true)]);
+    const sideChats = { ...state.sideChats };
+    for (const c of [...open, ...archived]) sideChats[c.id] = c;
+    set({ sideChats, sideChatsLoaded: { ...state.sideChatsLoaded, [pid]: true } });
+  } catch (e) { if (!(e instanceof SigninMovedError)) throw e; }
 }
 
 /** Records a side chat the daemon returned, ahead of its event. */
@@ -433,8 +439,10 @@ export function putSideChat(c: SideChat) {
 
 /** Loads an artifact's comments; `artifact.comment*` events keep them current. */
 export async function loadArtifactComments(pid: string, artifactId: string): Promise<void> {
-  const list = await api.artifactComments(pid, artifactId);
-  set({ artifactComments: { ...state.artifactComments, [artifactId]: list } });
+  try {
+    const list = await api.artifactComments(pid, artifactId);
+    set({ artifactComments: { ...state.artifactComments, [artifactId]: list } });
+  } catch (e) { if (!(e instanceof SigninMovedError)) throw e; }
 }
 
 /** Puts one comment the daemon returned into the store, as its event would. */
@@ -517,6 +525,7 @@ export async function loadChat(cid: string): Promise<"ok" | "unavailable"> {
     set({ chat: { ...state.chat, [cid]: [...merged.values()] }, outbox: { ...state.outbox, [cid]: sent } });
     return "ok";
   } catch (e) {
+    if (e instanceof SigninMovedError) return "ok";
     if (e instanceof NotAvailable) return "unavailable";
     throw e;
   }
@@ -583,6 +592,7 @@ export async function loadDispatch(taskId: string): Promise<"ok" | "unavailable"
     set({ dispatch: { ...state.dispatch, [taskId]: sorted } });
     return "ok";
   } catch (e) {
+    if (e instanceof SigninMovedError) return "ok";
     if (e instanceof NotAvailable) return "unavailable";
     throw e;
   }
@@ -610,6 +620,7 @@ export async function loadPullRequests(): Promise<"ok" | "unavailable"> {
     set({ pullRequests: Object.fromEntries(prs.map((x) => [x.id, x])), prsAvailable: true });
     return "ok";
   } catch (e) {
+    if (e instanceof SigninMovedError) return "ok";
     if (e instanceof NotAvailable) { set({ prsAvailable: false }); return "unavailable"; }
     throw e;
   }
@@ -626,7 +637,8 @@ export interface MergeAttempt { busy: boolean; note: { ok: boolean; text: string
 
 /** Merges `id` through the daemon and keeps the outcome in the store, so leaving the PR view loses neither. */
 export async function mergePullRequest(id: string) {
-  const mark = (m: MergeAttempt) => set({ merges: { ...state.merges, [id]: m } });
+  const askedSignin = currentSignin();
+  const mark = (m: MergeAttempt) => { if (!signinMovedSince(askedSignin)) set({ merges: { ...state.merges, [id]: m } }); };
   mark({ busy: true, note: null });
   try {
     const merged = await api.mergePullRequest(id);
@@ -634,6 +646,7 @@ export async function mergePullRequest(id: string) {
     else await refreshPullRequest(id).catch(() => undefined);
     mark({ busy: false, note: { ok: true, text: "Merged" } });
   } catch (e) {
+    if (e instanceof SigninMovedError) return;
     const text = e instanceof NotAvailable ? "Merging is not available from this daemon yet"
       : `Not merged: ${(e instanceof Error ? e.message : String(e)).replace(/^merge refused: /, "")}`;
     mark({ busy: false, note: { ok: false, text } });
@@ -641,7 +654,8 @@ export async function mergePullRequest(id: string) {
 }
 
 export async function closePullRequest(id: string) {
-  const mark = (m: MergeAttempt) => set({ merges: { ...state.merges, [id]: m } });
+  const askedSignin = currentSignin();
+  const mark = (m: MergeAttempt) => { if (!signinMovedSince(askedSignin)) set({ merges: { ...state.merges, [id]: m } }); };
   mark({ busy: true, note: null });
   try {
     const closed = await api.closePullRequest(id);
@@ -649,6 +663,7 @@ export async function closePullRequest(id: string) {
     else await refreshPullRequest(id).catch(() => undefined);
     mark({ busy: false, note: { ok: true, text: "Closed without merging" } });
   } catch (e) {
+    if (e instanceof SigninMovedError) return;
     const text = e instanceof NotAvailable ? "Closing is not available from this daemon yet"
       : `Not closed: ${e instanceof Error ? e.message : String(e)}`;
     mark({ busy: false, note: { ok: false, text } });
@@ -683,6 +698,7 @@ export async function loadAccounts(refresh = false): Promise<"ok" | "unavailable
     setAccounts(await api.accounts(refresh));
     return "ok";
   } catch (e) {
+    if (e instanceof SigninMovedError) return "ok";
     if (e instanceof NotAvailable) { set({ accountsAvailable: false }); return "unavailable"; }
     throw e;
   }
@@ -702,6 +718,7 @@ export async function loadBeads(pid: string): Promise<"ok" | "unavailable"> {
     if (state.beads[pid] === before) setBeads(b);
     return "ok";
   } catch (e) {
+    if (e instanceof SigninMovedError) return "ok";
     if (e instanceof NotAvailable) return "unavailable";
     throw e;
   }
@@ -714,8 +731,10 @@ export function setBeads(b: BeadsStatus) {
 
 /** Loads a Project's New issue side chats; `issue_draft.updated` events keep them current. */
 export async function loadIssueDrafts(pid: string) {
-  const list = await api.issueDrafts(pid);
-  set({ issueDrafts: { ...state.issueDrafts, ...Object.fromEntries(list.map((d) => [d.id, d])) } });
+  try {
+    const list = await api.issueDrafts(pid);
+    set({ issueDrafts: { ...state.issueDrafts, ...Object.fromEntries(list.map((d) => [d.id, d])) } });
+  } catch (e) { if (!(e instanceof SigninMovedError)) throw e; }
 }
 
 /** Records a draft the daemon returned; the event may arrive before or after, so the newer one wins. */
@@ -820,7 +839,7 @@ export async function checkStream(): Promise<void> {
       return;
     }
     missedChecks = 0;
-    if (head < before && current()) { void start(); return; }
+    if (head < before && current()) { void start({ sameSignin: true }); return; }
     if (state.saving) set({ saving: false }); // over, and the stream came through it
     if (head <= before) return;
     await new Promise((r) => setTimeout(r, STREAM_GRACE_MS));
@@ -886,6 +905,18 @@ export function markAsleep() {
 
 setAuthExpiredHandler(markAuthExpired);
 setWorkspaceAsleepHandler(markAsleep);
+
+// Module-level caches that hold loaded data outside the store register a clearer here.
+// `start()` runs them when a new sign-in begins, before it asks the daemon anything, so
+// each sign-in starts from empty caches. A same-sign-in start does not run them.
+const signinClearers = new Set<() => void>();
+export function onNewSignin(fn: () => void): () => void {
+  signinClearers.add(fn);
+  return () => { signinClearers.delete(fn); };
+}
+function runSigninClearers() { signinClearers.forEach((fn) => { try { fn(); } catch { /* a cache must not block a sign-in */ } }); }
+/** The current sign-in's counter, so a request can tell whether its answer is still for this sign-in. */
+export function signinEpochNow(): number { return state.signinEpoch; }
 setSavingHandler(() => { if (!state.saving) set({ saving: true }); });
 
 function scheduleHealthProbe(gen: number, delay: number) {
@@ -893,7 +924,7 @@ function scheduleHealthProbe(gen: number, delay: number) {
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     if (gen !== generation || state.asleep || state.authExpired) return;
-    if (!state.health) { void start(); return; }
+    if (!state.health) { void start({ sameSignin: true }); return; }
     void probeAndReconnect(gen);
   }, delay);
 }
@@ -905,11 +936,11 @@ async function probeAndReconnect(gen: number) {
     const health = await within(api.health(), STREAM_WAIT_MS, "The health check");
     if (gen !== generation || state.asleep || state.authExpired) return;
     if (instanceChanged(health) || wentBack(health)) {
-      void start();
+      void start({ sameSignin: true });
       return;
     }
     if (!state.health) {
-      void start();
+      void start({ sameSignin: true });
       return;
     }
     applyHealthMetadata(health);
@@ -1007,7 +1038,7 @@ export async function resumeWorkspace(): Promise<void> {
   const health = await wakeHealth(gen);
   if (gen !== generation) return;
   if (!hadHealth || wentBack(health) || (prevInstanceId && health.instance_id && health.instance_id !== prevInstanceId)) {
-    await start();
+    await start({ sameSignin: true });
     return;
   }
   set({ asleep: false, error: null });
@@ -1021,7 +1052,15 @@ export async function resumeWorkspace(): Promise<void> {
 }
 
 /** (Re)connects to the current daemon: snapshot cursor first, then REST snapshots, then events. */
-export async function start() {
+export async function start(opts: { sameSignin?: boolean } = {}) {
+  // A sign-in that had ended is always a new one, whatever the caller says.
+  const isNewSignin = !opts.sameSignin || state.authExpired;
+  if (isNewSignin) {
+    // Before the clearers: requests made under the previous sign-in stop here.
+    beginSignin();
+    state = { ...state, signinEpoch: state.signinEpoch + 1 };
+    runSigninClearers();
+  }
   generation++;
   const gen = generation;
   const conn = connectionId();
@@ -1033,7 +1072,7 @@ export async function start() {
   ws = null;
   prev?.close();
   resetEpoch++;
-  state = { ...initialState, authEpoch: state.authEpoch + 1 };
+  state = { ...initialState, authEpoch: state.authEpoch + 1, signinEpoch: state.signinEpoch };
   set({});
   backlog.clear();
   let cursor: number | null = null;

@@ -8,6 +8,7 @@ import { api, ApiError, ForgeRepository, NotAvailable } from "../api";
 import { folderPicking, pickFolder } from "../folders";
 import { Button, controlClass, cx, FieldHint } from "../ui";
 import { ago } from "../util";
+import { onNewSignin } from "../store";
 
 /** One chosen repository: the URL or path the daemon clones, and how to show it. */
 export interface PickedRepo { url: string; label: string; kind: "github" | "url" | "folder"; private?: boolean }
@@ -42,6 +43,7 @@ export function matchRepos(repos: ForgeRepository[], query: string, limit = 8): 
 }
 
 let cached: Promise<ForgeRepository[]> | null = null;
+onNewSignin(() => { cached = null; });
 function loadRepos(refresh = false) {
   if (!cached || refresh) {
     cached = api.forgeRepositories(refresh);

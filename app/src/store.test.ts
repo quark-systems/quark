@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AppState, applyEvent, checkStream, effectiveCapabilities, getState, handleEvent, initialState,
-  isPaused, loadChat, loadFullTranscript, loadTranscript, markAsleep, NOTICES_KEPT, onOutput, registerOpenLoad, resumeWorkspace, start, STREAM_CHECK_MS, STREAM_GRACE_MS, STREAM_WAIT_MS,
+  closePullRequest, isPaused, loadAccounts, loadChat, loadFullTranscript, loadPullRequests, loadSideChats, loadTranscript, markAsleep, mergePullRequest, NOTICES_KEPT, onNewSignin, onOutput, registerOpenLoad, resumeWorkspace, start, STREAM_CHECK_MS, STREAM_GRACE_MS, STREAM_WAIT_MS,
   taskOf,
 } from "./store";
 import { api, ASLEEP_HEADER, DEFAULT_DAEMON, type DaemonEvent, type Health, SAVING_HEADER, setDaemonUrl, type Task, WAKE_HEADER } from "./api";
@@ -296,6 +296,31 @@ describe("capabilities, session pause, wake, and instance_id", () => {
     expect(getState().authEpoch).toBe(epoch + 1);
     await start();
     expect(getState().authEpoch).toBe(epoch + 2);
+  });
+
+  it("raises signinEpoch for a new sign-in, not for a same-signin start, and always after a sign-in ended", async () => {
+    stubDaemon((path) => {
+      if (path === "/v1/health") return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: 5, instance_id: "inst-1" });
+      if (path === "/v1/projects/p1") return jsonResponse({ error: { message: "unauthorized" } }, 401);
+      return jsonResponse([]);
+    });
+    let cleared = 0;
+    const off = onNewSignin(() => { cleared++; });
+    try {
+      await start();
+      const epoch = getState().signinEpoch;
+      await start({ sameSignin: true });
+      expect(getState().signinEpoch).toBe(epoch);
+      expect(cleared).toBe(1); // only the first start, a new sign-in
+      await start();
+      expect(getState().signinEpoch).toBe(epoch + 1);
+      expect(cleared).toBe(2);
+      await expect(api.project("p1")).rejects.toThrow(/401/);
+      expect(getState().authExpired).toBe(true);
+      await start({ sameSignin: true });
+      expect(getState().signinEpoch).toBe(epoch + 2);
+      expect(cleared).toBe(3);
+    } finally { off(); }
   });
 
   it("says a snapshot is being saved, and is back from the last event when it is over", async () => {
@@ -635,6 +660,7 @@ describe("capabilities, session pause, wake, and instance_id", () => {
       FakeWebSocket.instances[0].emitOpen();
       unregister = registerOpenLoad("chat:p1", () => loadChat("p1"), (s) => "p1" in s.projects);
       const late = loadChat("p1"); // began under the first start()
+      for (let i = 0; calls === 0 && i < 20; i++) await Promise.resolve(); // wait for its request to leave
       await start(); // a second start() reloads the chat itself
       await socketOpened();
       expect(getState().chat["p1"].map((m) => m.text)).toEqual(["before"]);
@@ -642,6 +668,87 @@ describe("capabilities, session pause, wake, and instance_id", () => {
       await late;
       expect(getState().chat["p1"].map((m) => m.text)).toEqual(["before"]);
     } finally { unregister(); }
+  });
+
+  it("does not note a merge for the next sign-in when its refresh stops", async () => {
+    vi.useFakeTimers();
+    let giveRefresh!: (r: Response) => void;
+    let refreshLeft = false;
+    stubDaemon(projectStub(() => false, (path) => {
+      if (path === "/v1/pull-requests/pr1:merge") return jsonResponse(null);
+      if (path === "/v1/pull-requests/pr1") {
+        if (!refreshLeft) return new Promise<Response>((r) => { giveRefresh = r; });
+        return jsonResponse({ id: "pr1" });
+      }
+      return undefined;
+    }));
+    await start();
+    await socketOpened();
+    FakeWebSocket.instances[0].emitOpen();
+    const held = mergePullRequest("pr1");
+    for (let i = 0; !giveRefresh && i < 40; i++) await Promise.resolve();
+    expect(giveRefresh).toBeDefined();
+    await start(); // a new sign-in begins while the refresh is held
+    refreshLeft = true;
+    giveRefresh(jsonResponse({ id: "pr1" }));
+    await held;
+    expect(getState().merges).toEqual({});
+  });
+
+  it("does not clear a merge mark the next sign-in has begun", async () => {
+    vi.useFakeTimers();
+    let giveMerge!: (r: Response) => void;
+    stubDaemon(projectStub(() => false, (path) => {
+      if (path === "/v1/pull-requests/pr1:merge") return new Promise<Response>((r) => { giveMerge = r; });
+      return undefined;
+    }));
+    await start();
+    await socketOpened();
+    FakeWebSocket.instances[0].emitOpen();
+    const held = mergePullRequest("pr1").catch(() => undefined);
+    for (let i = 0; !giveMerge && i < 40; i++) await Promise.resolve();
+    expect(giveMerge).toBeDefined();
+    await start(); // a new sign-in begins
+    const next = mergePullRequest("pr1").catch(() => undefined);
+    expect(getState().merges["pr1"]).toEqual({ busy: true, note: null });
+    giveMerge(jsonResponse({ error: { message: "refused" } }, 409, { "content-type": "application/json" }));
+    await held;
+    // The new sign-in's own merge is still the one marked; the old one did not clear it.
+    expect(getState().merges["pr1"]).toEqual({ busy: true, note: null });
+    giveMerge(jsonResponse({ id: "pr1" }));
+    await next;
+    expect(getState().merges["pr1"]).toEqual({ busy: false, note: { ok: true, text: "Merged" } });
+  });
+
+  it("does not fill the store from loads that began before a new sign-in", async () => {
+    vi.useFakeTimers();
+    const held: Record<string, (r: Response) => void> = {};
+    let pending = 0, armed = false;
+    const hold = (path: string) => { pending++; return new Promise<Response>((give) => { held[path] = give; }); };
+    stubDaemon(projectStub(() => false, (path) => {
+      if (armed && (path === "/v1/accounts" || path === "/v1/pull-requests" || path.startsWith("/v1/projects/p1/side-chats"))) {
+        if (pending < 3) return hold(path);
+        return jsonResponse([]);
+      }
+      return undefined;
+    }));
+    await start();
+    await socketOpened();
+    FakeWebSocket.instances[0].emitOpen();
+    armed = true;
+    const accounts = loadAccounts();
+    const prs = loadPullRequests();
+    const chats = loadSideChats("p1");
+    for (let i = 0; pending < 3 && i < 40; i++) await Promise.resolve();
+    expect(pending).toBe(3);
+    await start(); // a new sign-in begins
+    held["/v1/accounts"](jsonResponse([{ id: "acc_late" }]));
+    held["/v1/pull-requests"](jsonResponse([{ id: "pr_late" }]));
+    held["/v1/projects/p1/side-chats"](jsonResponse([{ id: "chat_late" }]));
+    await Promise.all([accounts, prs, chats]);
+    expect(getState().accounts).toEqual({});
+    expect(getState().pullRequests).toEqual({});
+    expect(getState().sideChats).toEqual({});
   });
 
   it("writes a chat answer that was under way when the Cluster slept and woke without a restart", async () => {

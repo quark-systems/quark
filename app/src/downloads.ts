@@ -1,4 +1,4 @@
-import { daemonFetch } from "./api/client";
+import { currentSignin, daemonFetch, signinMovedSince, SigninMovedError } from "./api/client";
 // Saving a file the daemon serves. A plain `<a href download>` does not work for that: the
 // daemon is another origin, so browsers ignore `download` and open the URL, and the desktop
 // app's webview (WKWebView on macOS) ignores `download` altogether and shows the bytes as text
@@ -39,9 +39,12 @@ function saver(): Saver {
 
 /** Fetches `url` and saves it as `name`: the save dialog in the desktop app, a download in a browser. */
 export async function saveDownload(url: string, name: string): Promise<void> {
+  const askedSignin = currentSignin();
   const r = await daemonFetch(url);
+  if (signinMovedSince(askedSignin)) throw new SigninMovedError();
   if (!r.ok) throw new Error(`Could not download it (${r.status}).`);
   const bytes = new Uint8Array(await r.arrayBuffer());
+  if (signinMovedSince(askedSignin)) throw new SigninMovedError();
   await saver()(name, bytes, r.headers.get("content-type") ?? "");
 }
 

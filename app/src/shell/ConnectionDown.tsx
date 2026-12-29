@@ -31,7 +31,7 @@ function NothingToShow({ why }: { why: "down" | "signed_out" }) {
   const refused = why === "signed_out";
   // Only Quark Cloud signs in through the browser.
   const out = refused && c.kind === "cloud";
-  const retry = async () => { setTrying(true); try { await start(); } finally { setTrying(false); } };
+  const retry = async () => { setTrying(true); try { await start({ sameSignin: true }); } finally { setTrying(false); } };
   return (
     <div className="screen scroll grid place-items-center p-7" data-testid="connection-down">
       <div role="alert" className="flex w-full max-w-[480px] min-w-0 flex-col gap-3.5 font-sans text-control text-dim">

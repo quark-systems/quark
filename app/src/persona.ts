@@ -3,6 +3,7 @@
 // the app reads exactly as before.
 import { useEffect, useSyncExternalStore } from "react";
 import { api, NotAvailable, Persona, PersonaRole, ProjectPersona } from "./api";
+import { onNewSignin, signinEpochNow, useStore } from "./store";
 
 export interface Labels {
   /** A role's label, lowercase as written in the pack: "first mate". */
@@ -35,25 +36,32 @@ const loading = new Set<string>();
 const listeners = new Set<() => void>();
 const notify = () => listeners.forEach((l) => l());
 
+onNewSignin(() => { cache.clear(); loading.clear(); notify(); });
+
 function load(projectId: string) {
   if (cache.has(projectId) || loading.has(projectId)) return;
   loading.add(projectId);
+  const epoch = signinEpochNow();
+  // An answer for the last sign-in must not fill the cache for the next one.
+  const current = () => signinEpochNow() === epoch;
   api.projectPersona(projectId)
-    .then((p) => cache.set(projectId, p))
+    .then((p) => { if (current()) cache.set(projectId, p); })
     // A daemon without personas, or a failed read, means neutral labels.
-    .catch((e) => { if (!(e instanceof NotAvailable)) console.warn("persona", e); cache.set(projectId, null); })
-    .finally(() => { loading.delete(projectId); notify(); });
+    .catch((e) => { if (!current()) return; if (!(e instanceof NotAvailable)) console.warn("persona", e); cache.set(projectId, null); })
+    .finally(() => { if (current()) { loading.delete(projectId); notify(); } });
 }
 
 /** Records a Project's new pack, as returned by the daemon, for every view. */
-export function personaChanged(p: ProjectPersona) {
+export function personaChanged(p: ProjectPersona, epoch = signinEpochNow()) {
+  if (signinEpochNow() !== epoch) return;
   cache.set(p.project_id, p);
   notify();
 }
 
 /** The Project's persona, or null until loaded and when the daemon has none. */
 export function useProjectPersona(projectId: string | null | undefined): ProjectPersona | null {
-  useEffect(() => { if (projectId) load(projectId); }, [projectId]);
+  const epoch = useStore((s) => s.signinEpoch);
+  useEffect(() => { if (projectId) load(projectId); }, [projectId, epoch]);
   return useSyncExternalStore(
     (l) => { listeners.add(l); return () => listeners.delete(l); },
     () => (projectId ? cache.get(projectId) ?? null : null),

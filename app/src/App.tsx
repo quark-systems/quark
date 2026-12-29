@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { RouteView } from "./routes";
 import { resumeWorkspace, useCapabilities, useStore } from "./store";
+import { connectionId, onConnectionChange } from "./api/client";
 import { QuarkLoader, WAKING_LINES } from "./ui/QuarkLoader";
 import { StatusBar } from "./shell/StatusBar";
 import { ConnectionDownBar, ConnectionDownPage } from "./shell/ConnectionDown";
@@ -44,6 +45,11 @@ export function App() {
   useEffect(() => { screen(location.hash); }, [route.name]);
   const latest = useRef({ queue, shells: caps.shells !== false });
   latest.current = { queue, shells: caps.shells !== false };
+  // A new sign-in starts the shell afresh too: what the left list, dock, drawer,
+  // status bar, quick ask and palette loaded for the last sign-in is not kept.
+  // ConnectionDownBar is not keyed: it is in the middle of signing in.
+  const conn = useSyncExternalStore(onConnectionChange, connectionId, () => "local");
+  const signinKey = `${conn}#${useStore((s) => s.signinEpoch)}`;
 
   useEffect(() => {
     // Capture phase, so shortcuts work even when a terminal has focus.
@@ -78,7 +84,7 @@ export function App() {
 
   return (
     <div className="app">
-      <LeftList mod={MOD} />
+      <React.Fragment key={`${signinKey}:left`}><LeftList mod={MOD} /></React.Fragment>
       <main className="main">
         <ConnectionDownBar />
         <WorkspaceAsleepBar />
@@ -86,16 +92,18 @@ export function App() {
         {health && <HealthBanner />}
         {health && caps.updates && <UpdateBar />}
         {health && <TelemetryAsk />}
-        <div className="main-stage">
-          {caps.shells !== false && <ShellToggle />}
-          <ScreenBoundary resetKey={JSON.stringify(route)}>{downPage ? <ConnectionDownPage why={downPage} /> : <RouteView />}</ScreenBoundary>
-        </div>
-        {hasDock && !down && <Dock ref={dock} />}
-        {caps.shells !== false && <ShellDrawer />}
+        <React.Fragment key={`${signinKey}:stage`}>
+          <div className="main-stage">
+            {caps.shells !== false && <ShellToggle />}
+            <ScreenBoundary resetKey={JSON.stringify(route)}>{downPage ? <ConnectionDownPage why={downPage} /> : <RouteView />}</ScreenBoundary>
+          </div>
+        </React.Fragment>
+        {hasDock && !down && <React.Fragment key={`${signinKey}:dock`}><Dock ref={dock} /></React.Fragment>}
+        {caps.shells !== false && <React.Fragment key={`${signinKey}:drawer`}><ShellDrawer /></React.Fragment>}
       </main>
-      <StatusBar />
-      {!down && <QuickAsk />}
-      {palette && <Palette onClose={() => setPalette(false)} />}
+      <React.Fragment key={`${signinKey}:status`}><StatusBar /></React.Fragment>
+      {!down && <React.Fragment key={`${signinKey}:quick`}><QuickAsk /></React.Fragment>}
+      {palette && <React.Fragment key={`${signinKey}:palette`}><Palette onClose={() => setPalette(false)} /></React.Fragment>}
     </div>
   );
 }

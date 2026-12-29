@@ -3,11 +3,14 @@
 import { useSyncExternalStore } from "react";
 import { api, NotAvailable, type TelemetryLevel, type TelemetryStatus } from "./api";
 import { applyTelemetry, canSend } from "./analytics";
+import { onNewSignin, signinEpochNow } from "./store";
 
 const ASKED = "quark.telemetry.asked";
 
 let status: TelemetryStatus | null = null;
 const ls = new Set<() => void>();
+
+onNewSignin(() => { status = null; ls.forEach((l) => l()); });
 
 function set(s: TelemetryStatus | null) {
   status = s;
@@ -26,14 +29,17 @@ export function useTelemetryShown(): boolean {
 
 /** Reads the setting from quarkd. A quarkd without telemetry leaves it unknown. */
 export async function loadTelemetry() {
-  try { set(await api.telemetry()); }
-  catch (e) { if (!(e instanceof NotAvailable)) console.warn("telemetry", e); }
+  const epoch = signinEpochNow();
+  try { const s = await api.telemetry(); if (signinEpochNow() === epoch) set(s); }
+  catch (e) { if (signinEpochNow() === epoch && !(e instanceof NotAvailable)) console.warn("telemetry", e); }
 }
 
 /** Chooses a level, and remembers the person answered the first-run ask. */
 export async function chooseTelemetry(level: TelemetryLevel) {
   markAsked();
-  set(await api.setTelemetry(level));
+  const epoch = signinEpochNow();
+  const s = await api.setTelemetry(level);
+  if (signinEpochNow() === epoch) set(s);
 }
 
 export function markAsked() {

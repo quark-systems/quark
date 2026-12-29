@@ -1,4 +1,5 @@
 import type { TaskState } from "./api";
+import { SigninMovedError } from "./api/client";
 
 export const STATES: { id: TaskState; label: string; color: string }[] = [
   { id: "queued", label: "Queued", color: "var(--fg-faint)" },
@@ -36,6 +37,8 @@ export function saveUser(name: string) {
 }
 
 export function errText(e: unknown): string {
+  // A request that belonged to a previous sign-in says nothing about this one.
+  if (e instanceof SigninMovedError) return "";
   return e instanceof Error ? e.message : String(e);
 }
 

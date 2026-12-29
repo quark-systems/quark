@@ -20,6 +20,14 @@ import "../dashboard/settings.css";
 export function SettingsPage({ project: pid, group: groupParam, setting }: { project: string; group?: string; setting?: string }) {
   const project = useStore((s) => s.projects[pid]);
   const connected = useStore((s) => s.connected);
+  // A same-sign-in start resets the store briefly, so the Project is absent for a
+  // moment: keep the last one seen while the store has not loaded again, so the
+  // rows (and what is typed in them) stay put. Once `connected` is true the store
+  // has loaded again (start() opens the stream only after its snapshots), so a
+  // Project that is still absent is really gone.
+  const lastProject = useRef(project);
+  if (project) lastProject.current = project;
+  const shownProject = project ?? (connected ? undefined : lastProject.current);
   const persona = useProjectPersona(pid);
   // A setting's link names its group; an older link may name the group it used to be in, so the setting wins.
   const linked = setting ? settingById(setting) : undefined;
@@ -69,9 +77,9 @@ export function SettingsPage({ project: pid, group: groupParam, setting }: { pro
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const states = useMemo(() => (project ? { ...settingStates(project, settings, automation, persona), ...cloudAccountState(cloud) } : {}), [project, settings, automation, persona, cloud]);
+  const states = useMemo(() => (shownProject ? { ...settingStates(shownProject, settings, automation, persona), ...cloudAccountState(cloud) } : {}), [shownProject, settings, automation, persona, cloud]);
 
-  if (!project) {
+  if (!shownProject) {
     return <div className="empty">{connected ? "This project does not exist on the daemon." : "Waiting for the daemon…"}</div>;
   }
 
@@ -83,7 +91,7 @@ export function SettingsPage({ project: pid, group: groupParam, setting }: { pro
   const count = (f: Filter) => matching.filter((d) => passes(d, states[d.id], f)).length;
 
   const ctx: SettingsCtx = {
-    pid, project, settings, setSettings, reload, automation, setAutomation, reloadAutomation, cloud, setCloud, inGroup: !results, attributionAsking,
+    pid, project: shownProject, settings, setSettings, reload, automation, setAutomation, reloadAutomation, cloud, setCloud, inGroup: !results, attributionAsking,
   };
   const clear = () => { setQuery(""); setFilter("all"); };
   const jump = (g: GroupId, s?: string) => { clear(); go({ name: "settings", project: pid, group: g, ...(s ? { setting: s } : {}) }); };

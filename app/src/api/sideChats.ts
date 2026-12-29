@@ -1,4 +1,4 @@
-import { daemonFetch, daemonUrl, enc, req } from "./client";
+import { currentSignin, daemonFetch, daemonUrl, enc, req, signinMovedSince } from "./client";
 import type { DecisionOption } from "./decisions";
 
 // Side chats: a second conversation with a Project's coordinator about one thing (a decision,
@@ -66,14 +66,17 @@ export const sideChatsApi = {
  */
 export function followSideChatAnswer(id: string, onText: (text: string) => void, onDone: () => void): () => void {
   const ctl = new AbortController();
+  const askedSignin = currentSignin();
   void (async () => {
     try {
       const r = await daemonFetch(`${daemonUrl()}/v1/side-chats/${enc(id)}/live`, { signal: ctl.signal, headers: { accept: "text/event-stream" } });
+      if (signinMovedSince(askedSignin)) return;
       if (!r.ok || !r.body) return onDone();
       const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
       let buf = "";
       for (;;) {
         const { value, done } = await reader.read();
+        if (signinMovedSince(askedSignin)) return;
         if (done) break;
         buf += value;
         let cut: number;
@@ -91,7 +94,7 @@ export function followSideChatAnswer(id: string, onText: (text: string) => void,
       }
       onDone();
     } catch {
-      if (!ctl.signal.aborted) onDone();
+      if (!ctl.signal.aborted && !signinMovedSince(askedSignin)) onDone();
     }
   })();
   return () => ctl.abort();

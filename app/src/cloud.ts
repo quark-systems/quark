@@ -6,6 +6,7 @@
 import { isHostedPage, remoteConnection } from "./api/client";
 import { remoteAvailable } from "./remote";
 import type { ChatGptCode, ChatGptFinish, KiroCode, KiroFinish, MyAgent } from "./console/api";
+import { reloadAndHang, webSessionChanged } from "./webSession";
 
 export type OrgRole = "viewer" | "member" | "admin";
 /** `avatar_url`: their GitHub picture, from sign-in. */
@@ -57,12 +58,16 @@ export function cloudControl(): string | null {
 }
 
 let browserToken: { token: string; until: number } | null = null;
+let browserSessionId: string | null = null;
 
 async function browserSession(): Promise<string> {
   if (browserToken && Date.now() < browserToken.until) return browserToken.token;
   const r = await fetch("/v1/auth/web/session", { method: "POST", credentials: "same-origin" });
   if (!r.ok) throw new Error(r.status === 401 ? "Sign in to Quark Cloud again." : `Quark Cloud answered ${r.status}`);
-  const v = (await r.json()) as { access_token: string; expires_in: number };
+  const v = (await r.json()) as { access_token: string; expires_in: number; session?: string | null };
+  // A different sign-in than the one this page loaded under: reload and never settle.
+  if (webSessionChanged(browserSessionId, v.session ?? null)) return reloadAndHang();
+  browserSessionId = v.session ?? null;
   // Renew a minute early, so a call never leaves with a token about to lapse.
   browserToken = { token: v.access_token, until: Date.now() + Math.max(0, v.expires_in - 60) * 1000 };
   return v.access_token;

@@ -6,7 +6,7 @@ import { artifactBySlug } from "../artifacts";
 import { useBeadNames } from "../beadNames";
 import { href, Route, useRoute } from "../nav";
 import { aboutLine } from "../objectRefs";
-import { useStore } from "../store";
+import { onNewSignin, useStore } from "../store";
 import { useShowHidden } from "./reveal";
 
 export interface DockContext {
@@ -61,6 +61,7 @@ export const SHIFT = isMac ? "⌘⇧" : "Ctrl+Shift+";
 
 // The last project you opened, so app-level screens ask in it.
 let lastProject: string | null = null;
+onNewSignin(() => { lastProject = null; });
 
 /** What is on screen now, the project a question goes to, and the ones it could go to instead. */
 export function useAskContext() {

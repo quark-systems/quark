@@ -7,7 +7,7 @@ import { useState, useSyncExternalStore } from "react";
 import { api, CoordinatorCommand } from "../api";
 import { commandLabel, HINTS } from "../commands";
 import { useLabels } from "../persona";
-import { getState } from "../store";
+import { getState, onNewSignin } from "../store";
 import { errText } from "../util";
 import { Button, ButtonKind } from "../ui";
 import { lastId, PendingCommand } from "./transcript";
@@ -17,6 +17,8 @@ const pendingByProject = new Map<string, PendingCommand[]>();
 const listeners = new Set<() => void>();
 const NONE: PendingCommand[] = [];
 let nextKey = 1;
+
+onNewSignin(() => { pendingByProject.clear(); stoppedByProject.clear(); listeners.forEach((l) => l()); });
 
 function setPending(cid: string, f: (p: PendingCommand[]) => PendingCommand[]) {
   pendingByProject.set(cid, f(pendingByProject.get(cid) ?? NONE));

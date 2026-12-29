@@ -7,7 +7,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api, BeadsStatus, Issue, IssueDetail, IssueRef, ProjectLink } from "../api";
 import { go, href } from "../nav";
-import { loadBeads, setBeads, setIssueSeed, useStore } from "../store";
+import { loadBeads, setBeads, setIssueSeed, signinEpochNow, useStore } from "../store";
 import { step } from "../inbox";
 import {
   chipCounts, chipList, CHIPS, githubNumber, inChip, IssueChip, issueMeta, openBlockers, refState, startWorkerMessage, statusLabel,
@@ -51,7 +51,8 @@ export function Issues({ project: pid, id }: { project: string; id?: string }) {
   useEffect(() => {
     if (!ready) return;
     let live = true;
-    api.issues(pid, "all").then((list) => { if (live) { setIssues(list); rememberBeadNames(pid, list); setLoadErr(null); } })
+    const epoch = signinEpochNow();
+    api.issues(pid, "all").then((list) => { if (live) { setIssues(list); rememberBeadNames(pid, list, epoch); setLoadErr(null); } })
       .catch((e) => { if (live) setLoadErr(errText(e)); });
     return () => { live = false; };
   }, [pid, ready, settled, reloads]);
