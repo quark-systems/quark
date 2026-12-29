@@ -6,10 +6,12 @@
 mod common;
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use common::{eventually, Env};
-use quark_core::{ProjectId, SessionBackend, TaskId};
+use common::{eventually, Env, GitWorktrees, NativeOnly};
+use quark_core::worktree::{ProviderStatus, Worktree, WorktreeProvider, WorktreeRequest};
+use quark_core::{CoreError, ProjectId, Result, SessionBackend, TaskId};
 use quark_sessions::pty::PtySupervisor;
 use quark_supervisor::{
     opencode_settle::SettleOutcome, Conversations, HostOpencodeSettle, HostPlace, OpencodeSettle,
@@ -94,6 +96,1186 @@ async fn a_finished_worker_is_settled() {
         calls.lock().unwrap().contains(&session)
     })
     .await;
+}
+
+fn write_opencode_db(db: &std::path::Path, parent: &str, child_newest: i64, child_suspended: bool) {
+    if let Ok(con) = rusqlite::Connection::open(db) {
+        let _ = con.execute_batch(
+            "DROP TABLE IF EXISTS session_v2; CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL, parent_id TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, time_busy INTEGER, model TEXT, time_suspended INTEGER);",
+        );
+    }
+    let con = rusqlite::Connection::open(db).unwrap();
+    con.execute(
+        "INSERT INTO session_v2 VALUES (?1, '/w', NULL, 1, ?2, ?2, NULL, NULL)",
+        rusqlite::params![parent, child_newest],
+    )
+    .unwrap();
+    con.execute(
+        "INSERT INTO session_v2 VALUES ('ses_child', '/w', ?1, 2, ?2, ?2, NULL, ?3)",
+        rusqlite::params![
+            parent,
+            child_newest,
+            child_suspended.then_some(child_newest)
+        ],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_worktree_with_a_moving_subagent_tree_is_not_given_back() {
+    let env = Env::new();
+    let db = env.dir.path().join("opencode.db");
+    let mut config = env.config();
+    config.opencode_db = Some(db.clone());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_settle(Arc::new(RecordingSettle(calls)));
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.cancel(&p, &t).await.unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    // The child is still running after the end: rows newer than it,
+    // with an open turn.
+    write_opencode_db(&db, &session, now_ms + 1000, true);
+    assert!(matches!(
+        sup.teardown(&p, &t).await,
+        Ok(quark_core::worktree::ReturnOutcome::Kept { .. })
+    ));
+}
+
+/// A finished worker whose tree still moves, set up for a
+/// discard: returns the supervisor and the session, with the
+/// generation exited and the tree's rows newer than the end.
+async fn ended_moving_tree(
+    env: &Env,
+) -> (Supervisor, ProjectId, TaskId, String, std::path::PathBuf) {
+    let db = env.dir.path().join("opencode.db");
+    let mut config = env.config();
+    config.opencode_db = Some(db.clone());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_settle(Arc::new(RecordingSettle(calls)));
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(env, "t1")).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.cancel(&p, &t).await.unwrap();
+    eventually("generation exited", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some())
+    })
+    .await;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    write_opencode_db(&db, &session, now_ms + 1000, true);
+    (sup, p, t, session, db)
+}
+
+fn assert_discard_refused(
+    result: Result<quark_core::worktree::ReturnOutcome, quark_core::CoreError>,
+) {
+    let err = result.expect_err("discard went through while the tree moves");
+    assert!(
+        err.to_string()
+            .contains("an OpenCode session is still running in its worktree"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn a_discard_of_a_moving_tree_is_refused_without_a_prior_look() {
+    let env = Env::new();
+    let (sup, p, t, session, db) = ended_moving_tree(&env).await;
+    // No normal-path look first: the discard must be refused,
+    // not panic on the gate's missing entry.
+    assert_discard_refused(sup.discard_teardown(&p, &t).await);
+    assert_discard_refused(sup.discard_teardown(&p, &t).await);
+    // The gate's lock was not poisoned: another task goes back.
+    let (p2, t2) = ids("t2");
+    sup.spawn(oc_request(&env, "t2")).await.unwrap();
+    sup.cancel(&p2, &t2).await.unwrap();
+    eventually("second generation exited", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p2, &t2)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some())
+    })
+    .await;
+    assert_eq!(
+        sup.teardown(&p2, &t2).await.unwrap(),
+        quark_core::worktree::ReturnOutcome::Returned
+    );
+    // The tree goes quiet: the discard goes through.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    write_opencode_db(&db, &session, now_ms - 10_000, false);
+    assert_eq!(
+        sup.discard_teardown(&p, &t).await.unwrap(),
+        quark_core::worktree::ReturnOutcome::Returned
+    );
+}
+
+#[tokio::test]
+async fn a_discard_of_a_moving_tree_is_refused_after_a_normal_look() {
+    let env = Env::new();
+    let (sup, p, t, session, db) = ended_moving_tree(&env).await;
+    // The normal path looks first and keeps the worktree.
+    assert!(matches!(
+        sup.teardown(&p, &t).await,
+        Ok(quark_core::worktree::ReturnOutcome::Kept { .. })
+    ));
+    // The tree moves again: the discard is refused, and the
+    // earlier entry (its quiet time) is kept.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    write_opencode_db(&db, &session, now_ms + 5000, true);
+    assert_discard_refused(sup.discard_teardown(&p, &t).await);
+    assert_discard_refused(sup.discard_teardown(&p, &t).await);
+    // The tree goes quiet: the discard goes through.
+    write_opencode_db(&db, &session, now_ms - 10_000, false);
+    assert_eq!(
+        sup.discard_teardown(&p, &t).await.unwrap(),
+        quark_core::worktree::ReturnOutcome::Returned
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReturnMode {
+    Returned,
+    Kept,
+    Fail,
+}
+
+/// Worktree provider whose `return_worktree` answers by `mode`,
+/// counting how many worktrees were taken.
+struct ModeWorktrees {
+    inner: Arc<GitWorktrees>,
+    mode: Arc<Mutex<ReturnMode>>,
+    gets: Arc<Mutex<usize>>,
+}
+
+#[async_trait]
+impl WorktreeProvider for ModeWorktrees {
+    async fn get(&self, request: &WorktreeRequest) -> Result<Worktree> {
+        *self.gets.lock().unwrap() += 1;
+        self.inner.get(request).await
+    }
+    async fn return_worktree(&self, _wt: &Worktree) -> Result<quark_core::worktree::ReturnOutcome> {
+        let mode = *self.mode.lock().unwrap();
+        match mode {
+            // Back in the pool: the next `get` hands the same
+            // worktree back, as the pool does.
+            ReturnMode::Returned => Ok(quark_core::worktree::ReturnOutcome::Returned),
+            ReturnMode::Kept => Ok(quark_core::worktree::ReturnOutcome::Kept {
+                work: quark_core::worktree::LandedWork {
+                    uncommitted: true,
+                    unpushed_commits: 0,
+                },
+            }),
+            ReturnMode::Fail => Err(CoreError::Backend("provider refused the return".into())),
+        }
+    }
+    async fn return_merged(&self, wt: &Worktree) -> Result<quark_core::worktree::ReturnOutcome> {
+        self.inner.return_merged(wt).await
+    }
+    async fn discard_worktree(&self, wt: &Worktree) -> Result<quark_core::worktree::ReturnOutcome> {
+        self.inner.discard_worktree(wt).await
+    }
+    async fn lease(&self, request: &WorktreeRequest, owner: &str) -> Result<Worktree> {
+        self.inner.lease(request, owner).await
+    }
+    async fn status(&self) -> Result<ProviderStatus> {
+        self.inner.status().await
+    }
+}
+
+async fn live_start_sup(
+    env: &Env,
+    mode: ReturnMode,
+) -> (
+    Supervisor,
+    Arc<Mutex<ReturnMode>>,
+    Arc<Mutex<usize>>,
+    std::path::PathBuf,
+) {
+    let db = env.dir.path().join("opencode.db");
+    let mut config = env.config();
+    config.opencode_db = Some(db.clone());
+    let mode = Arc::new(Mutex::new(mode));
+    let gets = Arc::new(Mutex::new(0usize));
+    let provider = Arc::new(ModeWorktrees {
+        inner: env.worktrees.clone(),
+        mode: mode.clone(),
+        gets: gets.clone(),
+    });
+    let sup = Supervisor::open(
+        env.log(),
+        env.manifests.clone(),
+        provider,
+        Arc::new(PtySupervisor::new()),
+        Arc::new(NativeOnly),
+        config,
+    )
+    .await
+    .unwrap();
+    (sup, mode, gets, db)
+}
+
+fn seed_live_folder(db: &std::path::Path, directory: &std::path::Path) {
+    let con = rusqlite::Connection::open(db).unwrap();
+    con.execute_batch(
+        "CREATE TABLE IF NOT EXISTS session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL, \
+         time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, time_busy INTEGER, \
+         model TEXT, time_suspended INTEGER);",
+    )
+    .unwrap();
+    let now = now_ms();
+    con.execute(
+        "INSERT OR REPLACE INTO session_v2 VALUES ('ses_live', ?1, 1, ?2, ?2, NULL, ?2)",
+        rusqlite::params![directory.to_string_lossy().as_ref(), now],
+    )
+    .unwrap();
+}
+
+fn wt_path(env: &Env, task: &str) -> std::path::PathBuf {
+    env.dir.path().join(format!("pool/wt-{task}"))
+}
+
+#[tokio::test]
+async fn a_kept_worktree_from_a_live_folder_is_recorded_and_the_start_fails() {
+    let env = Env::new();
+    let db = env.dir.path().join("opencode.db");
+    seed_live_folder(&db, &wt_path(&env, "t1"));
+    let (sup, _mode, gets, _db) = live_start_sup(&env, ReturnMode::Kept).await;
+    let (p, t) = ids("t1");
+    let err = sup
+        .spawn(oc_request(&env, "t1"))
+        .await
+        .expect_err("start went through while a live session held the folder");
+    assert!(
+        err.to_string()
+            .contains("still has a live OpenCode session (ses_live)")
+            && err
+                .to_string()
+                .contains(&wt_path(&env, "t1").display().to_string()),
+        "unexpected error: {err}"
+    );
+    assert_eq!(*gets.lock().unwrap(), 1, "more than one worktree taken");
+    let worker = sup.task(&p, &t).unwrap().1;
+    assert_eq!(
+        worker.worktree.as_ref().map(|w| &w.path),
+        Some(&wt_path(&env, "t1")),
+        "the kept worktree was not recorded"
+    );
+    assert!(worker.current.is_none());
+    // Teardown finds the recorded worktree.
+    assert!(matches!(
+        sup.teardown(&p, &t).await,
+        Ok(quark_core::worktree::ReturnOutcome::Kept { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_return_error_for_a_live_folder_is_recorded_and_the_start_fails() {
+    let env = Env::new();
+    let db = env.dir.path().join("opencode.db");
+    seed_live_folder(&db, &wt_path(&env, "t1"));
+    let (sup, mode, gets, _db) = live_start_sup(&env, ReturnMode::Fail).await;
+    let (p, t) = ids("t1");
+    let err = sup
+        .spawn(oc_request(&env, "t1"))
+        .await
+        .expect_err("start went through while a live session held the folder");
+    assert!(
+        err.to_string()
+            .contains("still has a live OpenCode session (ses_live)"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(*gets.lock().unwrap(), 1);
+    assert_eq!(
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .worktree
+            .as_ref()
+            .map(|w| &w.path),
+        Some(&wt_path(&env, "t1"))
+    );
+    // Teardown finds it once the provider answers `Kept` again.
+    *mode.lock().unwrap() = ReturnMode::Kept;
+    assert!(matches!(
+        sup.teardown(&p, &t).await,
+        Ok(quark_core::worktree::ReturnOutcome::Kept { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_recorded_worktree_is_refused_while_live_and_started_once_quiet() {
+    let env = Env::new();
+    let db = env.dir.path().join("opencode.db");
+    seed_live_folder(&db, &wt_path(&env, "t1"));
+    let (sup, _mode, gets, _db) = live_start_sup(&env, ReturnMode::Kept).await;
+    let (p, t) = ids("t1");
+    assert!(sup.spawn(oc_request(&env, "t1")).await.is_err());
+    assert_eq!(*gets.lock().unwrap(), 1);
+    // A second start while the session is still live is refused,
+    // without taking another worktree.
+    let err = sup
+        .relaunch(&p, &t, Default::default())
+        .await
+        .expect_err("relaunch went through while a live session held the folder");
+    assert!(
+        err.to_string()
+            .contains("still has a live OpenCode session (ses_live)"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(*gets.lock().unwrap(), 1);
+    assert!(sup.task(&p, &t).unwrap().1.current.is_none());
+    // Once quiet, it starts in the recorded folder.
+    let con = rusqlite::Connection::open(&db).unwrap();
+    con.execute("DELETE FROM session_v2 WHERE id = 'ses_live'", [])
+        .unwrap();
+    drop(con);
+    sup.relaunch(&p, &t, Default::default()).await.unwrap();
+    let worker = sup.task(&p, &t).unwrap().1;
+    assert_eq!(
+        worker.worktree.as_ref().map(|w| &w.path),
+        Some(&wt_path(&env, "t1"))
+    );
+    assert!(worker.current.is_some());
+    assert_eq!(*gets.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_returned_worktree_from_a_live_folder_is_tried_again() {
+    let env = Env::new();
+    let db = env.dir.path().join("opencode.db");
+    seed_live_folder(&db, &wt_path(&env, "t1"));
+    let (sup, _mode, gets, _db) = live_start_sup(&env, ReturnMode::Returned).await;
+    let (p, t) = ids("t1");
+    let err = sup
+        .spawn(oc_request(&env, "t1"))
+        .await
+        .expect_err("start went through while a live session held the folder");
+    assert!(
+        err.to_string()
+            .contains("still has a live OpenCode session (ses_live)"),
+        "unexpected error: {err}"
+    );
+    // Three retries after returns to the pool, then the last
+    // branch refuses without recording a worktree.
+    assert_eq!(*gets.lock().unwrap(), 4);
+    assert!(sup.task(&p, &t).unwrap().1.worktree.is_none());
+}
+
+#[tokio::test]
+async fn a_session_that_runs_again_keeps_its_worktree_and_reports_once() {
+    let env = Env::new();
+    let db = env.dir.path().join("opencode.db");
+    let mut config = env.config();
+    config.opencode_db = Some(db.clone());
+    config.wake_check_every = Duration::from_millis(1);
+    config.tree_quiet = Duration::from_millis(1);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_settle(Arc::new(RecordingSettle(calls.clone())));
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    let first_worktree = sup.task(&p, &t).unwrap().1.worktree.clone().unwrap().path;
+    sup.cancel(&p, &t).await.unwrap();
+    eventually("generation exited", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some())
+    })
+    .await;
+    // The settle ran (and finished): the second server's rows move.
+    eventually("settled", async || calls.lock().unwrap().contains(&session)).await;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    write_opencode_db(&db, &session, now_ms + 2000, true);
+    // The worktree is not given to another task while it runs.
+    assert!(matches!(
+        sup.teardown(&p, &t).await,
+        Ok(quark_core::worktree::ReturnOutcome::Kept { .. })
+    ));
+    // A late done written after the end does not count.
+    let status_file = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .status_file();
+    std::fs::write(&status_file, "done: finished late\n").unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().0.state,
+        quark_systems::TaskState::Cancelled
+    );
+    // Exactly one wake-up report for the coordinator: the second
+    // server keeps moving the rows, past the baseline.
+    let bump = Arc::new(std::sync::atomic::AtomicI64::new(now_ms + 2000));
+    eventually("one opencode_woken", async || {
+        let next = bump.fetch_add(1000, std::sync::atomic::Ordering::SeqCst) + 1000;
+        write_opencode_db(&db, &session, next, true);
+        sup.tick().await.unwrap();
+        woken_count(&env).await == 1
+    })
+    .await;
+    // A new supervisor on the same log, with the same database and
+    // watch interval: while the rows keep moving it records nothing
+    // again and still says Kept.
+    let mut config2 = env.config();
+    config2.opencode_db = Some(db.clone());
+    config2.wake_check_every = Duration::from_millis(1);
+    config2.tree_quiet = Duration::from_millis(1);
+    let sup2 = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config2)
+        .await
+        .with_settle(Arc::new(RecordingSettle(Arc::new(Mutex::new(Vec::new())))));
+    for _ in 0..3 {
+        bump.fetch_add(1000, std::sync::atomic::Ordering::SeqCst);
+        write_opencode_db(
+            &db,
+            &session,
+            bump.load(std::sync::atomic::Ordering::SeqCst),
+            true,
+        );
+        sup2.tick().await.unwrap();
+        assert_eq!(woken_count(&env).await, 1);
+        assert!(matches!(
+            sup2.teardown(&p, &t).await,
+            Ok(quark_core::worktree::ReturnOutcome::Kept { .. })
+        ));
+    }
+    // The rows go quiet: the worktree goes back, its slot is free,
+    // and the next task starts at once.
+    write_opencode_db(&db, &session, now_ms - 1000, false);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    sup2.tick().await.unwrap();
+    assert_eq!(
+        sup2.teardown(&p, &t).await.unwrap(),
+        quark_core::worktree::ReturnOutcome::Returned
+    );
+    let slots = env.worktrees.status().await.unwrap().slots;
+    assert!(
+        !slots.iter().any(|s| s.path == first_worktree),
+        "the first worktree is still held after give-back: {slots:?}"
+    );
+    sup2.spawn(oc_request(&env, "t2")).await.unwrap();
+    assert!(
+        sup2.task(&p, &TaskId::from("t2"))
+            .unwrap()
+            .1
+            .worktree
+            .is_some(),
+        "the next task got no worktree after the first was given back"
+    );
+}
+
+struct ModeSettle(Arc<Mutex<SettleOutcome>>);
+
+#[async_trait]
+impl OpencodeSettle for ModeSettle {
+    async fn settle(
+        &self,
+        _session: &str,
+        _deadline: Option<std::time::SystemTime>,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> SettleOutcome {
+        *self.0.lock().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_live_settle_after_a_baseline_is_reported_once() {
+    let env = Env::new();
+    let db = env.dir.path().join("opencode.db");
+    let mut config = env.config();
+    config.opencode_db = Some(db.clone());
+    config.wake_check_every = Duration::from_millis(1);
+    let mode = Arc::new(Mutex::new(SettleOutcome::Settled));
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_settle(Arc::new(ModeSettle(mode.clone())));
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.cancel(&p, &t).await.unwrap();
+    eventually("generation exited", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some())
+    })
+    .await;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    write_opencode_db(&db, &session, now_ms + 1000, true);
+    // Baseline is taken after the (settled) queue drains.
+    sup.tick().await.unwrap();
+    assert_eq!(woken_count(&env).await, 0);
+    // A later settle ends as Live: report at once, baseline or not.
+    *mode.lock().unwrap() = SettleOutcome::Live;
+    sup.queue_settle(&session, Some(std::time::SystemTime::now()));
+    eventually("one opencode_woken from a Live settle", async || {
+        sup.tick().await.unwrap();
+        woken_count(&env).await == 1
+    })
+    .await;
+    // The session is resumed and ends normally: no second report.
+    *mode.lock().unwrap() = SettleOutcome::Settled;
+    sup.queue_settle(&session, Some(std::time::SystemTime::now()));
+    sup.tick().await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(woken_count(&env).await, 1);
+}
+
+#[tokio::test]
+async fn a_late_failed_after_in_review_changes_nothing() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(Duration::ZERO);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(AlwaysConversations))
+        .with_settle(Arc::new(RecordingSettle(Arc::new(Mutex::new(Vec::new())))));
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    sup.steer(&p, &t, "ship").await.unwrap();
+    eventually("task in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
+    })
+    .await;
+    // Wait for the generation to actually end: only then does the
+    // end watermark refuse what is written after it.
+    eventually("generation exited", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some())
+    })
+    .await;
+    let status_file = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .status_file();
+    let report_before = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .last_report()
+        .map(|r| (r.state.clone(), r.note.clone()));
+    let transitions_before = transitions_count(&env).await;
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&status_file)
+        .unwrap();
+    writeln!(f, "failed: broke after the end").unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().0.state,
+        quark_systems::TaskState::InReview
+    );
+    assert_eq!(
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .last_report()
+            .map(|r| (r.state.clone(), r.note.clone())),
+        report_before,
+        "the late failed: changed the last report"
+    );
+    assert_eq!(
+        transitions_count(&env).await,
+        transitions_before,
+        "the late failed: recorded a transition (a wake item for the coordinator)"
+    );
+}
+
+#[tokio::test]
+async fn a_truncated_status_file_after_the_end_does_not_count_a_late_failed() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(Duration::ZERO);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(AlwaysConversations))
+        .with_settle(Arc::new(RecordingSettle(Arc::new(Mutex::new(Vec::new())))));
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    sup.steer(&p, &t, "ship").await.unwrap();
+    eventually("task in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
+    })
+    .await;
+    eventually("generation exited", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some())
+    })
+    .await;
+    let status_file = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .current
+        .as_ref()
+        .unwrap()
+        .status_file();
+    let transitions_before = transitions_count(&env).await;
+    // Cut the file in place and write a short new line: its
+    // length alone falls below the end watermark, but it is
+    // from after the end.
+    std::fs::write(&status_file, "failed: broke after the end\n").unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().0.state,
+        quark_systems::TaskState::InReview
+    );
+    assert_eq!(
+        transitions_count(&env).await,
+        transitions_before,
+        "a truncated status file's late failed: recorded a transition"
+    );
+}
+
+async fn transitions_count(env: &Env) -> usize {
+    env.log()
+        .read(quark_core::Seq::ZERO, 10000)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind.as_str() == "task.transition")
+        .count()
+}
+
+#[tokio::test]
+async fn a_live_report_does_not_repeat_for_a_new_generation_on_the_same_session() {
+    let env = Env::new();
+    let db = env.dir.path().join("opencode.db");
+    let mut config = env.config();
+    config.opencode_db = Some(db.clone());
+    config.wake_check_every = Duration::from_millis(1);
+    let mode = Arc::new(Mutex::new(SettleOutcome::Settled));
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(AlwaysConversations))
+        .with_settle(Arc::new(ModeSettle(mode.clone())));
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.steer(&p, &t, "finish").await.unwrap();
+    eventually("task done and generation exited", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::Done
+            && sup
+                .task(&p, &t)
+                .unwrap()
+                .1
+                .current
+                .as_ref()
+                .is_some_and(|g| g.exited.is_some())
+    })
+    .await;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    write_opencode_db(&db, &session, now_ms + 1000, true);
+    sup.tick().await.unwrap();
+    *mode.lock().unwrap() = SettleOutcome::Live;
+    sup.queue_settle(&session, Some(std::time::SystemTime::now()));
+    eventually("one opencode_woken from a Live settle", async || {
+        sup.tick().await.unwrap();
+        woken_count(&env).await == 1
+    })
+    .await;
+    // A message wakes the task: a new generation on the same
+    // session, which ends normally. No second report.
+    *mode.lock().unwrap() = SettleOutcome::Settled;
+    sup.steer(&p, &t, "resume").await.unwrap();
+    eventually("new generation on the same session", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.agent_session.as_deref() == Some(session.as_str()))
+            && sup
+                .task(&p, &t)
+                .unwrap()
+                .1
+                .current
+                .as_ref()
+                .is_some_and(|g| g.exited.is_none())
+    })
+    .await;
+    sup.cancel(&p, &t).await.unwrap();
+    sup.tick().await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(woken_count(&env).await, 1);
+}
+
+#[tokio::test]
+async fn stopping_a_generation_working_on_a_message_keeps_no_end_line() {
+    let env = Env::new();
+    let sup = settle_sup(&env).await.0;
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    sup.steer(&p, &t, "ship").await.unwrap();
+    eventually("task in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
+    })
+    .await;
+    // The last report is still the `done` from `ship`, and a
+    // further message stays unread: only the pre-exit worker can
+    // see the unanswered message.
+    let old = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
+    sup.steer(&p, &t, "more").await.unwrap();
+    eventually("an unanswered message", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.unanswered().is_some()
+    })
+    .await;
+    // Relaunch stops the old generation through Supervisor::stop
+    // and leaves the task in review.
+    sup.relaunch(&p, &t, Default::default()).await.unwrap();
+    eventually("new generation", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.id != old.id)
+    })
+    .await;
+    assert!(
+        !sup.task(&p, &t)
+            .unwrap()
+            .1
+            .end_watermarks
+            .contains_key(&old.id),
+        "an end line was kept for a generation stopped mid-round"
+    );
+}
+
+/// A session backend that delays `create` once, holding a recovery
+/// launch so a status-file line can be read first.
+struct SlowCreateSessions {
+    inner: Arc<PtySupervisor>,
+    delay_once: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl SessionBackend for SlowCreateSessions {
+    fn name(&self) -> &'static str {
+        "pty"
+    }
+    async fn create(
+        &self,
+        spec: &quark_core::session::SessionSpec,
+    ) -> quark_core::Result<quark_core::session::SessionInfo> {
+        if self
+            .delay_once
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
+        self.inner.create(spec).await
+    }
+    async fn attach(
+        &self,
+        id: &quark_core::session::SessionId,
+    ) -> quark_core::Result<Box<dyn quark_core::session::OutputStream>> {
+        self.inner.attach(id).await
+    }
+    async fn input(
+        &self,
+        id: &quark_core::session::SessionId,
+        bytes: &[u8],
+    ) -> quark_core::Result<()> {
+        self.inner.input(id, bytes).await
+    }
+    async fn resize(
+        &self,
+        id: &quark_core::session::SessionId,
+        size: quark_core::session::TermSize,
+    ) -> quark_core::Result<()> {
+        self.inner.resize(id, size).await
+    }
+    async fn snapshot(
+        &self,
+        id: &quark_core::session::SessionId,
+    ) -> quark_core::Result<quark_core::session::Snapshot> {
+        self.inner.snapshot(id).await
+    }
+    async fn kill(&self, id: &quark_core::session::SessionId) -> quark_core::Result<()> {
+        self.inner.kill(id).await
+    }
+    async fn list(&self) -> quark_core::Result<Vec<quark_core::session::SessionInfo>> {
+        self.inner.list().await
+    }
+}
+
+#[tokio::test]
+async fn a_host_away_at_the_exit_keeps_no_end_line() {
+    let env = Env::new();
+    let place = Arc::new(LocalHost {
+        root: env.dir.path().join("host"),
+        cancelled: Arc::default(),
+        session_gone: Arc::default(),
+        start_fresh: Arc::default(),
+        slow_cancel: Arc::default(),
+        cancel_started: Arc::default(),
+        cancel_done: Arc::default(),
+        slow_every: Arc::default(),
+        fail_cancel: Arc::default(),
+        session_checks: Arc::default(),
+        fail_prepare: Arc::default(),
+        read_fails: Arc::default(),
+    });
+    let delay_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let sup = env
+        .supervisor(Arc::new(SlowCreateSessions {
+            inner: Arc::new(PtySupervisor::new()),
+            delay_once: delay_once.clone(),
+        }))
+        .await
+        .with_hosts(Arc::new(OneHost {
+            place: place.clone(),
+        }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    sup.spawn(req).await.unwrap();
+    delay_once.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Reads work: the worker reports done and the task is in
+    // review, with this generation's last report a done.
+    sup.steer(&p, &t, "ship").await.unwrap();
+    eventually("task in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
+    })
+    .await;
+    let gen = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
+    assert_eq!(
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .last_report()
+            .map(|r| (r.state.as_str(), r.generation.as_str())),
+        Some(("done", gen.id.as_str()))
+    );
+    // The host goes away; a further line is written while the
+    // generation still runs.
+    place
+        .read_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(gen.status_file())
+        .unwrap();
+    writeln!(f, "done: second note").unwrap();
+    drop(f);
+    sup.sessions().kill(&gen.session).await.unwrap();
+    eventually("generation exited", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some())
+    })
+    .await;
+    assert!(
+        !sup.task(&p, &t)
+            .unwrap()
+            .1
+            .end_watermarks
+            .contains_key(&gen.id),
+        "an end line was kept from a read that did not happen"
+    );
+    // Reads work again: the line written before the end counts.
+    place
+        .read_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let transitions_before = transitions_count(&env).await;
+    eventually("second note counted", async || {
+        sup.tick().await.unwrap();
+        transitions_count(&env).await > transitions_before
+    })
+    .await;
+}
+
+async fn woken_count(env: &Env) -> usize {
+    env.log()
+        .read(quark_core::Seq::ZERO, 10000)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind.as_str() == "supervisor.opencode_woken")
+        .count()
+}
+
+async fn live_unhealthy_count(env: &Env) -> usize {
+    env.log()
+        .read(quark_core::Seq::ZERO, 10000)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            e.kind.as_str() == "supervisor.unhealthy"
+                && e.payload
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|r| r == quark_supervisor::Supervisor::LIVE_REASON)
+        })
+        .count()
+}
+
+/// `write_opencode_db` marks only the child; the parent needs its
+/// own suspended mark for the hold decisions to see it.
+fn mark_parent_suspended(db: &std::path::Path, session: &str) {
+    let con = rusqlite::Connection::open(db).unwrap();
+    con.execute(
+        "UPDATE session_v2 SET time_suspended = time_busy WHERE id = ?1",
+        rusqlite::params![session],
+    )
+    .unwrap();
+}
+
+/// A settle that, like Quark's own, moves the session's rows
+/// when it runs.
+struct MovingSettle {
+    db: std::path::PathBuf,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl OpencodeSettle for MovingSettle {
+    async fn settle(
+        &self,
+        session: &str,
+        _deadline: Option<std::time::SystemTime>,
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> SettleOutcome {
+        self.calls.lock().unwrap().push(session.to_string());
+        write_opencode_db(&self.db, session, now_ms() + 10_000, true);
+        SettleOutcome::Settled
+    }
+}
+
+async fn held_watch_sup(
+    env: &Env,
+    unknown_hold: Duration,
+) -> (
+    Supervisor,
+    Arc<Mutex<Vec<String>>>,
+    std::sync::Arc<std::sync::Mutex<quark_harness::opencode::ServerState>>,
+    std::path::PathBuf,
+) {
+    use std::sync::Mutex as StdMutex;
+    let db = env.dir.path().join("opencode.db");
+    let probe = std::sync::Arc::new(StdMutex::new(quark_harness::opencode::ServerState::Present));
+    let mut config = env.config();
+    config.opencode_db = Some(db.clone());
+    config.server_check_every = Duration::ZERO;
+    config.unknown_hold = unknown_hold;
+    config.wake_check_every = Duration::from_millis(1);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(AlwaysConversations))
+        .with_settle(Arc::new(MovingSettle {
+            db: db.clone(),
+            calls: calls.clone(),
+        }))
+        .with_server_probe({
+            let probe = probe.clone();
+            Arc::new(move |_| *probe.lock().unwrap())
+        });
+    (sup, calls, probe, db)
+}
+
+#[tokio::test]
+async fn a_cannot_tell_hold_in_review_reports_no_wake_up_from_its_own_settle() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let (p, t, first, last_turn) = killed_in_review_worker(&env, &pty).await;
+    let session = first.agent_session.clone().unwrap();
+    let db = env.dir.path().join("opencode.db");
+    // Claim after the last turn: "cannot tell". Let the claim fall
+    // before the exit is recorded, so the hold is set at the exit.
+    write_opencode_db(&db, &session, last_turn + 1000, true);
+    mark_parent_suspended(&db, &session);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let (sup, calls, _probe, _db) = held_watch_sup(&env, Duration::from_secs(2)).await;
+    // No `recover()` sweep: the exit itself must set the hold
+    // before any settle is queued.
+    wait_exited(&sup, &p, &t).await;
+    // The watch looks during the hold: no settle has run, and
+    // no baseline may be taken yet.
+    for _ in 0..4 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(calls.lock().unwrap().is_empty(), "settled during the hold");
+    assert_eq!(woken_count(&env).await, 0);
+    // The hold runs out; the settle queued then moves the rows.
+    // That movement is Quark's own, not a wake-up.
+    eventually("settled after the hold", async || {
+        sup.tick().await.unwrap();
+        calls.lock().unwrap().contains(&session)
+    })
+    .await;
+    for _ in 0..4 {
+        sup.tick().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        woken_count(&env).await,
+        0,
+        "Quark's own settle after the hold was reported as a wake-up"
+    );
+    // A real movement after the settle has ended reports once.
+    let bump = Arc::new(std::sync::atomic::AtomicI64::new(now_ms() + 20_000));
+    eventually("one opencode_woken", async || {
+        let next = bump.fetch_add(1000, std::sync::atomic::Ordering::SeqCst) + 1000;
+        write_opencode_db(&db, &session, next, true);
+        sup.tick().await.unwrap();
+        woken_count(&env).await == 1
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_proven_live_session_reports_only_its_unhealthy_not_a_wake_up() {
+    let env = Env::new();
+    let (sup, calls, probe, db) = held_watch_sup(&env, Duration::from_secs(60)).await;
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("task in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
+    })
+    .await;
+    // A claim after the server is known gone: proven live.
+    seed_claim(&db, &session, now_ms() + 60_000);
+    sup.tick().await.unwrap(); // Present baseline.
+    *probe.lock().unwrap() = quark_harness::opencode::ServerState::Gone;
+    eventually("reported live elsewhere", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .health()
+            .is_some_and(|u| u.reason == quark_supervisor::Supervisor::LIVE_REASON)
+    })
+    .await;
+    // The other server keeps moving the rows: still one report,
+    // the unhealthy one, and the session is not settled.
+    for i in 0..4 {
+        write_opencode_db(&db, &session, now_ms() + 1000 + i * 1000, true);
+        mark_parent_suspended(&db, &session);
+        sup.tick().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(live_unhealthy_count(&env).await, 1);
+    assert_eq!(woken_count(&env).await, 0);
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "settled while proven live"
+    );
+}
+
+#[tokio::test]
+async fn a_worktree_with_a_quiet_subagent_tree_is_given_back_at_once() {
+    let env = Env::new();
+    let db = env.dir.path().join("opencode.db");
+    let mut config = env.config();
+    config.opencode_db = Some(db.clone());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_settle(Arc::new(RecordingSettle(calls)));
+    let (p, t) = ids("t1");
+    sup.spawn(oc_request(&env, "t1")).await.unwrap();
+    let session = agent_session(&sup, &p, &t);
+    sup.cancel(&p, &t).await.unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    write_opencode_db(&db, &session, now_ms - 1000, false);
+    assert_eq!(
+        sup.teardown(&p, &t).await.unwrap(),
+        quark_core::worktree::ReturnOutcome::Returned
+    );
 }
 
 #[tokio::test]
@@ -344,6 +1526,8 @@ struct LocalHost {
     session_checks: Arc<std::sync::atomic::AtomicUsize>,
     /// When set, preparing the harness on the host fails.
     fail_prepare: Arc<std::sync::atomic::AtomicBool>,
+    /// When set, `read_from` fails, like a host that is away.
+    read_fails: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait]
@@ -368,6 +1552,9 @@ impl HostPlace for LocalHost {
         path: &std::path::Path,
         offset: u64,
     ) -> quark_core::Result<(u64, Vec<u8>)> {
+        if self.read_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(quark_core::CoreError::Backend("host away".into()));
+        }
         match std::fs::read(path) {
             Ok(bytes) => Ok((offset, bytes[offset as usize..].to_vec())),
             Err(_) => Ok((offset, vec![])),
@@ -489,6 +1676,7 @@ async fn a_worker_host_session_is_not_queued_without_a_host_settle() {
                 fail_cancel: Arc::default(),
                 session_checks: Arc::default(),
                 fail_prepare: Arc::default(),
+                read_fails: Arc::default(),
             }),
         }))
         .with_settle(Arc::new(RecordingSettle(calls.clone())));
@@ -542,6 +1730,7 @@ async fn a_worker_host_session_is_settled_through_the_host_settle() {
                 fail_cancel: Arc::default(),
                 session_checks: Arc::default(),
                 fail_prepare: Arc::default(),
+                read_fails: Arc::default(),
             }),
         }))
         .with_settle(Arc::new(RecordingSettle(local.clone())))
@@ -917,6 +2106,7 @@ async fn a_host_session_is_queued_at_recover() {
                     fail_cancel: Arc::default(),
                     session_checks: Arc::default(),
                     fail_prepare: Arc::default(),
+                    read_fails: Arc::default(),
                 }),
             }))
             .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
@@ -948,6 +2138,7 @@ async fn a_host_session_is_queued_at_recover() {
                 fail_cancel: Arc::default(),
                 session_checks: Arc::default(),
                 fail_prepare: Arc::default(),
+                read_fails: Arc::default(),
             }),
         }))
         .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
@@ -983,6 +2174,7 @@ async fn a_live_host_session_is_not_queued_at_recover() {
                     fail_cancel: Arc::default(),
                     session_checks: Arc::default(),
                     fail_prepare: Arc::default(),
+                    read_fails: Arc::default(),
                 }),
             }))
             .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
@@ -1007,6 +2199,7 @@ async fn a_live_host_session_is_not_queued_at_recover() {
                 fail_cancel: Arc::default(),
                 session_checks: Arc::default(),
                 fail_prepare: Arc::default(),
+                read_fails: Arc::default(),
             }),
         }))
         .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
@@ -1056,6 +2249,7 @@ async fn an_older_relay_host_settle_is_tried_once() {
                 fail_cancel: Arc::default(),
                 session_checks: Arc::default(),
                 fail_prepare: Arc::default(),
+                read_fails: Arc::default(),
             }),
         }))
         .with_host_settle(Arc::new(OldRelay));
@@ -1114,6 +2308,7 @@ async fn a_cancel_during_a_host_settle_stops_it() {
                 fail_cancel: Arc::default(),
                 session_checks: Arc::default(),
                 fail_prepare: Arc::default(),
+                read_fails: Arc::default(),
             }),
         }))
         .with_host_settle(Arc::new(BlockingHostSettle(calls.clone())));
@@ -1181,6 +2376,7 @@ async fn a_resume_after_a_lost_link_waits_for_the_host_settle() {
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
         fail_prepare: Arc::default(),
+        read_fails: Arc::default(),
     });
     let sup = env
         .supervisor(Arc::new(PtySupervisor::new()))
@@ -1238,6 +2434,7 @@ async fn a_resume_on_a_host_whose_session_is_gone_starts_fresh() {
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
         fail_prepare: Arc::default(),
+        read_fails: Arc::default(),
     });
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
@@ -1288,6 +2485,7 @@ async fn a_host_resume_on_the_dummy_model_starts_fresh() {
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
         fail_prepare: Arc::default(),
+        read_fails: Arc::default(),
     });
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
@@ -1342,6 +2540,7 @@ async fn a_slow_host_cancel_does_not_hold_up_another_tasks_recovery() {
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
         fail_prepare: Arc::default(),
+        read_fails: Arc::default(),
     });
     let sup = env
         .supervisor_with(pty.clone(), config)
@@ -1809,6 +3008,7 @@ async fn a_host_cancel_slow_every_time_makes_one_host_call() {
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
         fail_prepare: Arc::default(),
+        read_fails: Arc::default(),
     });
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
@@ -1914,6 +3114,7 @@ async fn a_stale_job_failure_does_not_lock_out_a_finished_task() {
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
         fail_prepare: Arc::default(),
+        read_fails: Arc::default(),
     });
     let (sup, _host_calls) = host_supervisor(&env, env.config(), place.clone()).await;
     let (p, t, session) = host_finished(&env, &sup, &place).await;
@@ -1997,6 +3198,7 @@ async fn a_failed_job_deferrs_passes_without_host_work() {
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
         fail_prepare: Arc::default(),
+        read_fails: Arc::default(),
     });
     let (sup, _host_calls) = host_supervisor(&env, config, place.clone()).await;
     let (p, t) = ids("t1");
@@ -2131,6 +3333,7 @@ async fn cancelling_while_a_job_runs_still_settles_on_a_host() {
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
         fail_prepare: Arc::default(),
+        read_fails: Arc::default(),
     });
     let host_calls = Arc::new(Mutex::new(Vec::new()));
     let sup = env
@@ -2190,6 +3393,7 @@ async fn an_unused_clear_result_is_dropped_and_the_settle_queued() {
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
         fail_prepare: Arc::default(),
+        read_fails: Arc::default(),
     });
     let host_calls = Arc::new(Mutex::new(Vec::new()));
     let sup = env
@@ -2255,6 +3459,7 @@ async fn a_failed_message_to_a_finished_task_still_settles_the_session() {
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
         fail_prepare: Arc::default(),
+        read_fails: Arc::default(),
     });
     let (sup, host_calls) = host_supervisor(&env, env.config(), place.clone()).await;
     let (p, t, session) = host_finished(&env, &sup, &place).await;
@@ -2308,6 +3513,7 @@ async fn a_launch_failing_after_the_gate_still_settles_the_session() {
         fail_cancel: Arc::default(),
         session_checks: Arc::default(),
         fail_prepare: Arc::default(),
+        read_fails: Arc::default(),
     });
     let (sup, host_calls) = host_supervisor(&env, config, place.clone()).await;
     let (p, t) = ids("t1");
@@ -2376,6 +3582,7 @@ async fn a_second_failure_waits_longer_than_the_first() {
             fail_cancel: Arc::default(),
             session_checks: Arc::default(),
             fail_prepare: Arc::default(),
+            read_fails: Arc::default(),
         });
         let (sup, _host_calls) = host_supervisor(&env, config, place.clone()).await;
         let (p, t) = ids("t1");

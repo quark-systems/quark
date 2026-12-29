@@ -215,6 +215,32 @@ pub enum SupervisorEvent {
         form_id: String,
         error: String,
     },
+    /// A generation's status file as it stood when its end was
+    /// recorded (or, after a restart, on the first read after it):
+    /// identity, length and cut epoch. Lines beyond it do not
+    /// count as the generation's, including a short line in a
+    /// truncated or replaced file, whose length alone would fall
+    /// below it. Older events carry only an `offset`, which reads
+    /// as no mark.
+    EndWatermark {
+        generation: String,
+        #[serde(default)]
+        mark: Option<quark_core::worker::StatusMark>,
+    },
+    /// The end watermark of a generation that went on after a
+    /// finished state: its reports count again.
+    EndWatermarkCleared { generation: String },
+    /// A session of an ended generation ran again after the end
+    /// (another server resumed it): reported once, with facts only.
+    /// The parent and its children are one case.
+    OpencodeWoken {
+        generation: String,
+        session: String,
+        /// The worktree the ended generation used, when it still has one.
+        worktree: Option<String>,
+        /// Newest row time (ms) seen after the end.
+        since_ms: i64,
+    },
 }
 
 fn is_false(b: &bool) -> bool {
@@ -246,6 +272,9 @@ impl SupervisorEvent {
             SupervisorEvent::Released { .. } => "released",
             SupervisorEvent::MessageHeldBack { .. } => "message_held_back",
             SupervisorEvent::FormRefused { .. } => "form_refused",
+            SupervisorEvent::EndWatermark { .. } => "end_watermark",
+            SupervisorEvent::EndWatermarkCleared { .. } => "end_watermark_cleared",
+            SupervisorEvent::OpencodeWoken { .. } => "opencode_woken",
         };
         EventKind::new(format!("{PREFIX}.{name}"))
     }
