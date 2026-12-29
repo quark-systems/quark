@@ -16,6 +16,14 @@ It sits in front of the slice 4 supervisor (`docs/engine/supervision.md`) and ke
 5. **Place and spawn.** A placed task records `dispatch.placed` and goes to that host's `Spawner` (the local supervisor; other hosts arrive with their runtimes), then `dispatch.spawned` or `dispatch.spawn_failed`.
 
 A task can be taken back with `Dispatcher::withdraw` until it is placed.
+Cancelling a queued task goes through that withdraw: the task leaves the
+queue and never starts, and the snapshot reports it as cancelled (the
+withdrawal is kept from the log, so it stays cancelled after a restart).
+A withdraw and a placement decide under the dispatcher's one lock, so a
+cancel either wins and no spawn runs, or waits and then cancels the
+started worker with the supervisor. Steering or relaunching a queued
+task is refused with what it waits on and what to do instead, not as
+unknown: it has no worker yet.
 
 ## Quota readers
 

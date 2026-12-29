@@ -1018,3 +1018,346 @@ async fn a_held_task_starts_by_itself_when_the_pressure_ends() {
     let t = d.tick().await.unwrap();
     assert_eq!(t.spawned, 1);
 }
+
+/// A spawner that holds a spawn until the test releases it, so a cancel
+/// can be raced against a start without a sleep.
+#[derive(Clone)]
+struct Gated {
+    inner: FakeHosts,
+    entered: Arc<tokio::sync::Notify>,
+    released: Arc<Mutex<bool>>,
+}
+
+#[async_trait]
+impl Spawner for Gated {
+    async fn spawn(&self, host: &HostId, request: SpawnRequest) -> Result<()> {
+        self.entered.notify_waiters();
+        while !*self.released.lock().unwrap() {
+            self.entered.notified().await;
+        }
+        self.inner.spawn(host, request).await
+    }
+
+    async fn has(&self, host: &HostId, project: &ProjectId, task: &TaskId) -> Result<bool> {
+        self.inner.has(host, project, task).await
+    }
+}
+
+async fn gated_dispatcher(rig: &Rig, gate: Gated) -> Dispatcher {
+    Dispatcher::open(
+        Parts {
+            log: Arc::new(rig.log.clone()),
+            host: "mac".into(),
+            configs: Arc::new(FixedConfig(DispatchConfig::parse(RULES).unwrap())),
+            classifier: Arc::new(Given(answer("rule_1", 0.9))),
+            quota: Arc::new(FixedQuota(Some(quota(0.8, 0.3)))),
+            families: ProviderFamilies::builtin(),
+            accounts: Arc::new(accounts()),
+            hosts: rig.hosts.clone(),
+            spawner: Arc::new(gate),
+            guard: Some(rig.guard.clone()),
+            hold: rig.hold.clone(),
+            pool: Some(rig.pool.clone()),
+            pressure: None,
+        },
+        Settings::default(),
+    )
+    .await
+    .unwrap()
+}
+
+fn gate(rig: &Rig) -> Gated {
+    Gated {
+        inner: rig.fake.clone(),
+        entered: Arc::new(tokio::sync::Notify::new()),
+        released: Arc::new(Mutex::new(false)),
+    }
+}
+
+#[tokio::test]
+async fn withdraw_takes_back_a_task_waiting_in_each_stage() {
+    // Escalated: waiting for its agent to be chosen.
+    let rig = Rig::new().await;
+    let d = rig
+        .dispatcher(answer("rule_1", 0.2), Duration::from_secs(600))
+        .await;
+    d.submit("p".into(), "esc".into(), request("esc"))
+        .await
+        .unwrap();
+    d.withdraw(&"p".into(), &"esc".into()).await.unwrap();
+    assert!(d.pending().await.unwrap().is_empty());
+    assert_eq!(d.withdrawn().await.unwrap()[0].task.as_str(), "esc");
+    assert!(d.tick().await.unwrap().spawned == 0);
+    assert!(d.withdraw(&"p".into(), &"esc".into()).await.is_err());
+
+    // Chosen, held for room: the host is full with the first task.
+    let rig = Rig::new().await;
+    rig.sample("mac", 50).await;
+    let d = rig
+        .dispatcher(answer("rule_1", 0.9), Duration::from_secs(600))
+        .await;
+    d.submit("p".into(), "one".into(), request("one"))
+        .await
+        .unwrap();
+    d.submit("p".into(), "two".into(), request("two"))
+        .await
+        .unwrap();
+    assert_eq!(d.tick().await.unwrap().held, 1);
+    d.withdraw(&"p".into(), &"two".into()).await.unwrap();
+    assert!(d
+        .withdrawn()
+        .await
+        .unwrap()
+        .iter()
+        .any(|x| x.task.as_str() == "two"));
+    assert!(d.pending().await.unwrap().is_empty());
+    // The started task is not pending any more.
+    assert!(d.withdraw(&"p".into(), &"one".into()).await.is_err());
+
+    // A fresh dispatcher on the same log still knows it was withdrawn.
+    let again = rig
+        .dispatcher(answer("rule_1", 0.9), Duration::from_secs(600))
+        .await;
+    assert_eq!(again.withdrawn().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn withdraw_before_a_tick_never_spawns() {
+    let rig = Rig::new().await;
+    rig.sample("mac", 50).await;
+    let g = gate(&rig);
+    let d = gated_dispatcher(&rig, g).await;
+    d.submit("p".into(), "t1".into(), request("one"))
+        .await
+        .unwrap();
+    d.withdraw(&"p".into(), &"t1".into()).await.unwrap();
+    assert_eq!(d.tick().await.unwrap().spawned, 0);
+    assert!(rig.fake.spawned.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn withdraw_during_a_spawn_waits_and_finds_it_started() {
+    let rig = Rig::new().await;
+    rig.sample("mac", 50).await;
+    let g = gate(&rig);
+    let entered = g.entered.clone();
+    let released = g.released.clone();
+    let d = Arc::new(gated_dispatcher(&rig, g).await);
+    d.submit("p".into(), "t1".into(), request("one"))
+        .await
+        .unwrap();
+    let ticking = {
+        let d = d.clone();
+        tokio::spawn(async move { d.tick().await })
+    };
+    // The spawn is under way and holds the dispatcher's lock.
+    entered.notified().await;
+    let withdrawing = {
+        let d = d.clone();
+        tokio::spawn(async move { d.withdraw(&"p".into(), &"t1".into()).await })
+    };
+    // Let the withdraw run until it waits on the dispatcher's lock,
+    // which the gated spawn still holds.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!withdrawing.is_finished());
+    *released.lock().unwrap() = true;
+    entered.notify_waiters();
+    assert!(ticking.await.unwrap().unwrap().spawned == 1);
+    // The withdraw then sees no pending task: the caller cancels with
+    // the supervisor, which has the worker by now.
+    assert!(matches!(
+        withdrawing.await.unwrap(),
+        Err(quark_core::CoreError::NotFound(_))
+    ));
+    assert_eq!(rig.fake.spawned.lock().unwrap().len(), 1);
+}
+
+/// Answers `has` as told, so a task left in `Placed` (quarkd stopped
+/// between `dispatch.placed` and `dispatch.spawned`) can be withdrawn
+/// or not according to whether the host has it.
+#[derive(Clone)]
+struct Probe {
+    inner: FakeHosts,
+    answer: Arc<Mutex<ProbeAnswer>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ProbeAnswer {
+    There,
+    NotThere,
+    Unreachable,
+}
+
+#[async_trait]
+impl Spawner for Probe {
+    async fn spawn(&self, host: &HostId, request: SpawnRequest) -> Result<()> {
+        self.inner.spawn(host, request).await
+    }
+
+    async fn has(&self, _host: &HostId, _project: &ProjectId, _task: &TaskId) -> Result<bool> {
+        match *self.answer.lock().unwrap() {
+            ProbeAnswer::There => Ok(true),
+            ProbeAnswer::NotThere => Ok(false),
+            ProbeAnswer::Unreachable => Err(quark_core::CoreError::Unreachable("host away".into())),
+        }
+    }
+}
+
+async fn probe_dispatcher(rig: &Rig, probe: Probe) -> Dispatcher {
+    Dispatcher::open(
+        Parts {
+            log: Arc::new(rig.log.clone()),
+            host: "mac".into(),
+            configs: Arc::new(FixedConfig(DispatchConfig::parse(RULES).unwrap())),
+            classifier: Arc::new(Given(answer("rule_1", 0.9))),
+            quota: Arc::new(FixedQuota(Some(quota(0.8, 0.3)))),
+            families: ProviderFamilies::builtin(),
+            accounts: Arc::new(accounts()),
+            hosts: rig.hosts.clone(),
+            spawner: Arc::new(probe),
+            guard: Some(rig.guard.clone()),
+            hold: rig.hold.clone(),
+            pool: Some(rig.pool.clone()),
+            pressure: None,
+        },
+        Settings::default(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn record_placed(rig: &Rig, task: &str) {
+    let placed = DispatchEvent::Placed {
+        host: "mac".into(),
+        notes: vec![],
+    };
+    let e = NewEvent::typed(
+        "mac".into(),
+        "p".into(),
+        Some(task.into()),
+        placed.kind(),
+        &placed,
+    )
+    .unwrap();
+    rig.log.append(e).await.unwrap();
+}
+
+#[tokio::test]
+async fn withdraw_takes_back_a_placed_task_the_host_has_not() {
+    let rig = Rig::new().await;
+    rig.sample("mac", 50).await;
+    let probe = Probe {
+        inner: rig.fake.clone(),
+        answer: Arc::new(Mutex::new(ProbeAnswer::NotThere)),
+    };
+    let d = probe_dispatcher(&rig, probe.clone()).await;
+    d.submit("p".into(), "t1".into(), request("one"))
+        .await
+        .unwrap();
+    record_placed(&rig, "t1").await;
+    let d = probe_dispatcher(&rig, probe).await;
+    assert!(matches!(
+        d.pending_task(&"p".into(), &"t1".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .stage,
+        Stage::Placed { .. }
+    ));
+    d.withdraw(&"p".into(), &"t1".into()).await.unwrap();
+    assert!(d.pending().await.unwrap().is_empty());
+    assert_eq!(d.withdrawn().await.unwrap().len(), 1);
+    // No later pass starts it.
+    assert_eq!(d.tick().await.unwrap().spawned, 0);
+    // A fresh dispatcher on the same log still knows it was withdrawn.
+    let probe = Probe {
+        inner: rig.fake.clone(),
+        answer: Arc::new(Mutex::new(ProbeAnswer::NotThere)),
+    };
+    let again = probe_dispatcher(&rig, probe).await;
+    assert_eq!(again.withdrawn().await.unwrap().len(), 1);
+    assert_eq!(again.tick().await.unwrap().spawned, 0);
+}
+
+#[tokio::test]
+async fn withdraw_refuses_a_placed_task_the_host_has_and_says_so_when_it_cannot_tell() {
+    let rig = Rig::new().await;
+    rig.sample("mac", 50).await;
+    let probe = Probe {
+        inner: rig.fake.clone(),
+        answer: Arc::new(Mutex::new(ProbeAnswer::There)),
+    };
+    let d = probe_dispatcher(&rig, probe.clone()).await;
+    d.submit("p".into(), "t1".into(), request("one"))
+        .await
+        .unwrap();
+    record_placed(&rig, "t1").await;
+    let d = probe_dispatcher(&rig, probe).await;
+    // With the worker there, the supervisor's cancel applies.
+    assert!(matches!(
+        d.withdraw(&"p".into(), &"t1".into()).await,
+        Err(quark_core::CoreError::Invalid(_))
+    ));
+    assert!(!d.pending().await.unwrap().is_empty());
+
+    let probe = Probe {
+        inner: rig.fake.clone(),
+        answer: Arc::new(Mutex::new(ProbeAnswer::Unreachable)),
+    };
+    let d = probe_dispatcher(&rig, probe).await;
+    let err = d.withdraw(&"p".into(), &"t1".into()).await.unwrap_err();
+    assert!(
+        matches!(&err, quark_core::CoreError::Unreachable(m) if m.contains("out of reach")),
+        "{err}"
+    );
+    assert!(!d.pending().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pending_and_withdrawn_never_hold_the_same_task() {
+    let rig = Rig::new().await;
+    rig.sample("mac", 50).await;
+    let d = rig
+        .dispatcher(answer("rule_1", 0.9), Duration::from_secs(600))
+        .await;
+    d.submit("p".into(), "one".into(), request("one"))
+        .await
+        .unwrap();
+    d.submit("p".into(), "two".into(), request("two"))
+        .await
+        .unwrap();
+    assert_eq!(d.tick().await.unwrap().held, 1);
+    let (pending, withdrawn) = d.pending_and_withdrawn().await.unwrap();
+    assert_eq!(
+        pending.iter().map(|p| p.task.as_str()).collect::<Vec<_>>(),
+        ["two"]
+    );
+    assert!(withdrawn.is_empty());
+
+    d.withdraw(&"p".into(), &"two".into()).await.unwrap();
+    let (pending, withdrawn) = d.pending_and_withdrawn().await.unwrap();
+    assert!(pending.is_empty());
+    assert_eq!(
+        withdrawn
+            .iter()
+            .map(|p| p.task.as_str())
+            .collect::<Vec<_>>(),
+        ["two"]
+    );
+
+    // A fresh dispatcher on the same log sees the same split.
+    let again = rig
+        .dispatcher(answer("rule_1", 0.9), Duration::from_secs(600))
+        .await;
+    let (pending, withdrawn) = again.pending_and_withdrawn().await.unwrap();
+    assert!(pending.is_empty());
+    assert_eq!(
+        withdrawn
+            .iter()
+            .map(|p| p.task.as_str())
+            .collect::<Vec<_>>(),
+        ["two"]
+    );
+}

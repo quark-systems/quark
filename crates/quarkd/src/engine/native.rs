@@ -334,7 +334,7 @@ impl EngineAdapter for NativeEngine {
             .collect();
         if let Some(d) = &self.dispatch {
             let running = tasks.iter().map(|t| t.id.clone()).collect();
-            tasks.extend(d.queued(ws, &running).await?);
+            tasks.extend(d.queued_tasks(ws, &running).await?);
         }
         Ok(FleetSnapshot { tasks })
     }
@@ -399,6 +399,11 @@ impl EngineAdapter for NativeEngine {
         task: &str,
         text: &str,
     ) -> Result<(), EngineError> {
+        if let Some(d) = &self.dispatch {
+            if let Some(e) = d.queued_refusal(ws, task).await? {
+                return Err(e);
+            }
+        }
         self.supervisor
             .steer(&project(ws), &task_id(task)?, text)
             .await
@@ -412,6 +417,11 @@ impl EngineAdapter for NativeEngine {
         task: &str,
         text: &str,
     ) -> Result<(), EngineError> {
+        if let Some(d) = &self.dispatch {
+            if let Some(e) = d.queued_refusal(ws, task).await? {
+                return Err(e);
+            }
+        }
         self.supervisor
             .steer_now(&project(ws), &task_id(task)?, text)
             .await
@@ -569,6 +579,17 @@ impl EngineAdapter for NativeEngine {
             .map_err(engine_error)
     }
 
+    async fn queued_refusal(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+    ) -> Result<Option<EngineError>, EngineError> {
+        match &self.dispatch {
+            Some(d) => d.queued_refusal(ws, task).await,
+            None => Ok(None),
+        }
+    }
+
     async fn control(
         &self,
         ws: &WorkspaceRef,
@@ -576,6 +597,28 @@ impl EngineAdapter for NativeEngine {
         action: &TaskControl,
     ) -> Result<(), EngineError> {
         let (p, t) = (project(ws), task_id(task)?);
+        // A queued task has no worker for the supervisor to act on: take
+        // it back from dispatch first. When dispatch no longer holds it
+        // (started, or never queued) the supervisor's cancel applies, as
+        // before; the two never both run for one task, because a spawn
+        // and a withdraw are decided under the dispatcher's one lock.
+        if matches!(action, TaskControl::Cancel) {
+            if let Some(d) = &self.dispatch {
+                if d.cancel_queued(ws, task).await? {
+                    return Ok(());
+                }
+            }
+        }
+        if matches!(
+            action,
+            TaskControl::Relaunch { .. } | TaskControl::Interrupt | TaskControl::Wake
+        ) {
+            if let Some(d) = &self.dispatch {
+                if let Some(e) = d.queued_refusal(ws, task).await? {
+                    return Err(e);
+                }
+            }
+        }
         match action {
             TaskControl::Cancel => self.supervisor.cancel(&p, &t).await,
             TaskControl::Interrupt => self.supervisor.interrupt(&p, &t).await,

@@ -868,6 +868,12 @@ pub async fn relaunch_task(
 ) -> Result<StatusCode, ApiError> {
     let input = input.map(|Json(i)| i).unwrap_or_default();
     let (ws, task) = engine_target(&state, id.clone()).await?;
+    // Refuse a queued task before leasing an account for it: the lease
+    // is recorded on the task, and a queued task's account is
+    // dispatch's to choose.
+    if let Some(e) = state.engine.queued_refusal(&ws, &task).await? {
+        return Err(e.into());
+    }
     let account_env = relaunch_account(&state, &id, &input).await?;
     let note = input
         .note

@@ -120,6 +120,7 @@ impl From<EngineError> for ApiError {
         match e {
             EngineError::Invalid(m) => ApiError::invalid(m),
             EngineError::TaskNotFound(_) => ApiError::not_found(),
+            EngineError::Queued(m) => ApiError::new(StatusCode::CONFLICT, "queued", m),
             EngineError::WorkspaceNotFound(_) => ApiError::new(
                 StatusCode::CONFLICT,
                 "workspace_missing",
@@ -160,5 +161,17 @@ impl IntoResponse for ApiError {
             },
         };
         (self.status, Json(body)).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_queued_task_is_a_conflict_not_a_missing_one() {
+        let e: ApiError = EngineError::Queued("waiting in the queue".into()).into();
+        assert_eq!(e.status, StatusCode::CONFLICT);
+        assert_eq!(e.code(), "queued");
     }
 }

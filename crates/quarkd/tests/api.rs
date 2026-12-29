@@ -2689,3 +2689,54 @@ async fn audit_log_is_read_and_set_through_the_router() {
         Some("no-store")
     );
 }
+
+#[tokio::test]
+async fn a_queued_task_cancels_but_steer_and_relaunch_are_conflicts() {
+    let h = harness().await;
+    let tid = project_with_task(&h, Some("/tmp/quark-ws")).await;
+    h.engine.set_queued("fix-login", true);
+
+    // Steering a queued task is a 409 naming what it waits on, and
+    // records nothing.
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/tasks/{tid}/messages"),
+        Some(json!({"text": "hurry"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("waiting in the queue"));
+    assert_eq!(body["error"]["code"], "queued");
+    assert!(h.engine.writes().is_empty());
+
+    // Relaunch is refused before an account is leased for it.
+    let (status, body) = call(&h.app, "POST", &format!("/v1/tasks/{tid}:relaunch"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("waiting in the queue"));
+    assert!(h.engine.writes().is_empty());
+
+    // Interrupt and wake are refused the same way.
+    for action in [":interrupt", ":wake"] {
+        let (status, _) = call(&h.app, "POST", &format!("/v1/tasks/{tid}{action}"), None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{action}");
+    }
+    assert!(h.engine.writes().is_empty());
+
+    // Cancel takes it back.
+    let (status, _) = call(&h.app, "POST", &format!("/v1/tasks/{tid}:cancel"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        h.engine.writes(),
+        vec![StubWrite::Control {
+            task_id: "fix-login".into(),
+            action: TaskControl::Cancel
+        }]
+    );
+}

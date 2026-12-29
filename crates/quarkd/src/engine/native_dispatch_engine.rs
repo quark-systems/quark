@@ -696,22 +696,86 @@ impl NativeDispatch {
         Ok(())
     }
 
-    /// Tasks of the Project still in dispatch's hands, as queued tasks,
+    /// Cancel a task dispatch still holds. `true` when it was taken back
+    /// here (or already had been) and never started; `false` when it is
+    /// with the supervisor or unknown, for the caller to cancel there.
+    /// Decided under the dispatcher's lock, as in
+    /// [`Dispatcher::withdraw`]: a placement and its spawn happen under
+    /// the same lock, so a withdraw either wins and the spawn never
+    /// runs, or waits and then finds no pending task to take back.
+    pub async fn cancel_queued(&self, ws: &WorkspaceRef, task: &str) -> Result<bool, EngineError> {
+        let p = self.roots.remember(ws);
+        let t = task_id(task)?;
+        match self.dispatcher.withdraw(&p, &t).await {
+            Ok(()) => Ok(true),
+            // The supervisor has the worker (placed and started, or
+            // already spawned), or the task was never pending: its
+            // cancel is the one that applies. A placed task the host
+            // does not have was withdrawn above instead.
+            Err(CoreError::NotFound(_)) | Err(CoreError::Invalid(_)) => self
+                .dispatcher
+                .withdrawn()
+                .await
+                .map(|w| w.iter().any(|x| x.project == p && x.task == t))
+                .map_err(engine_error),
+            Err(e) => Err(engine_error(e)),
+        }
+    }
+
+    /// The refusal for steering or relaunching a task dispatch still
+    /// holds, or `None` when it is not queued. A really unknown task
+    /// stays unknown for the supervisor to report.
+    pub async fn queued_refusal(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+    ) -> Result<Option<EngineError>, EngineError> {
+        let p = self.roots.remember(ws);
+        let t = task_id(task)?;
+        let Some(x) = self
+            .dispatcher
+            .pending_task(&p, &t)
+            .await
+            .map_err(engine_error)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(EngineError::Queued(format!(
+            "this task is waiting in the queue and has not started; its worker does not exist yet ({}); cancel it and start it again with other instructions",
+            note(&x)
+        ))))
+    }
+
+    /// The Project's tasks still in dispatch's hands, as queued tasks,
+    /// and those taken back before they were placed, as cancelled,
     /// except those in `skip` (which the supervisor already reports).
-    pub async fn queued(
+    /// Both lists come from one hold of the dispatcher's lock, so a
+    /// task cancelled between the reads appears exactly once. The
+    /// withdrawn ones stay in the snapshot after the queue forgets
+    /// them, so the stored row ends as cancelled and survives a
+    /// restart, instead of staying queued for ever.
+    pub async fn queued_tasks(
         &self,
         ws: &WorkspaceRef,
         skip: &HashSet<String>,
     ) -> Result<Vec<EngineTask>, EngineError> {
         let p = ProjectId::new(ws.project_id.clone());
-        Ok(self
+        let (pending, withdrawn) = self
             .dispatcher
-            .pending()
+            .pending_and_withdrawn()
             .await
-            .map_err(engine_error)?
-            .iter()
-            .filter(|x| x.project == p && !skip.contains(x.task.as_str()))
-            .map(queued_task)
+            .map_err(engine_error)?;
+        let ours = |x: &Pending| x.project == p && !skip.contains(x.task.as_str());
+        Ok(pending
+            .into_iter()
+            .filter(|x| ours(x))
+            .map(|x| queued_task(&x))
+            .chain(
+                withdrawn
+                    .into_iter()
+                    .filter(|x| ours(x))
+                    .map(|x| cancelled_task(&x)),
+            )
             .collect())
     }
 }
@@ -806,6 +870,13 @@ fn queued_task(p: &Pending) -> EngineTask {
         parked_at: None,
         session_ended: false,
     }
+}
+
+fn cancelled_task(p: &Pending) -> EngineTask {
+    let mut task = queued_task(p);
+    task.state = TaskState::Cancelled;
+    task.state_note = Some(format!("cancelled while waiting in the queue: {}", note(p)));
+    task
 }
 
 fn profile_of(agent: &AgentConfig) -> Profile {

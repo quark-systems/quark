@@ -3311,3 +3311,530 @@ async fn fleet_check_nudges_wakes_and_parks_a_resumed_worker_with_a_read_unanswe
     }
     assert_eq!(sup.task(&p, &t).unwrap().1.current.unwrap().id, new_id);
 }
+
+#[tokio::test]
+async fn cancelling_a_queued_task_never_starts_it() {
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let hosts = Arc::new(MemoryHosts::default());
+    hosts.register(one_worker_host()).await.unwrap();
+    let answer = Classification::Answered {
+        answer: Answer {
+            choice: "rule_1".into(),
+            confidence: 0.9,
+            probabilities: Default::default(),
+            model: Some("jev-1".into()),
+            latency_ms: None,
+            input_tokens: None,
+            output_tokens: None,
+        },
+    };
+    let dispatch = NativeDispatch::open(
+        DispatchParts {
+            log: env.log(),
+            host: "h".into(),
+            hosts: hosts.clone(),
+            classifier: Arc::new(Given(answer.clone())),
+            quota: Arc::new(FixedQuota(Some(Default::default()))),
+            families: ProviderFamilies::builtin(),
+            settings: Settings::default(),
+            pool: None,
+            hold: None,
+            pressure: None,
+        },
+        sup.clone(),
+    )
+    .await
+    .unwrap();
+    let engine = NativeEngine::new(env.log(), sup.clone()).with_dispatch(dispatch.clone());
+    let root = env.dir.path().join("ws");
+    std::fs::create_dir_all(root.join("repos")).unwrap();
+    std::os::unix::fs::symlink(&env.repo, root.join("repos/app")).unwrap();
+    let ws = WorkspaceRef {
+        project_id: "p".into(),
+        root: root.clone(),
+    };
+    engine.set_crew_dispatch(&ws, RULES).await.unwrap();
+    let task = NewTask {
+        title: "Fix the parser".into(),
+        brief: "It drops trailing commas.".into(),
+        repo: None,
+        agent: None,
+        rule: None,
+        skill: None,
+    };
+    assert!(matches!(
+        engine.start_task(&ws, &task).await.unwrap().outcome,
+        StartOutcome::Started { .. }
+    ));
+    let s2 = engine.start_task(&ws, &task).await.unwrap();
+    assert_eq!(s2.task_id, "fix-the-parser-2");
+    assert!(matches!(s2.outcome, StartOutcome::Waiting { .. }));
+
+    // Steering or relaunching a queued task says it has no worker yet.
+    let err = engine
+        .send_message(&ws, "fix-the-parser-2", "hurry")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, EngineError::Queued(m) if m.contains("waiting in the queue") && m.contains("cancel it and start it again")),
+        "{err}"
+    );
+    let err = engine
+        .control(
+            &ws,
+            "fix-the-parser-2",
+            &TaskControl::Relaunch {
+                harness: None,
+                model: None,
+                effort: None,
+                note: String::new(),
+                account_env: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, EngineError::Queued(m) if m.contains("waiting in the queue")),
+        "{err}"
+    );
+    // A really unknown task stays not found.
+    assert!(matches!(
+        engine.send_message(&ws, "nope", "hi").await,
+        Err(EngineError::TaskNotFound(_))
+    ));
+
+    // Its linked issue is claimed while it waits.
+    let store = Store::open_in_memory().unwrap();
+    let board = store
+        .create_project(quark_systems::CreateProject {
+            name: "Quark".into(),
+            goal: None,
+            workspace_path: Some(ws.root.display().to_string()),
+            repos: vec![],
+            agent_config: None,
+            dispatch_preset: None,
+            delivery: None,
+        })
+        .unwrap()
+        .id;
+    store
+        .apply_snapshot(&board, &engine.snapshot(&ws).await.unwrap())
+        .unwrap();
+    store
+        .link_task_issue(&board, "fix-the-parser-2", "qk-1")
+        .unwrap();
+    store
+        .set_task_issue_state(&board, "fix-the-parser-2", "claimed")
+        .unwrap();
+    // Cancel takes it back: it shows as cancelled and never starts.
+    engine
+        .control(&ws, "fix-the-parser-2", &TaskControl::Cancel)
+        .await
+        .unwrap();
+    let snap = engine.snapshot(&ws).await.unwrap();
+    let cancelled = snap
+        .tasks
+        .iter()
+        .find(|t| t.id == "fix-the-parser-2")
+        .unwrap();
+    assert_eq!(cancelled.state, TaskState::Cancelled);
+    assert!(sup.task(&"p".into(), &"fix-the-parser-2".into()).is_none());
+    // The stored row follows, which is what the issue loop reads to
+    // open the issue again.
+    store.apply_snapshot(&board, &snap).unwrap();
+    let link = store.open_task_issues(&board).unwrap().remove(0);
+    assert_eq!(link.task_state, Some(TaskState::Cancelled));
+    assert_eq!(link.state, "claimed");
+    // With the task cancelled, the issue loop's step for this link
+    // opens the issue again (see api::task_issues::step tests).
+    // Cancelling again is still fine.
+    engine
+        .control(&ws, "fix-the-parser-2", &TaskControl::Cancel)
+        .await
+        .unwrap();
+    dispatch.place().await.unwrap();
+    assert!(sup.task(&"p".into(), &"fix-the-parser-2".into()).is_none());
+
+    // A task waiting for its agent to be chosen cancels the same way.
+    let pooled = NewTask {
+        title: "Write docs".into(),
+        brief: "Document the parser.".into(),
+        repo: Some("app".into()),
+        agent: Some(AgentConfig {
+            harness: "fake".into(),
+            model: None,
+            effort: None,
+            pool: Some("team".into()),
+        }),
+        rule: None,
+        skill: None,
+    };
+    assert!(matches!(
+        engine.start_task(&ws, &pooled).await.unwrap().outcome,
+        StartOutcome::Escalated { .. }
+    ));
+    engine
+        .control(&ws, "write-docs", &TaskControl::Cancel)
+        .await
+        .unwrap();
+    let snap = engine.snapshot(&ws).await.unwrap();
+    assert_eq!(
+        snap.tasks
+            .iter()
+            .find(|t| t.id == "write-docs")
+            .unwrap()
+            .state,
+        TaskState::Cancelled
+    );
+    assert!(sup.task(&"p".into(), &"write-docs".into()).is_none());
+
+    // After a restart of dispatch on the same log they stay cancelled.
+    let hosts2 = Arc::new(MemoryHosts::default());
+    hosts2.register(one_worker_host()).await.unwrap();
+    let dispatch2 = NativeDispatch::open(
+        DispatchParts {
+            log: env.log(),
+            host: "h".into(),
+            hosts: hosts2,
+            classifier: Arc::new(Given(answer)),
+            quota: Arc::new(FixedQuota(Some(Default::default()))),
+            families: ProviderFamilies::builtin(),
+            settings: Settings::default(),
+            pool: None,
+            hold: None,
+            pressure: None,
+        },
+        sup.clone(),
+    )
+    .await
+    .unwrap();
+    let engine2 = NativeEngine::new(env.log(), sup.clone()).with_dispatch(dispatch2);
+    let snap = engine2.snapshot(&ws).await.unwrap();
+    for id in ["fix-the-parser-2", "write-docs"] {
+        assert_eq!(
+            snap.tasks.iter().find(|t| t.id == id).unwrap().state,
+            TaskState::Cancelled,
+            "{id}"
+        );
+    }
+    // The running task is untouched.
+    assert_eq!(
+        snap.tasks
+            .iter()
+            .find(|t| t.id == "fix-the-parser")
+            .unwrap()
+            .state,
+        TaskState::Running
+    );
+}
+
+/// A session backend that holds one task's session creation until the
+/// test releases it, so a cancel can be raced against its spawn.
+struct GatedSessions {
+    inner: PtySupervisor,
+    held_task: TaskId,
+    released: Arc<std::sync::Mutex<bool>>,
+}
+
+#[async_trait::async_trait]
+impl quark_core::SessionBackend for GatedSessions {
+    fn name(&self) -> &'static str {
+        "pty"
+    }
+
+    async fn create(
+        &self,
+        spec: &quark_core::session::SessionSpec,
+    ) -> quark_core::Result<quark_core::session::SessionInfo> {
+        if spec.task.as_ref() == Some(&self.held_task) {
+            while !*self.released.lock().unwrap() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        self.inner.create(spec).await
+    }
+
+    async fn attach(
+        &self,
+        id: &quark_core::session::SessionId,
+    ) -> quark_core::Result<Box<dyn quark_core::session::OutputStream>> {
+        self.inner.attach(id).await
+    }
+
+    async fn input(
+        &self,
+        id: &quark_core::session::SessionId,
+        bytes: &[u8],
+    ) -> quark_core::Result<()> {
+        self.inner.input(id, bytes).await
+    }
+
+    async fn resize(
+        &self,
+        id: &quark_core::session::SessionId,
+        size: quark_core::session::TermSize,
+    ) -> quark_core::Result<()> {
+        self.inner.resize(id, size).await
+    }
+
+    async fn snapshot(
+        &self,
+        id: &quark_core::session::SessionId,
+    ) -> quark_core::Result<quark_core::session::Snapshot> {
+        self.inner.snapshot(id).await
+    }
+
+    async fn kill(&self, id: &quark_core::session::SessionId) -> quark_core::Result<()> {
+        self.inner.kill(id).await
+    }
+
+    async fn list(&self) -> quark_core::Result<Vec<quark_core::session::SessionInfo>> {
+        self.inner.list().await
+    }
+}
+
+#[tokio::test]
+async fn cancelling_at_the_moment_of_a_start_cancels_the_started_worker() {
+    let env = Env::new();
+    let gate: Arc<GatedSessions> = Arc::new(GatedSessions {
+        inner: PtySupervisor::new(),
+        held_task: "fix-the-parser-2".into(),
+        released: Arc::new(std::sync::Mutex::new(false)),
+    });
+    let sup = Arc::new(
+        env.supervisor(gate.clone() as Arc<dyn quark_core::SessionBackend>)
+            .await,
+    );
+    let hosts = Arc::new(MemoryHosts::default());
+    hosts.register(one_worker_host()).await.unwrap();
+    let answer = Classification::Answered {
+        answer: Answer {
+            choice: "rule_1".into(),
+            confidence: 0.9,
+            probabilities: Default::default(),
+            model: Some("jev-1".into()),
+            latency_ms: None,
+            input_tokens: None,
+            output_tokens: None,
+        },
+    };
+    let dispatch = NativeDispatch::open(
+        DispatchParts {
+            log: env.log(),
+            host: "h".into(),
+            hosts,
+            classifier: Arc::new(Given(answer)),
+            quota: Arc::new(FixedQuota(Some(Default::default()))),
+            families: ProviderFamilies::builtin(),
+            settings: Settings::default(),
+            pool: None,
+            hold: None,
+            pressure: None,
+        },
+        sup.clone(),
+    )
+    .await
+    .unwrap();
+    let engine =
+        Arc::new(NativeEngine::new(env.log(), sup.clone()).with_dispatch(dispatch.clone()));
+    let root = env.dir.path().join("ws");
+    std::fs::create_dir_all(root.join("repos")).unwrap();
+    std::os::unix::fs::symlink(&env.repo, root.join("repos/app")).unwrap();
+    let ws = WorkspaceRef {
+        project_id: "p".into(),
+        root: root.clone(),
+    };
+    engine.set_crew_dispatch(&ws, RULES).await.unwrap();
+    let task = NewTask {
+        title: "Fix the parser".into(),
+        brief: "It drops trailing commas.".into(),
+        repo: None,
+        agent: None,
+        rule: None,
+        skill: None,
+    };
+    assert!(matches!(
+        engine.start_task(&ws, &task).await.unwrap().outcome,
+        StartOutcome::Started { .. }
+    ));
+    assert_eq!(
+        engine.start_task(&ws, &task).await.unwrap().task_id,
+        "fix-the-parser-2"
+    );
+    // Free the only slot; the next placement starts the queued task,
+    // but its session is held by the gate.
+    engine
+        .control(&ws, "fix-the-parser", &TaskControl::Cancel)
+        .await
+        .unwrap();
+    let placing = {
+        let dispatch = dispatch.clone();
+        tokio::spawn(async move { dispatch.place().await })
+    };
+    // The spawn records the task before creating its session, and
+    // holds the dispatcher's lock until it finishes.
+    eventually("the second task is spawning", async || {
+        sup.task(&"p".into(), &"fix-the-parser-2".into()).is_some()
+    })
+    .await;
+    let cancelling = {
+        let engine = engine.clone();
+        let ws = ws.clone();
+        tokio::spawn(async move {
+            engine
+                .control(&ws, "fix-the-parser-2", &TaskControl::Cancel)
+                .await
+        })
+    };
+    // The cancel waits on the dispatcher's lock while the spawn runs.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!cancelling.is_finished());
+    *gate.released.lock().unwrap() = true;
+    placing.await.unwrap().unwrap();
+    cancelling.await.unwrap().unwrap();
+    let (record, worker) = sup.task(&"p".into(), &"fix-the-parser-2".into()).unwrap();
+    assert_eq!(record.state, TaskState::Cancelled);
+    assert!(
+        worker.current.as_ref().is_some_and(|g| g.exited.is_some()),
+        "the started worker's session was stopped"
+    );
+}
+
+#[tokio::test]
+async fn a_queued_task_cancelled_before_any_row_shows_once_as_cancelled() {
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let hosts = Arc::new(MemoryHosts::default());
+    hosts.register(one_worker_host()).await.unwrap();
+    let answer = Classification::Answered {
+        answer: Answer {
+            choice: "rule_1".into(),
+            confidence: 0.9,
+            probabilities: Default::default(),
+            model: Some("jev-1".into()),
+            latency_ms: None,
+            input_tokens: None,
+            output_tokens: None,
+        },
+    };
+    let dispatch = NativeDispatch::open(
+        DispatchParts {
+            log: env.log(),
+            host: "h".into(),
+            hosts,
+            classifier: Arc::new(Given(answer)),
+            quota: Arc::new(FixedQuota(Some(Default::default()))),
+            families: ProviderFamilies::builtin(),
+            settings: Settings::default(),
+            pool: None,
+            hold: None,
+            pressure: None,
+        },
+        sup.clone(),
+    )
+    .await
+    .unwrap();
+    let engine =
+        Arc::new(NativeEngine::new(env.log(), sup.clone()).with_dispatch(dispatch.clone()));
+    let root = env.dir.path().join("ws");
+    std::fs::create_dir_all(root.join("repos")).unwrap();
+    std::os::unix::fs::symlink(&env.repo, root.join("repos/app")).unwrap();
+    let ws = WorkspaceRef {
+        project_id: "p".into(),
+        root: root.clone(),
+    };
+    engine.set_crew_dispatch(&ws, RULES).await.unwrap();
+    let task = NewTask {
+        title: "Fix the parser".into(),
+        brief: "It drops trailing commas.".into(),
+        repo: None,
+        agent: None,
+        rule: None,
+        skill: None,
+    };
+    assert!(matches!(
+        engine.start_task(&ws, &task).await.unwrap().outcome,
+        StartOutcome::Started { .. }
+    ));
+    assert_eq!(
+        engine.start_task(&ws, &task).await.unwrap().task_id,
+        "fix-the-parser-2"
+    );
+
+    // The store has never seen the queued task: no row yet.
+    let store = Store::open_in_memory().unwrap();
+    let board = store
+        .create_project(quark_systems::CreateProject {
+            name: "Quark".into(),
+            goal: None,
+            workspace_path: Some(ws.root.display().to_string()),
+            repos: vec![],
+            agent_config: None,
+            dispatch_preset: None,
+            delivery: None,
+        })
+        .unwrap()
+        .id;
+    engine
+        .control(&ws, "fix-the-parser-2", &TaskControl::Cancel)
+        .await
+        .unwrap();
+    let snap = engine.snapshot(&ws).await.unwrap();
+    let seen: Vec<_> = snap
+        .tasks
+        .iter()
+        .filter(|t| t.id == "fix-the-parser-2")
+        .collect();
+    assert_eq!(
+        seen.len(),
+        1,
+        "the snapshot lists it once: {:?}",
+        snap.tasks
+    );
+    assert_eq!(seen[0].state, TaskState::Cancelled);
+    // The store takes the snapshot: one row, cancelled.
+    store.apply_snapshot(&board, &snap).unwrap();
+    let id = store
+        .task_ids_by_engine(&board)
+        .unwrap()
+        .get("fix-the-parser-2")
+        .unwrap()
+        .clone();
+    assert_eq!(store.get_task(&id).unwrap().state, TaskState::Cancelled);
+
+    // Snapshots taken while a cancel runs never hold an id twice.
+    // Fixed rounds, no sleeps: each round starts a task that waits,
+    // cancels it in the background, and snapshots until the cancel
+    // has landed.
+    for round in 0..20 {
+        let title = format!("Race {round}");
+        let waiting = NewTask {
+            title: title.clone(),
+            brief: "Race against the cancel.".into(),
+            repo: None,
+            agent: None,
+            rule: None,
+            skill: None,
+        };
+        let id = engine.start_task(&ws, &waiting).await.unwrap().task_id;
+        let cancelling = {
+            let engine = engine.clone();
+            let ws = ws.clone();
+            let id = id.clone();
+            tokio::spawn(async move { engine.control(&ws, &id, &TaskControl::Cancel).await })
+        };
+        for _ in 0..10 {
+            let snap = engine.snapshot(&ws).await.unwrap();
+            let mut ids: Vec<&str> = snap.tasks.iter().map(|t| t.id.as_str()).collect();
+            ids.sort_unstable();
+            assert!(
+                ids.windows(2).all(|w| w[0] != w[1]),
+                "round {round}: snapshot holds an id twice: {ids:?}"
+            );
+        }
+        cancelling.await.unwrap().unwrap();
+    }
+}

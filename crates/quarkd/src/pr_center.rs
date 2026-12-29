@@ -3053,6 +3053,7 @@ fn ends_on_its_own(e: &PrError) -> bool {
         PrError::Engine(
             EngineError::Invalid(_)
             | EngineError::TaskNotFound(_)
+            | EngineError::Queued(_)
             | EngineError::WorkspaceNotFound(_),
         )
         | PrError::NoOwner(_)

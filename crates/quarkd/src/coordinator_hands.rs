@@ -70,6 +70,7 @@ fn core(e: EngineError) -> CoreError {
     match e {
         EngineError::Invalid(m) => CoreError::Invalid(m),
         EngineError::TaskNotFound(t) => CoreError::NotFound(format!("no task {t}")),
+        EngineError::Queued(m) => CoreError::Invalid(m),
         EngineError::WorkspaceNotFound(p) => {
             CoreError::NotFound(format!("no workspace at {}", p.display()))
         }
@@ -1337,10 +1338,20 @@ impl Hands for EngineHands {
                 Ok(format!("Relaunched {task}."))
             }
             ToolCall::Cancel { task, .. } => {
+                // A queued task never had a worker or a worktree; look
+                // first so the answer says so.
+                let queued = self
+                    .engine
+                    .queued_refusal(&ws, task.as_str())
+                    .await
+                    .map_err(core)?
+                    .is_some();
                 self.engine
                     .control(&ws, task.as_str(), &TaskControl::Cancel)
                     .await
                     .map_err(core)?;
+                // Open questions go with it, whether the task was
+                // queued or started in between.
                 let (store, pid, engine_task) =
                     (self.store.clone(), ws.project_id.clone(), task.to_string());
                 let withdrawn = blocking(move || {
@@ -1350,12 +1361,19 @@ impl Hands for EngineHands {
                     }
                 })
                 .await?;
-                Ok(match withdrawn.len() {
-                    0 => format!("Cancelled {task}; its worktree is kept."),
+                let questions = match withdrawn.len() {
+                    0 => String::new(),
                     n => format!(
-                        "Cancelled {task}; its worktree is kept and its {n} open question{} withdrawn.",
+                        " Its {n} open question{} withdrawn.",
                         if n == 1 { " is" } else { "s are" }
                     ),
+                };
+                Ok(if queued {
+                    format!(
+                        "Cancelled {task} while it was waiting to start; it will not run.{questions}"
+                    )
+                } else {
+                    format!("Cancelled {task}; its worktree is kept.{questions}")
                 })
             }
             ToolCall::Clear { task, discard, .. } => {
@@ -2383,6 +2401,60 @@ mod tests {
                 task_id: "t1".into(),
                 action: TaskControl::Cancel
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_queued_task_says_it_had_not_started() {
+        let (store, engine, p) = setup();
+        let snapshot = FleetSnapshot {
+            tasks: vec![task("t1", TaskState::Queued)],
+        };
+        store.apply_snapshot(p.as_str(), &snapshot).unwrap();
+        // An open question on the queued task goes with the cancel.
+        store
+            .apply_holds(
+                p.as_str(),
+                &[Hold {
+                    id: "t1:k1".into(),
+                    task_id: Some("t1".into()),
+                    question: "which one?".into(),
+                    ..Default::default()
+                }],
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+        engine.set_snapshot(snapshot);
+        engine.set_queued("t1", true);
+        let hands = EngineHands::new(store.clone(), engine.clone());
+        let out = hands
+            .run(
+                &p,
+                &ToolCall::Cancel {
+                    task: TaskId::from("t1"),
+                    reason: "not needed".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            "Cancelled t1 while it was waiting to start; it will not run. Its 1 open question is withdrawn."
+        );
+        assert!(store
+            .list_decisions(Some(DecisionState::Open))
+            .unwrap()
+            .is_empty());
+        assert!(store.list_decisions(None).unwrap().iter().any(|d| d
+            .answer_why
+            .as_deref()
+            .is_some_and(|w| w.contains("Withdrawn: the task was cancelled"))));
+        assert_eq!(
+            engine.writes(),
+            vec![StubWrite::Control {
+                task_id: "t1".into(),
+                action: TaskControl::Cancel
+            }]
         );
     }
 

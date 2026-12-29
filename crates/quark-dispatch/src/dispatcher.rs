@@ -233,6 +233,10 @@ type Key = (ProjectId, TaskId);
 struct State {
     cursor: Seq,
     pending: BTreeMap<Key, Pending>,
+    /// Tasks taken back before they were placed, by their last pending
+    /// form. Kept so a caller can still report them (as cancelled) after
+    /// the queue forgets them; replaying the log rebuilds it.
+    withdrawn: BTreeMap<Key, Pending>,
     /// Every task ever requested, so a second request is refused.
     known: HashSet<Key>,
     /// Running tasks and the host they run on, from task transitions.
@@ -400,10 +404,14 @@ impl State {
                     p.held = None;
                 }
             }
-            DispatchEvent::Spawned
-            | DispatchEvent::SpawnFailed { .. }
-            | DispatchEvent::Withdrawn => {
+            DispatchEvent::Spawned | DispatchEvent::SpawnFailed { .. } => {
                 self.pending.remove(&key);
+                self.moved(e.ts, key.0, -1);
+            }
+            DispatchEvent::Withdrawn => {
+                if let Some(p) = self.pending.remove(&key) {
+                    self.withdrawn.insert(key.clone(), p);
+                }
                 self.moved(e.ts, key.0, -1);
             }
             _ => {}
@@ -793,7 +801,57 @@ impl Dispatcher {
             .await
     }
 
-    /// Take back a task not yet placed on a host.
+    /// The pending form of one task, if dispatch still holds it.
+    pub async fn pending_task(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+    ) -> Result<Option<Pending>> {
+        let mut s = self.state.lock().await;
+        self.refresh(&mut s).await?;
+        Ok(s.pending.get(&(project.clone(), task.clone())).cloned())
+    }
+
+    /// The pending and the withdrawn tasks from one hold of the state
+    /// lock and one refresh, each oldest first. A task is in exactly
+    /// one of the two lists: a withdraw moves it between them under
+    /// the same lock, so a caller reading both separately could see
+    /// it in both (or neither) if a withdraw lands between the reads.
+    pub async fn pending_and_withdrawn(&self) -> Result<(Vec<Pending>, Vec<Pending>)> {
+        let mut s = self.state.lock().await;
+        self.refresh(&mut s).await?;
+        let mut pending: Vec<Pending> = s.pending.values().cloned().collect();
+        pending.sort_by_key(|p| p.seq);
+        let mut withdrawn: Vec<Pending> = s.withdrawn.values().cloned().collect();
+        withdrawn.sort_by_key(|p| p.seq);
+        Ok((pending, withdrawn))
+    }
+
+    /// Tasks taken back before they were placed, oldest first.
+    pub async fn withdrawn(&self) -> Result<Vec<Pending>> {
+        let mut s = self.state.lock().await;
+        self.refresh(&mut s).await?;
+        let mut out: Vec<Pending> = s.withdrawn.values().cloned().collect();
+        out.sort_by_key(|p| p.seq);
+        Ok(out)
+    }
+
+    /// Take back a task not yet started on a host.
+    ///
+    /// Holds the state lock for the whole call, as [`Dispatcher::tick`]
+    /// does while it places and spawns: a withdraw either records before
+    /// the placement and the task never starts, or waits and then sees
+    /// the task already spawned (and reports it as not pending, for the
+    /// caller to cancel with the supervisor instead).
+    ///
+    /// A task in `Stage::Placed` may never have reached the supervisor:
+    /// quarkd can stop between `dispatch.placed` and `dispatch.spawned`,
+    /// and a later pass can then fail to ask the host before spawning.
+    /// No spawn is in progress while the lock is held, so the host is
+    /// asked: if it has no worker for the task, the withdraw records as
+    /// for the other stages; if it does, the caller cancels with the
+    /// supervisor instead; if it cannot be told, the error says so
+    /// rather than answering as if the task were gone.
     pub async fn withdraw(&self, project: &ProjectId, task: &TaskId) -> Result<()> {
         let mut s = self.state.lock().await;
         self.refresh(&mut s).await?;
@@ -805,9 +863,21 @@ impl Dispatcher {
             None => Err(CoreError::NotFound(format!(
                 "pending dispatch of task {task}"
             ))),
-            Some(Stage::Placed { .. }) => Err(CoreError::Invalid(format!(
-                "task {task} is already placed; cancel it instead"
-            ))),
+            Some(Stage::Placed { host, .. }) => {
+                let host = host.clone();
+                match self.parts.spawner.has(&host, project, task).await {
+                    Ok(true) => Err(CoreError::Invalid(format!(
+                        "task {task} is already placed; cancel it instead"
+                    ))),
+                    Ok(false) => {
+                        self.record(&mut s, project, Some(task), DispatchEvent::Withdrawn)
+                            .await
+                    }
+                    Err(e) => Err(CoreError::Unreachable(format!(
+                        "cannot tell whether task {task} has started on host {host} ({e}); the host may be out of reach"
+                    ))),
+                }
+            }
             Some(_) => {
                 self.record(&mut s, project, Some(task), DispatchEvent::Withdrawn)
                     .await

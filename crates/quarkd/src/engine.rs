@@ -326,6 +326,11 @@ pub enum EngineError {
     WorkspaceNotFound(PathBuf),
     #[error("task not found: {0}")]
     TaskNotFound(String),
+    /// The task is still waiting in the dispatch queue and has no worker
+    /// yet, so an operation that needs one cannot run on it. The message
+    /// says what to do instead.
+    #[error("{0}")]
+    Queued(String),
     #[error("engine command failed: {0}")]
     Command(String),
     /// The worker's host is out of reach (asleep, or its link is down); the
@@ -598,6 +603,18 @@ pub trait EngineAdapter: Send + Sync {
         answer: &str,
         answered_by: &str,
     ) -> Result<(), EngineError>;
+
+    /// The refusal for an operation that needs a worker on a task still
+    /// waiting in the dispatch queue, or `None` when it is not queued.
+    /// The message says what it waits on and what to do instead.
+    /// Engines that keep no queue answer `None`.
+    async fn queued_refusal(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+    ) -> Result<Option<EngineError>, EngineError> {
+        Ok(None)
+    }
 
     /// Apply a lifecycle action. `Ok` means the engine verified the result.
     async fn control(
@@ -1439,6 +1456,8 @@ pub struct StubEngine {
     merge_head_mismatch: Mutex<bool>,
     /// The next `merge_held` telling fails once, for tests.
     fail_next_merge_held: Mutex<bool>,
+    /// Engine task ids still waiting in the dispatch queue.
+    queued: Mutex<HashSet<String>>,
 }
 
 impl StubEngine {
@@ -1471,6 +1490,16 @@ impl StubEngine {
     /// The next `merge_held` telling fails once.
     pub fn set_fail_next_merge_held(&self, fail: bool) {
         *self.fail_next_merge_held.lock().unwrap() = fail;
+    }
+
+    /// Whether `task_id` waits in the dispatch queue, with no worker yet.
+    pub fn set_queued(&self, task_id: &str, queued: bool) {
+        let mut set = self.queued.lock().unwrap();
+        if queued {
+            set.insert(task_id.into());
+        } else {
+            set.remove(task_id);
+        }
     }
 
     /// Whether `task_id`'s worker can still answer a steering message.
@@ -1781,12 +1810,29 @@ impl EngineAdapter for StubEngine {
             .ok_or_else(|| EngineError::TaskNotFound(task_id.into()))
     }
 
-    async fn send_message(
+    async fn queued_refusal(
         &self,
         _ws: &WorkspaceRef,
         task_id: &str,
+    ) -> Result<Option<EngineError>, EngineError> {
+        if self.queued.lock().unwrap().contains(task_id) {
+            return Ok(Some(EngineError::Queued(
+                "this task is waiting in the queue and has not started; its worker does not exist yet; cancel it and start it again with other instructions"
+                    .to_string(),
+            )));
+        }
+        Ok(None)
+    }
+
+    async fn send_message(
+        &self,
+        ws: &WorkspaceRef,
+        task_id: &str,
         text: &str,
     ) -> Result<(), EngineError> {
+        if let Some(e) = self.queued_refusal(ws, task_id).await? {
+            return Err(e);
+        }
         self.accept(StubWrite::Message {
             task_id: task_id.into(),
             text: text.into(),
@@ -1817,10 +1863,15 @@ impl EngineAdapter for StubEngine {
 
     async fn control(
         &self,
-        _ws: &WorkspaceRef,
+        ws: &WorkspaceRef,
         task_id: &str,
         action: &TaskControl,
     ) -> Result<(), EngineError> {
+        if !matches!(action, TaskControl::Cancel) {
+            if let Some(e) = self.queued_refusal(ws, task_id).await? {
+                return Err(e);
+            }
+        }
         self.accept(StubWrite::Control {
             task_id: task_id.into(),
             action: action.clone(),
