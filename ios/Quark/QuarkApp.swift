@@ -31,8 +31,10 @@ struct RootView: View {
         Group {
             if let live = model.live {
                 MainView().environment(live).id(live.home.id)
-            } else {
+            } else if model.isLoaded {
                 NavigationStack { SignInView() }
+            } else {
+                ProgressView()
             }
         }
         .sheet(isPresented: $model.isPairing) {

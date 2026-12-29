@@ -19,6 +19,9 @@ final class AppModel {
     }
 
     private(set) var homes: [Home] = []
+    /// Whether `homes` was read. A silent notification can start the app while the phone is
+    /// locked, when it can't be: having none then does not mean signed out.
+    private(set) var isLoaded = false
     private(set) var live: LiveQuark?
     /// The address signed in to last, for the form.
     private(set) var lastAddress = ""
@@ -49,11 +52,11 @@ final class AppModel {
         let secrets = defaultSecrets(store: store)
         cloud = QuarkCloud(store: store, secrets: secrets)
         signIns = DeviceSignIns(store: store, secrets: secrets)
-        if let saved = files.read(Saved.self, "homes.json") {
-            homes = saved.homes
-            if let h = homes.first(where: { $0.id == saved.current }) ?? homes.first { open(h) }
-        }
         notifications.model = self
+        load()
+        NotificationCenter.default.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.load() }
+        }
         network.pathUpdateHandler = { [weak self] path in
             guard path.status == .satisfied else { return }
             Task { @MainActor in self?.live?.networkChanged() }
@@ -61,10 +64,24 @@ final class AppModel {
         network.start(queue: .main)
     }
 
+    /// Reads the connections, once that is possible.
+    func load() {
+        guard !isLoaded, let saved = try? files.load(Saved.self, "homes.json") ?? Saved(homes: []) else { return }
+        isLoaded = true
+        homes = saved.homes
+        guard let h = homes.first(where: { $0.id == saved.current }) ?? homes.first else { return }
+        open(h)
+        // Apple may have said where this device is before there was anyone to tell.
+        Task { await notifications.register() }
+    }
+
     /// The app came to the front, or left it. Nothing stays connected in the background.
     func setActive(_ active: Bool) {
         isActive = active
-        if active { live?.start() } else if acting == 0 { live?.stop() }
+        if active {
+            load()
+            live?.start()
+        } else if acting == 0 { live?.stop() }
     }
 
     /// Does `work`, which may outlast the window or have none.
@@ -80,6 +97,7 @@ final class AppModel {
     /// The connection a Project is on, shown from now on; `place` opens in it. Nil when none here
     /// is known to have it: another one must not get what was meant for it.
     func show(project: String, opening place: Place?) async -> LiveQuark? {
+        load()
         if live?.project(project) == nil {
             guard let home = await owner(of: project) else { return nil }
             if home.id != live?.home.id { open(home) }
@@ -257,6 +275,8 @@ final class AppModel {
     }
 
     private func save() {
+        // What could not be read must not be replaced.
+        guard isLoaded else { return }
         files.write(Saved(homes: homes, current: live?.home.id), "homes.json")
     }
 

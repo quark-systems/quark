@@ -54,7 +54,8 @@ CI (`.github/workflows/ios.yml`) runs them on an iPhone and an iPad and keeps th
   a widget reads nothing itself: the app leaves it a `Glance` (QuarkKit) in the shared Keychain group each time it reads,
   and `QuarkNotifications` adds what arrives while the app is closed. Once that is an hour old the widget says so. The
   views are QuarkBar's own (QuarkUI).
-- What was last read is kept on the device, unreadable while it is locked.
+- What was last read is kept on the device, unreadable while it is locked, and so is the list of connections. A silent
+  notification can start the app then: it reads them once the device is unlocked (`AppModel.load`).
 
 ## Layout
 
