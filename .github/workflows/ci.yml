@@ -46,6 +46,7 @@ jobs:
       actions: read
     outputs:
       run-rust: ${{ steps.gate.outputs.run-rust }}
+      run-macos-check: ${{ steps.gate.outputs.run-macos-check }}
       run-tauri: ${{ steps.gate.outputs.run-tauri }}
       run-desktop: ${{ steps.gate.outputs.run-desktop }}
       run-go-services: ${{ steps.gate.outputs.run-go-services }}
@@ -64,12 +65,14 @@ jobs:
             case "$(.github/scripts/ci-already-checked.sh 2>/dev/null)" in
               skip)
                 echo "run-rust=false" >> "$GITHUB_OUTPUT"
+                echo "run-macos-check=false" >> "$GITHUB_OUTPUT"
                 echo "run-tauri=false" >> "$GITHUB_OUTPUT"
                 echo "run-desktop=false" >> "$GITHUB_OUTPUT"
                 echo "run-go-services=false" >> "$GITHUB_OUTPUT"
                 ;;
               *)
                 echo "run-rust=true" >> "$GITHUB_OUTPUT"
+                echo "run-macos-check=true" >> "$GITHUB_OUTPUT"
                 echo "run-tauri=true" >> "$GITHUB_OUTPUT"
                 echo "run-desktop=true" >> "$GITHUB_OUTPUT"
                 echo "run-go-services=true" >> "$GITHUB_OUTPUT"
@@ -80,6 +83,7 @@ jobs:
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             # workflow_dispatch and the weekly schedule: run everything.
             echo "run-rust=true" >> "$GITHUB_OUTPUT"
+            echo "run-macos-check=true" >> "$GITHUB_OUTPUT"
             echo "run-tauri=true" >> "$GITHUB_OUTPUT"
             echo "run-desktop=true" >> "$GITHUB_OUTPUT"
             echo "run-go-services=true" >> "$GITHUB_OUTPUT"
@@ -97,6 +101,7 @@ jobs:
             exit 0
           fi
           run_rust=false
+          run_macos_check=false
           run_tauri=false
           run_go_services=false
           while IFS= read -r file; do
@@ -130,11 +135,25 @@ jobs:
               app/*|ios/*|mac/*|apple/*|docs/*|CHANGELOG.md|AGENTS.md|CONTRIBUTING.md|README.md|THIRD_PARTY_NOTICES.md) ;;
               *) run_rust=true ;;
             esac
+            # The macOS check has its own, narrower gate: it runs only
+            # when a change can affect whether the Rust workspace
+            # compiles for aarch64-apple-darwin. app/src-tauri does not
+            # count: it is its own workspace, not a member of this one
+            # (it only reads crates/quark-client by path, which is
+            # covered by crates/*). The only compile-time include from
+            # outside crates/ is quarkd's include_str! of
+            # selfhost/treehouse.sh; every other include_str!/#[path]
+            # stays inside crates/, and quark-build's build script
+            # reads only the untracked .quark-build file and git.
+            case "$file" in
+              crates/*|Cargo.toml|Cargo.lock|rust-toolchain|rust-toolchain.toml|*/rust-toolchain|*/rust-toolchain.toml|.cargo/*|.github/workflows/ci.yml|.github/scripts/macos-check-cc.sh|selfhost/treehouse.sh) run_macos_check=true ;;
+            esac
           done <<< "$files"
           # src-tauri is under app/, so a src-tauri-only change must not
           # skip the rust job just because every file matched app/*.
           if [ "$run_tauri" = "true" ]; then run_rust=true; fi
           echo "run-rust=$run_rust" >> "$GITHUB_OUTPUT"
+          echo "run-macos-check=$run_macos_check" >> "$GITHUB_OUTPUT"
           echo "run-tauri=$run_tauri" >> "$GITHUB_OUTPUT"
           echo "run-desktop=true" >> "$GITHUB_OUTPUT"
           echo "run-go-services=$run_go_services" >> "$GITHUB_OUTPUT"
@@ -184,6 +203,42 @@ jobs:
         run: |
           git fetch -q --no-tags origin '+refs/tags/v*:refs/tags/v*'
           packaging/upgrade-test.sh target/debug/quarkd
+
+  # The release target is aarch64-apple-darwin, but release.yml is the
+  # only workflow that builds it, so a macOS-only cfg break reached a
+  # release before it was caught. This job checks the whole workspace
+  # for that target on a Linux runner: `cargo check` never links, so
+  # no Mac SDK is needed. The C code in ring, aws-lc and the bundled
+  # SQLite is skipped for this check only (see
+  # .github/scripts/macos-check-cc.sh and
+  # LIBSQLITE3_SYS_USE_PKG_CONFIG below), so this proves Rust types
+  # and cfg, not the C code. A new workspace crate is checked by
+  # default, because the command names no crates.
+  macos-check:
+    needs: changes
+    if: needs.changes.outputs.run-macos-check == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # libsqlite3-sys then emits link flags instead of compiling the
+      # bundled SQLite for the target; check never links, so the C
+      # source is not needed.
+      LIBSQLITE3_SYS_USE_PKG_CONFIG: "1"
+      CC_aarch64_apple_darwin: ${{ github.workspace }}/.github/scripts/macos-check-cc.sh
+      AR_aarch64_apple_darwin: ${{ github.workspace }}/.github/scripts/macos-check-cc.sh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: macos-check
+          # Pull requests only read the cache main saved: every PR
+          # saving its own copy (213 MB) would evict the rust job's
+          # 1.3 GB cache at GitHub's 10 GB account limit.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo check --workspace --all-targets --target aarch64-apple-darwin
 
   desktop-app:
     needs: changes
