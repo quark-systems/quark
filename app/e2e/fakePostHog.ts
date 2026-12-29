@@ -8,11 +8,13 @@ import type { Page } from "@playwright/test";
  *  no replay proves the client turned it off, not the server. Nothing here ever contacts
  *  a real PostHog host; specs must also block `posthog.com`. */
 export interface RecordedRequest { path: string; body: string; raw: string; }
-export interface FakePostHog { url: string; requests: RecordedRequest[]; close: () => Promise<void>; text: () => string; allText: () => string; }
+export interface FakePostHog { url: string; requests: RecordedRequest[]; refused: string[]; close: () => Promise<void>; text: () => string; allText: () => string; }
 
-export async function startFakePostHog(): Promise<FakePostHog> {
+export async function startFakePostHog(options?: { elementsChainAsString?: boolean }): Promise<FakePostHog> {
   const requests: RecordedRequest[] = [];
+  const refused: string[] = [];
   const config = JSON.stringify({
+    ...(options?.elementsChainAsString ? { elementsChainAsString: true } : {}),
     sessionRecording: { endpoint: "/s/", recorderVersion: "v2", sampleRate: null },
     autocapture_opt_out: false, heatmaps: { captureMode: "all", urlAllowlistEnforced: true, urlAllowlist: [] }, captureDeadClicks: true,
     autocaptureExceptions: true, capturePerformance: { web_vitals: true, network_timing: true },
@@ -38,6 +40,21 @@ export async function startFakePostHog(): Promise<FakePostHog> {
         const m = /(?:^|&)data=([^&]*)/.exec(text);
         if (m) text = Buffer.from(decodeURIComponent(m[1]), "base64").toString("utf8");
       } catch { /* keep raw */ }
+      // Like the real service: an event without a non-empty token and
+      // distinct_id is refused, not received. Only capture requests carry
+      // events; config and flags requests are recorded as before.
+      if ((req.url ?? "").startsWith("/e/")) {
+        try {
+          const parsed = JSON.parse(text);
+          const events = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.batch) ? parsed.batch : [parsed];
+          const bad = events.find((ev: any) => typeof ev?.properties?.token !== "string" || !ev.properties.token
+            || typeof ev?.properties?.distinct_id !== "string" || !ev.properties.distinct_id);
+          if (bad) {
+            refused.push(`event "${bad.event ?? "?"}" refused: missing a non-empty token or distinct_id`);
+            return res.end(config);
+          }
+        } catch { /* not an event batch: record as before */ }
+      }
       requests.push({ path: req.url ?? "", body: text, raw });
       res.setHeader("content-type", "application/json");
       res.end(config);
@@ -53,9 +70,17 @@ export async function startFakePostHog(): Promise<FakePostHog> {
   return {
     url: `http://127.0.0.1:${port}`,
     requests,
+    refused,
     text: () => requests.map((r) => r.body).join("\n"),
     allText: () => requests.map((r) => `${r.path}\n${r.raw}\n${r.body}`).join("\n"),
-    close: () => new Promise<void>((r) => server.close(() => r())),
+    // A refused event fails the test even if nothing waited for it after:
+    // specs end with close(), so no spec can miss a refusal. The server
+    // stops either way.
+    close: async () => {
+      const reason = refused.length ? `the fake host refused an event: ${refused[0]}` : undefined;
+      await new Promise<void>((r) => server.close(() => r()));
+      if (reason) throw new Error(reason);
+    },
   };
 }
 
@@ -110,6 +135,7 @@ export function countText(fake: FakePostHog, needle: string): number {
 export async function waitForText(fake: FakePostHog, needle: string, atLeast = 1) {
   const start = Date.now();
   while (countText(fake, needle) < atLeast) {
+    if (fake.refused.length) throw new Error(`the fake host refused an event: ${fake.refused[0]}`);
     if (Date.now() - start > 15_000) throw new Error(`"${needle}" did not appear ${atLeast} time(s) in the fake host's bodies`);
     await new Promise((r) => setTimeout(r, 250));
   }
@@ -128,6 +154,7 @@ export function eventCount(fake: FakePostHog, event: string): number {
 export async function waitForEvent(fake: FakePostHog, event: string, atLeast = 1) {
   const start = Date.now();
   while (eventCount(fake, event) < atLeast) {
+    if (fake.refused.length) throw new Error(`the fake host refused an event: ${fake.refused[0]}`);
     if (Date.now() - start > 15_000) throw new Error(`no ${event} event reached the fake host`);
     await new Promise((r) => setTimeout(r, 250));
   }

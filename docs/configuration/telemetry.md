@@ -64,7 +64,7 @@ level in effect in quarkd. Off, the analytics library isn't even loaded.
 
 | PostHog feature | `usage` | `content` |
 | --- | --- | --- |
-| Autocapture (clicks, rage and dead clicks) | On; element text masked, and `aria-label`, `title`, `href`, `value`, `placeholder` left out | On, with text |
+| Autocapture (clicks, rage and dead clicks) | On. Element text is masked. Only a short list of harmless element attributes is sent (`type`, `role`, `disabled`, `aria-expanded`, `aria-pressed`, `aria-selected`, `aria-current` and the like, with fixed enum or number values); `id`, `name`, `for`, `href`, `value`, `aria-label`, `title`, `placeholder`, `alt`, `src`, `class`, every `data-*` attribute and all other text-bearing attributes are left out | The same attributes, with element text |
 | Session replay | Off | Off |
 | Screens viewed | By route pattern (`#/p/:project/work`), never ids or names | Same |
 | Changes made (`app_action`) | Every call the app makes to quarkd other than a read: `method`, `route` (the API path with ids, names and the query replaced, `/v1/projects/:id/tasks/:id/messages`), `ok`. Never the body. | Same |
