@@ -18,7 +18,9 @@ pub trait Clusters: Send + Sync {
         owner: Option<&str>,
         registration_code: &str,
     ) -> anyhow::Result<()>;
-    /// Takes the Cluster away; gone already is fine.
+    /// Takes the Cluster away. Only the Quark Cluster confirming it is
+    /// gone (204) counts: a Cluster still busy, a failed step, or no
+    /// answer at all is an error, and the Cluster stays `deleting`.
     async fn delete(&self, data_plane: &str) -> anyhow::Result<()>;
     /// Whether `token` is the Quark Cluster's own (the cluster API token, which
     /// its credential provider also presents to take GitHub tokens).
@@ -245,6 +247,32 @@ impl std::fmt::Display for NoRoom {
 
 impl std::error::Error for NoRoom {}
 
+/// Why the Quark Cluster did not confirm a Cluster is gone. The Cluster
+/// stays `deleting` and Quark Cloud asks again; the reason is for the
+/// logs, never for the person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteError {
+    /// An upgrade or a memory change is running (409 `busy`): ask again
+    /// later; the gateway goes on by itself once it has marked the Cluster.
+    Busy,
+    /// A step failed (502 `delete_failed`): ask again.
+    Failed,
+    /// No answer, or an answer that is none of the above: ask again.
+    Unreachable,
+}
+
+impl std::fmt::Display for DeleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            DeleteError::Busy => "the Quark Cluster is busy",
+            DeleteError::Failed => "deleting the Cluster failed",
+            DeleteError::Unreachable => "the Quark Cluster didn't answer",
+        })
+    }
+}
+
+impl std::error::Error for DeleteError {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClusterAction {
     Suspend,
@@ -416,12 +444,13 @@ impl Clusters for Gateway {
             .bearer_auth(&self.token)
             .send()
             .await
-            .context("reaching the Quark Cluster")?;
-        let status = res.status();
-        if !status.is_success() && status != reqwest::StatusCode::NOT_FOUND {
-            anyhow::bail!("the Quark Cluster answered {status}");
+            .map_err(|_| anyhow::Error::new(DeleteError::Unreachable))?;
+        match res.status() {
+            reqwest::StatusCode::NO_CONTENT => Ok(()),
+            reqwest::StatusCode::CONFLICT => Err(anyhow::Error::new(DeleteError::Busy)),
+            reqwest::StatusCode::BAD_GATEWAY => Err(anyhow::Error::new(DeleteError::Failed)),
+            _ => Err(anyhow::Error::new(DeleteError::Unreachable)),
         }
-        Ok(())
     }
 
     async fn state(&self, data_plane: &str) -> anyhow::Result<Option<ClusterState>> {
@@ -729,6 +758,63 @@ pub enum Assumed {
     /// AWS refused: the role doesn't trust Quark, or not with the org's
     /// external id.
     Refused,
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A gateway that answers once with `status`, then hangs up.
+    async fn stub(status: u16) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = "";
+            let resp = format!(
+                "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        addr
+    }
+
+    async fn delete_against(status: u16) -> Result<(), DeleteError> {
+        let addr = stub(status).await;
+        let gw = Gateway::new(&format!("http://{addr}"), "t", false).unwrap();
+        gw.delete("dp_1")
+            .await
+            .map_err(|e| *e.downcast_ref::<DeleteError>().expect("a DeleteError"))
+    }
+
+    #[tokio::test]
+    async fn only_204_counts_as_gone() {
+        assert!(delete_against(204).await.is_ok());
+        assert_eq!(delete_against(409).await, Err(DeleteError::Busy));
+        assert_eq!(delete_against(502).await, Err(DeleteError::Failed));
+        // A 404 is no longer "gone already": the Cluster stays deleting.
+        assert_eq!(delete_against(404).await, Err(DeleteError::Unreachable));
+        assert_eq!(delete_against(500).await, Err(DeleteError::Unreachable));
+    }
+
+    #[tokio::test]
+    async fn no_answer_is_unreachable() {
+        // Nothing listening: the connect itself fails.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let gw = Gateway::new(&format!("http://{addr}"), "t", false).unwrap();
+        let e = gw.delete("dp_1").await.unwrap_err();
+        assert_eq!(
+            e.downcast_ref::<DeleteError>(),
+            Some(&DeleteError::Unreachable)
+        );
+    }
 }
 
 #[cfg(test)]

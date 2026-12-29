@@ -11,6 +11,7 @@ pub mod chatgpt;
 pub mod cloud_accounts;
 pub mod clusters;
 pub mod db;
+pub mod deletions;
 pub mod github;
 pub mod idp;
 pub mod instance;

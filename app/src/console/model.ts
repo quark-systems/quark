@@ -62,6 +62,10 @@ export function clusterRow(c: CloudCluster, live: LiveCluster | undefined, membe
     return { ...base, state: "failed", stateLabel: "Couldn't start", filter: "attention", used: "—", hosts: "—",
       problem: "Quark couldn't start it. Delete it and start it again." };
   }
+  if (c.status === "deleting") {
+    return { ...base, state: "queued", stateLabel: "Deleting…", filter: "attention", used: when(c.last_seen, now), hosts: "—",
+      problem: "This runtime is being deleted. Quark will keep trying, and you can try again." };
+  }
   const seen = c.last_seen ? Date.parse(c.last_seen) : NaN;
   const reporting = isFinite(seen) && now - seen < REPORTING_WITHIN_MS;
   const state = live?.state ?? null;

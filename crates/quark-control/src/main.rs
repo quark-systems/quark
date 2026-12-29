@@ -250,10 +250,21 @@ async fn bootstrap(args: BootstrapArgs) -> anyhow::Result<()> {
             }
             d
         }
-        None => {
-            db.create_data_plane(&org.id, &args.data_plane, &args.region, h, None)
-                .await?
-        }
+        None => match db
+            .create_data_plane(&org.id, &args.data_plane, &args.region, h, None)
+            .await?
+        {
+            quark_control::db::CreateDataPlane::Created(dp) => *dp,
+            quark_control::db::CreateDataPlane::BeingDeleted => {
+                anyhow::bail!("the organisation is being deleted")
+            }
+            quark_control::db::CreateDataPlane::HasOneAlready => {
+                anyhow::bail!("the person already has a live Cluster in the organisation")
+            }
+            quark_control::db::CreateDataPlane::NoSuchOrg => {
+                anyhow::bail!("no such org")
+            }
+        },
     };
     println!(
         "{}",
@@ -410,6 +421,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("storing the sign-in rule")?;
     quark_control::updates::spawn(app.clone());
+    quark_control::deletions::spawn(app.clone());
     let router = quark_control::router(app).layer(tower_http::trace::TraceLayer::new_for_http());
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     tracing::info!(listen = %args.listen, "quark-control serving");

@@ -153,16 +153,23 @@ export function Usage({ org, user, runtime, show }: {
       <Drawer open={!!sel} onOpenChange={(o) => { if (!o) show(null); }} kicker="Runtime" title={sel ? who(sel) : ""} testid="usage-drawer"
         footer={sel ? (
           <>
-            <Button kind="danger" disabled={busy === sel.c.id} onClick={() => setAsk({ kind: "delete", row: sel })} data-testid="runtime-delete">Delete runtime…</Button>
-            {sel.r.outdated && <Button disabled={busy === sel.c.id} onClick={() => setAsk({ kind: "upgrade", row: sel })} data-testid="runtime-upgrade">Upgrade…</Button>}
-            {sel.r.stateLabel === "Running" && sel.c.region === "cluster" && <Button aria-busy={busy === sel.c.id || undefined} onClick={() => { if (!busy) void sleep(sel); }} data-testid="runtime-sleep">{busy === sel.c.id ? "Putting to sleep…" : "Put to sleep"}</Button>}
+            {sel.c.status === "deleting" ? (
+              <Button aria-busy={busy === sel.c.id || undefined} onClick={() => { if (!busy) void act(sel.c.id, () => api.deleteCluster(org.id, sel.c.id), `${whose(sel)} is deleted`); }} data-testid="runtime-retry-delete">{busy === sel.c.id ? "Deleting…" : "Try again"}</Button>
+            ) : (
+              <>
+                <Button kind="danger" disabled={busy === sel.c.id} onClick={() => setAsk({ kind: "delete", row: sel })} data-testid="runtime-delete">Delete runtime…</Button>
+                {sel.r.outdated && <Button disabled={busy === sel.c.id} onClick={() => setAsk({ kind: "upgrade", row: sel })} data-testid="runtime-upgrade">Upgrade…</Button>}
+              </>
+            )}
+            {sel.c.status !== "deleting" && sel.r.stateLabel === "Running" && sel.c.region === "cluster" && <Button aria-busy={busy === sel.c.id || undefined} onClick={() => { if (!busy) void sleep(sel); }} data-testid="runtime-sleep">{busy === sel.c.id ? "Putting to sleep…" : "Put to sleep"}</Button>}
           </>
         ) : undefined}>
         {sel && (
           <>
             {sel.r.problem && (
               <Banner tone="danger" title={`${sel.r.stateLabel}.`}
-                action={sel.r.stateLabel === "Can't wake" ? <Button aria-busy={busy === sel.c.id || undefined} onClick={() => { if (!busy) void wake(sel); }} data-testid="usage-wake">{busy === sel.c.id ? "Waking…" : "Try waking again"}</Button> : undefined}>
+                action={sel.c.status === "deleting" ? <Button aria-busy={busy === sel.c.id || undefined} onClick={() => { if (!busy) void act(sel.c.id, () => api.deleteCluster(org.id, sel.c.id), `${whose(sel)} is deleted`); }} data-testid="usage-retry-delete">{busy === sel.c.id ? "Deleting…" : "Try again"}</Button>
+                  : sel.r.stateLabel === "Can't wake" ? <Button aria-busy={busy === sel.c.id || undefined} onClick={() => { if (!busy) void wake(sel); }} data-testid="usage-wake">{busy === sel.c.id ? "Waking…" : "Try waking again"}</Button> : undefined}>
                 {sel.r.problem}{cap && sel.r.stateLabel === "Can't wake" ? ` The cluster holds ${cap.max_awake === 1 ? "1 runtime" : `${cap.max_awake} runtimes`} awake at once and ${cap.awake} ${cap.awake === 1 ? "is" : "are"} awake. It wakes when one sleeps.` : ""}
                 {full === sel.c.id && <span className="mt-1 block font-medium" role="status" data-testid="usage-no-room">Still no room. Put a runtime that is awake to sleep, then try again.</span>}
               </Banner>
@@ -206,7 +213,17 @@ export function Usage({ org, user, runtime, show }: {
           "Work that hasn't been pushed to GitHub is lost.",
           `${askRow.mine ? "You get" : `${who(askRow).split(/\s+/)[0]} gets`} a new, empty runtime with ${askRow.mine ? "your" : "their"} next project.`,
         ] : undefined}
-        onAction={async () => { if (!askRow) return; await api.deleteCluster(org.id, askRow.c.id); show(null); await load(); toast(`${whose(askRow)} was deleted`); }}>
+        onAction={async () => {
+          if (!askRow) return;
+          try { await api.deleteCluster(org.id, askRow.c.id); }
+          catch (e) {
+            // Not gone yet: it is `deleting`, Quark keeps trying. Stay
+            // on the dialog and say so; a refresh here would clear the
+            // banner, so the person sees the failure and can try again.
+            fail(e); return false;
+          }
+          show(null); await load(); toast(`${whose(askRow)} was deleted`);
+        }}>
         This can't be undone.
       </Dialog>
       <Dialog open={ask?.kind === "upgrade" || ask?.kind === "upgrade-all"} onOpenChange={() => setAsk(null)} testid="upgrade-runtime"

@@ -82,7 +82,7 @@ describe("checks and recent events", () => {
       memory: null, cpu: null, disk: null, workers: null, unschedulable: 0 },
     orgs: [{ id: "o", name: "O", slug: "o", people: 1, created_at: "", memory_bytes: 0, runtimes: [
       { version: "2026.12.18.4" }, { version: "2026.12.18.4" }, { version: "2026.12.17.1" },
-    ].map((r, i) => ({ id: `r${i}`, status: "active", state: "running", owner: null, last_seen: null, wake_error: null, wake_error_since: null,
+    ].map((r, i) => ({ id: `r${i}`, status: "active", delete_attempts: 0, last_delete_attempt_at: null, state: "running", owner: null, last_seen: null, wake_error: null, wake_error_since: null,
       memory_bytes: null, nodes: [], worker_hosts: null, projects: [], ...r })) }],
     nodes: [], alarms: [], repaired: [], alarm_counts: { needs: 0, busy: 0, warn: 0, done: 0 }, thresholds: { warn: 80, crit: 90 }, ...f,
   });

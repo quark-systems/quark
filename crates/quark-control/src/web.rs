@@ -598,22 +598,49 @@ pub async fn start_again(
     // Only the person's own projects: a colleague's failed one is theirs.
     let planes = app.db.data_planes_of(&org.id).await?;
     let own: Vec<&DataPlane> = planes.iter().filter(|d| mine(d, &user_id, &org)).collect();
-    if !own.iter().any(|d| d.status == "failed")
-        || own
-            .iter()
-            .any(|d| d.status == "active" || d.status == "pending")
+    // Nothing to start again while one of theirs is up or starting.
+    if own
+        .iter()
+        .any(|d| d.status == "active" || d.status == "pending")
     {
         return Ok(Redirect::to(&back).into_response());
     }
-    for dp in own.iter().filter(|d| d.status == "failed") {
-        app.db.delete_data_plane(&dp.id).await?;
+    // Mark the old ones `deleting` at once, and ask the Quark Cluster
+    // in the background: the new Cluster starts now, even while the
+    // old ones are still being taken away, and a second click finds
+    // the new one pending.
+    let mut taking_away: Vec<String> = Vec::new();
+    for dp in own
+        .iter()
+        .filter(|d| d.status == "failed" || d.status == "deleting")
+    {
+        if app.db.begin_deleting(&dp.id).await.is_ok() {
+            taking_away.push(dp.id.clone());
+        }
+    }
+    if !taking_away.is_empty() {
+        let app = app.clone();
+        tokio::spawn(async move {
+            for id in taking_away {
+                if let Ok(Some(dp)) = app.db.data_plane(&id).await {
+                    let _ = crate::deletions::delete_one(&app, &dp).await;
+                }
+            }
+        });
     }
     if app.clusters.is_some() {
         let name = match app.db.user(&user_id).await? {
             Some(u) => runtime_name(&u),
             None => org.name.clone(),
         };
-        start_cluster(&app, &org.id, &name, &user_id).await?;
+        // A second start-again that lost the race to one already live
+        // is the normal outcome: go back as if nothing more to do.
+        if let Err(e) = start_cluster(&app, &org.id, &name, &user_id).await {
+            if e.code() == "has_runtime" {
+                return Ok(Redirect::to(&back).into_response());
+            }
+            return Err(e);
+        }
     }
     Ok(Redirect::to(&back).into_response())
 }
@@ -632,10 +659,29 @@ pub async fn start_cluster(
         ApiError::bad("this Quark Cloud has no Quark Cluster to make Clusters in")
     })?;
     let code = secret::token("reg");
-    let dp = app
+    let dp = match app
         .db
         .create_data_plane(org, name, "cluster", &secret::hash(&code), Some(by))
-        .await?;
+        .await?
+    {
+        crate::db::CreateDataPlane::Created(dp) => *dp,
+        // Start again is the normal way back from one already live.
+        crate::db::CreateDataPlane::HasOneAlready => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "has_runtime",
+                "you already have a runtime in this org: start new projects in it",
+            ))
+        }
+        crate::db::CreateDataPlane::BeingDeleted => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "org_deleting",
+                "This organisation is being deleted.",
+            ))
+        }
+        crate::db::CreateDataPlane::NoSuchOrg => return Err(ApiError::not_found("org")),
+    };
     provision_cluster(app, clusters, &dp.id, org, by, code);
     Ok(dp)
 }
@@ -664,12 +710,30 @@ pub fn provision_cluster(
             // registering left an active Cluster, which must not be undone.
             match app.db.fail_data_plane(&id).await {
                 Ok(true) => {
+                    // Ask the Quark Cluster once to undo what was made,
+                    // and leave the status `failed` whatever it answers:
+                    // the person sees it failed and can start again.
                     if let Err(e) = clusters.delete(&id).await {
                         tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "undoing the failed Cluster");
                     }
                 }
                 Ok(false) => {
-                    tracing::info!(data_plane = %id, "the Cluster registered after all; kept")
+                    // Not pending any more: it registered, or it is being
+                    // deleted. Say which is true.
+                    match app.db.data_plane(&id).await {
+                        Ok(Some(dp)) if dp.status == "active" => {
+                            tracing::info!(data_plane = %id, "the Cluster registered after all; kept")
+                        }
+                        Ok(Some(dp)) if dp.status == "deleting" => {
+                            tracing::info!(data_plane = %id, "the Cluster is being deleted; left alone")
+                        }
+                        Ok(_) => {
+                            tracing::info!(data_plane = %id, "the Cluster is no longer pending; left alone")
+                        }
+                        Err(e) => {
+                            tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "looking at the Cluster that was not marked failed")
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "marking the Cluster failed")

@@ -140,6 +140,10 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/v1/orgs/{org}/data-planes/{dp}", delete(delete_data_plane))
         .route(
+            "/v1/orgs/{org}/data-planes/{dp}/remove",
+            post(remove_data_plane),
+        )
+        .route(
             "/v1/orgs/{org}/data-planes/{dp}/{action}",
             post(data_plane_action),
         )
@@ -1139,8 +1143,20 @@ async fn delete_org(
     body: Option<Json<DeleteOrg>>,
 ) -> ApiResult<StatusCode> {
     let who = session(&app, &headers)?;
-    require_owner(&app, &org, &who.sub).await?;
     let body = body.map(|Json(b)| b).unwrap_or_default();
+    if let Err(e) = require_owner(&app, &org, &who.sub).await {
+        // The round may have finished the organisation first: a
+        // confirmed deletion of an org that is gone worked, so the
+        // owner hears 204, not 404. An org that still exists keeps
+        // the 404. The ids are random, so the behaviour may stay.
+        if e.code() == "not_found"
+            && body.confirm_name.is_some()
+            && !app.db.org_exists(&org).await?
+        {
+            return Ok(StatusCode::NO_CONTENT);
+        }
+        return Err(e);
+    }
     if let Some(typed) = body.confirm_name.as_deref() {
         let name = app
             .db
@@ -1157,18 +1173,43 @@ async fn delete_org(
                 "type the org's name exactly to delete it",
             ));
         }
-        // Its runtimes go first; memberships, invitations and the rest go with the org.
-        for dp in app.db.data_planes_of(&org).await? {
+        // The org is being deleted: no new Clusters, and each of its
+        // Clusters goes first, confirmed by the Quark Cluster. The org
+        // itself goes only once every Cluster is `deleted`; otherwise it
+        // stays, still marked, and the background round finishes it.
+        app.db.mark_org_deleting(&org).await?;
+        let dps = app.db.data_planes_of(&org).await?;
+        // Persist every Cluster's intent before asking the gateway for
+        // any of them: a restart between asks leaves the rest `deleting`
+        // for the background round, never active or pending again.
+        for dp in &dps {
+            if dp.status != "deleted" {
+                let _ = app.db.begin_deleting(&dp.id).await?;
+            }
+        }
+        let mut unfinished = false;
+        for dp in &dps {
             if dp.status == "deleted" {
                 continue;
             }
-            app.db.delete_data_plane(&dp.id).await?;
-            if let (Some(c), "cluster") = (&app.clusters, dp.region.as_str()) {
-                if let Err(e) = c.delete(&dp.id).await {
-                    tracing::warn!(data_plane = %dp.id, error = %format!("{e:#}"), "the Quark Cluster didn't take the runtime away");
-                }
+            match crate::deletions::delete_one(&app, dp).await? {
+                crate::deletions::AskOutcome::Gone => {}
+                _ => unfinished = true,
             }
         }
+        if unfinished {
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "delete_unfinished",
+                "This organisation is still being deleted: some of its Clusters are not gone yet. Quark will keep trying, and you can try again.",
+            ));
+        }
+        return match app.db.delete_org(&org).await? {
+            crate::db::OrgUpdate::Done | crate::db::OrgUpdate::NotFound => {
+                Ok(StatusCode::NO_CONTENT)
+            }
+            other => org_update(other),
+        };
     }
     org_update(app.db.delete_org(&org).await?)
 }
@@ -1178,6 +1219,11 @@ fn org_update(u: crate::db::OrgUpdate) -> ApiResult<StatusCode> {
     match u {
         OrgUpdate::Done => Ok(StatusCode::NO_CONTENT),
         OrgUpdate::NotFound => Err(ApiError::not_found("org")),
+        OrgUpdate::Superseded => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "has_clusters",
+            "a new Cluster was made in this organisation: delete its runtimes first",
+        )),
         OrgUpdate::SlugTaken => Err(ApiError::new(
             StatusCode::CONFLICT,
             "slug_taken",
@@ -1264,8 +1310,12 @@ async fn remove_member(
     }
     // An owner may leave on their own, as long as another owner stays.
     let by_owner = user == who.sub || app.db.is_owner(&org, &who.sub).await?;
-    // Their runtimes here, read while they still belong to the org.
-    let theirs = app.db.runtimes_of(&user, Some(&org)).await?;
+    // Their runtimes here, read while they still belong to the org,
+    // including one being deleted: its sign-ins must stop too.
+    let theirs = app
+        .db
+        .runtimes_of_including_deleting(&user, Some(&org))
+        .await?;
     let done = member_change(app.db.remove_member(&org, &user, by_owner).await?)?;
     // Nobody can open those runtimes now, and their sign-ins stop going into
     // them: the edge adds a person's keys only to runtimes they still own.
@@ -1681,14 +1731,6 @@ async fn create_data_plane(
     // "cluster": the Quark Cluster makes it (web::start_cluster); its core
     // registers by itself, so no code is shown.
     if r.region == "cluster" {
-        // One runtime per person per org: it holds all their projects.
-        if !app.db.runtimes_of(&who.sub, Some(&org)).await?.is_empty() {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "has_runtime",
-                "you already have a runtime in this org: start new projects in it",
-            ));
-        }
         let dp = crate::web::start_cluster(&app, &org, &name, &who.sub).await?;
         return Ok((StatusCode::CREATED, Json(json!({"data_plane": dp}))));
     }
@@ -1701,10 +1743,28 @@ async fn create_data_plane(
         return Err(ApiError::bad("region"));
     }
     let code = secret::token("reg");
-    let dp = app
+    let dp = match app
         .db
         .create_data_plane(&org, &name, &r.region, &secret::hash(&code), Some(&who.sub))
-        .await?;
+        .await?
+    {
+        crate::db::CreateDataPlane::Created(dp) => *dp,
+        crate::db::CreateDataPlane::BeingDeleted => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "org_deleting",
+                "This organisation is being deleted.",
+            ))
+        }
+        crate::db::CreateDataPlane::NoSuchOrg => return Err(ApiError::not_found("org")),
+        crate::db::CreateDataPlane::HasOneAlready => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "has_runtime",
+                "you already have a runtime in this org: start new projects in it",
+            ))
+        }
+    };
     // The registration code is shown this once; the deployer writes it to
     // the data plane's own secret path and the core spends it on first
     // start.
@@ -1729,11 +1789,81 @@ async fn delete_data_plane(
     if role != Role::Admin && d.created_by.as_deref() != Some(who.sub.as_str()) {
         return Err(ApiError::forbidden());
     }
-    app.db.delete_data_plane(&dp).await?;
-    if let (Some(c), Some("cluster")) = (&app.clusters, found.as_ref().map(|d| d.region.as_str())) {
-        if let Err(e) = c.delete(&dp).await {
-            tracing::warn!(data_plane = %dp, error = %format!("{e:#}"), "the Quark Cluster didn't take the Cluster away");
-        }
+    if d.status == "deleted" {
+        return Err(ApiError::not_found("data plane"));
+    }
+    // `deleting` is a retry: ask the Quark Cluster again. Otherwise mark
+    // it `deleting` first, then ask. Either way it is `deleted` only
+    // once the Quark Cluster confirms; until then Quark keeps trying.
+    // A database error is an internal error, not an unfinished deletion.
+    match crate::deletions::delete_one(&app, d).await? {
+        crate::deletions::AskOutcome::Gone => Ok(StatusCode::NO_CONTENT),
+        _ => Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "delete_unfinished",
+            crate::deletions::UNFINISHED_MESSAGE,
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct RemoveBody {
+    /// The Cluster's id, typed: the second confirmation, that this is
+    /// the one to leave behind.
+    confirm_id: String,
+}
+
+/// `POST /v1/orgs/{org}/data-planes/{dp}/remove`: an instance
+/// administrator's way out when a gateway is gone for good. Only a
+/// Cluster still `deleting` after at least one failed try, only with
+/// the Cluster's id typed, and only checked here, on the server. The
+/// Cluster may be left behind at the gateway; the record of who did it
+/// is kept apart from the org, so it outlives the org.
+async fn remove_data_plane(
+    State(app): St,
+    headers: HeaderMap,
+    Path((org, dp)): Path<(String, String)>,
+    Json(body): Json<RemoveBody>,
+) -> ApiResult<StatusCode> {
+    let who = require_deployment_admin(&app, &headers).await?;
+    let Some(d) = app.db.data_plane(&dp).await?.filter(|d| d.org_id == org) else {
+        return Err(ApiError::not_found("data plane"));
+    };
+    if body.confirm_id != dp {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "confirm_mismatch",
+            "type the Cluster's id exactly to remove it from Quark Cloud",
+        ));
+    }
+    // The marking and the record happen in one transaction, guarded in
+    // the SQL itself; the reads above only choose the answer.
+    let Some((org_id, attempts)) = app.db.remove_deleting_cluster(&dp, &who.sub).await? else {
+        return Err(if d.status != "deleting" {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "not_deleting",
+                "this Cluster is not being deleted",
+            )
+        } else if d.delete_attempts < 1 {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "delete_not_attempted",
+                "Quark hasn't tried to delete this Cluster yet",
+            )
+        } else {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "not_deleting",
+                "this Cluster is not being deleted",
+            )
+        });
+    };
+    tracing::info!(data_plane = %dp, org = %org_id, by = %who.sub, attempts, "removed from Quark Cloud anyway");
+    // Freeing an organisation that could not be deleted because of this
+    // Cluster: finish it now when its last Cluster is gone.
+    if app.db.org_deleting(&org_id).await? && !app.db.has_live_clusters(&org_id).await? {
+        let _ = app.db.delete_org(&org_id).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1760,6 +1890,21 @@ async fn data_plane_action(
         .await?
         .filter(|d| d.org_id == org)
         .ok_or_else(|| ApiError::not_found("data plane"))?;
+    // A Cluster being deleted takes no actions: it is going away.
+    if found.status == "deleting" {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "deleting",
+            "This Cluster is being deleted.",
+        ));
+    }
+    if found.status == "deleted" {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "deleted",
+            "This Cluster has been deleted.",
+        ));
+    }
     if role != Role::Admin && found.created_by.as_deref() != Some(who.sub.as_str()) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
