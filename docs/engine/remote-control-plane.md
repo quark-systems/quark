@@ -34,6 +34,8 @@ Migrations run at start under an advisory lock, so tasks starting together don't
 
 GitHub sign-in is OAuth 2.0, not OpenID Connect, so each identity provider is an adapter (`idp::IdentityProvider`) that ends in a stable subject, a login and a name. w3id (OIDC) is the next adapter.
 
+`GET /.well-known/quark-cloud.json` says which sign-in parameters the start route takes — the start parameters and the code-challenge methods — as a fixed answer that needs no sign-in and says nothing about the installation. Fields may be added under `schema` 1 and readers ignore what they don't know; a change that breaks readers gets a new number. A missing answer tells a client nothing: it can come from an older Quark Cloud, but also from a proxy or an outage, so a client must not take it for an older Quark Cloud. `start_parameters` names only the two ways to say where to return, and a client sends exactly one of them; `code_challenge` (required), `state` and `device` are not in the list.
+
 1. The app opens `GET /v1/auth/github/start?redirect_uri=…&code_challenge=…&state=…&device=…` in the browser. `redirect_uri` must be a loopback address on any port (RFC 8252) or `quark://`; the challenge must be PKCE S256. The desktop app sends `redirect_port=<port>` instead, meaning `http://127.0.0.1:<port>/signed-in`, because AWS WAF's common rule set refuses (403) a query that holds a loopback URL.
 2. GitHub calls back to `/v1/auth/github/callback`. The control plane finds or makes the user and redirects to the app's `redirect_uri` with a one-time code that lasts two minutes.
 3. The app trades it with its PKCE verifier at `POST /v1/auth/token` for a refresh token and a 15-minute session token.
@@ -56,7 +58,7 @@ An invitation link is `/invite/<code>`. It shows the org, the role and who sent 
 
 | Route | Who |
 |---|---|
-| `GET /healthz`, `GET /.well-known/jwks.json` | anyone |
+| `GET /healthz`, `GET /.well-known/jwks.json`, `GET /.well-known/quark-cloud.json` | anyone |
 | `GET /v1/me` | signed in |
 | `POST /v1/orgs {name}` | signed in; becomes its admin |
 | `POST /v1/invitations/accept {code}` | signed in; the named GitHub login when the invitation names one |
