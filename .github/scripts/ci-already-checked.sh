@@ -1,7 +1,7 @@
 #!/bin/sh
 # Decide whether a push to main has already been checked on its pull
-# request's head, so ci.yml can skip the rust, desktop-app and
-# go-services jobs.
+# request's head, so ci.yml can skip the rust, macos-check, desktop-app
+# and go-services jobs.
 #
 # Prints "skip" only when every condition holds, "run" otherwise:
 #   - the push is a single pull request's merge, merged into main,
@@ -9,8 +9,8 @@
 #     (`<sha>^{tree}`), so the head was brought up to date before merging,
 #   - no cache-key file changed (see below), and
 #   - the CI run on that head finished successfully, with its rust,
-#     desktop-app and go-services jobs each successful or skipped by the
-#     changes rules, and
+#     macos-check, desktop-app and go-services jobs each successful
+#     or skipped by the changes rules, and
 #   - the newest finished ci.yml run on the pushed commit's first parent
 #     did not end in failure: a skipped job on the pushed commit can mean
 #     only that the pull request skipped it too, not that main's check
@@ -93,14 +93,15 @@ run_id="$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head_sha&p
   then .workflow_runs[0].id else empty end' 2>/dev/null)" || run
 [ -n "$run_id" ] || run
 
-# Its rust, desktop-app and go-services jobs must each have succeeded or
+# Its rust, macos-check, desktop-app and go-services jobs must each have succeeded or
 # been skipped (a skip is the changes job's own decision, so main need
 # not redo it).
 jobs_ok="$(gh api "repos/$REPO/actions/runs/$run_id/jobs?per_page=100" --jq '
   if ([.jobs[] | select(.name == "rust")] | length) > 0
+     and ([.jobs[] | select(.name == "macos-check")] | length) > 0
      and ([.jobs[] | select(.name == "desktop-app")] | length) > 0
      and ([.jobs[] | select(.name == "go-services")] | length) > 0
-     and (all(.jobs[] | select(.name == "rust" or .name == "desktop-app" or .name == "go-services");
+     and (all(.jobs[] | select(.name == "rust" or .name == "macos-check" or .name == "desktop-app" or .name == "go-services");
               .status == "completed"
               and (.conclusion == "success" or .conclusion == "skipped")))
   then "ok" else empty end' 2>/dev/null)" || run
