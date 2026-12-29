@@ -50,6 +50,7 @@ jobs:
       run-tauri: ${{ steps.gate.outputs.run-tauri }}
       run-desktop: ${{ steps.gate.outputs.run-desktop }}
       run-go-services: ${{ steps.gate.outputs.run-go-services }}
+      run-python-workspace-tests: ${{ steps.gate.outputs.run-python-workspace-tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,6 +70,7 @@ jobs:
                 echo "run-tauri=false" >> "$GITHUB_OUTPUT"
                 echo "run-desktop=false" >> "$GITHUB_OUTPUT"
                 echo "run-go-services=false" >> "$GITHUB_OUTPUT"
+                echo "run-python-workspace-tests=false" >> "$GITHUB_OUTPUT"
                 ;;
               *)
                 echo "run-rust=true" >> "$GITHUB_OUTPUT"
@@ -76,6 +78,7 @@ jobs:
                 echo "run-tauri=true" >> "$GITHUB_OUTPUT"
                 echo "run-desktop=true" >> "$GITHUB_OUTPUT"
                 echo "run-go-services=true" >> "$GITHUB_OUTPUT"
+                echo "run-python-workspace-tests=true" >> "$GITHUB_OUTPUT"
                 ;;
             esac
             exit 0
@@ -87,6 +90,7 @@ jobs:
             echo "run-tauri=true" >> "$GITHUB_OUTPUT"
             echo "run-desktop=true" >> "$GITHUB_OUTPUT"
             echo "run-go-services=true" >> "$GITHUB_OUTPUT"
+            echo "run-python-workspace-tests=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # Diff the merge commit against its first parent, not the
@@ -98,17 +102,22 @@ jobs:
             echo "run-tauri=true" >> "$GITHUB_OUTPUT"
             echo "run-desktop=true" >> "$GITHUB_OUTPUT"
             echo "run-go-services=true" >> "$GITHUB_OUTPUT"
+            echo "run-python-workspace-tests=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           run_rust=false
           run_macos_check=false
           run_tauri=false
           run_go_services=false
+          run_python_workspace_tests=false
           while IFS= read -r file; do
             [ -n "$file" ] || continue
             case "$file" in
               app/src-tauri/*|crates/quark-client/*) run_tauri=true ;;
               deploy/k8s/services/*) run_go_services=true ;;
+              # The workspace tests read only under deploy/k8s/images/base/
+              # (every read is parents[1] from a test in that tree).
+              deploy/k8s/images/base/*|.github/workflows/ci.yml) run_python_workspace_tests=true ;;
             esac
             # Files outside deploy/k8s/services/ that the Go tests read.
             # Searched the three modules' tests for reads reaching outside
@@ -157,6 +166,7 @@ jobs:
           echo "run-tauri=$run_tauri" >> "$GITHUB_OUTPUT"
           echo "run-desktop=true" >> "$GITHUB_OUTPUT"
           echo "run-go-services=$run_go_services" >> "$GITHUB_OUTPUT"
+          echo "run-python-workspace-tests=$run_python_workspace_tests" >> "$GITHUB_OUTPUT"
 
   rust:
     needs: changes
@@ -323,3 +333,18 @@ jobs:
             echo "::endgroup::"
           done
           exit "$failed"
+
+  python-workspace-tests:
+    needs: changes
+    if: needs.changes.outputs.run-python-workspace-tests == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # ubuntu-latest ships Python 3.12 and jq; print both so a runner
+      # image change that drops one fails visibly here, not in a test.
+      - run: |
+          python3 --version
+          jq --version
+      - run: python3 -m unittest discover -s images/base/tests -v
+        working-directory: deploy/k8s

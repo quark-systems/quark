@@ -25,6 +25,10 @@ from pathlib import Path
 from typing import ClassVar
 from unittest import mock
 
+from _requirements import require_python_311
+
+require_python_311()
+
 PAIRING_PATH = Path(__file__).resolve().parents[1] / "rootfs" / "usr" / "local" / "bin" / "workspace-pairing"
 
 
