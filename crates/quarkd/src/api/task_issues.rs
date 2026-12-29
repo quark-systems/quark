@@ -3,8 +3,10 @@
 //! `start_task` with an `issue` links the task to it. While the task runs
 //! its issue is claimed (`in_progress`); when the task is done its issue is
 //! closed with where the work landed, even if an open issue still blocks
-//! it; when the task is cancelled the issue goes back to `open`. A failed
-//! task keeps its claim, since it may be relaunched. [`reconcile`] is idempotent and runs after task changes and
+//! it. An issue with open children waits for them, since their work is part
+//! of it, and closes once the last one has. When the task is cancelled the
+//! issue goes back to `open`. A failed task keeps its claim, since it may be
+//! relaunched. [`reconcile`] is idempotent and runs after task changes and
 //! on a timer.
 
 use std::collections::HashSet;
@@ -152,6 +154,11 @@ pub async fn reconcile(state: &AppState, project_id: &str) -> Result<(), IssueEr
                 s
             }
             Step::Close(reason) => {
+                let children = provider.open_children(&link.issue_id).await?;
+                if !children.is_empty() {
+                    tracing::debug!(project = %project_id, issue = %link.issue_id, open = children.len(), "a done task's issue waits for its open children");
+                    continue;
+                }
                 // The task is done (its PR landed), so the issue closes even
                 // if another open issue still blocks it.
                 let patch = IssuePatch {

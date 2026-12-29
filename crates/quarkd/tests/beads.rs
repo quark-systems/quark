@@ -1040,6 +1040,91 @@ async fn decisions_are_beads_with_gates_and_either_side_answers() {
     assert!(memories.get(&key).is_none(), "{memories}");
 }
 
+/// A done task's issue with an open child is left alone, with no close for
+/// Beads to refuse, and closes once the child has.
+#[tokio::test]
+async fn a_done_tasks_issue_waits_for_its_open_children() {
+    use std::os::unix::fs::PermissionsExt;
+    if !installed() {
+        eprintln!("skipped: bd and dolt are not both installed");
+        return;
+    }
+    let h = harness();
+    let pid = ready_project(&h).await;
+    set_up(&h, &pid).await;
+    let issues = format!("/v1/projects/{pid}/issues");
+    let (_, parent) = call(&h.app, "POST", &issues, Some(json!({"title": "Login"}))).await;
+    let parent = parent["id"].as_str().unwrap().to_string();
+    let (status, child) = call(
+        &h.app,
+        "POST",
+        &issues,
+        Some(json!({"title": "Follow-up", "parent": parent})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{child}");
+    let child = child["id"].as_str().unwrap().to_string();
+    h.store.link_task_issue(&pid, "fix-42", &parent).unwrap();
+    h.engine.set_snapshot(task(TaskState::Done));
+    h.projector.refresh_all().await.unwrap();
+
+    // The loop runs a `bd` that notes each call.
+    let log = h.home.path().join("bd-calls");
+    let noting = h.home.path().join("noting-bd");
+    std::fs::write(
+        &noting,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+            log.display(),
+            bd()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&noting, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut state = h.state.clone();
+    state.beads = Arc::new(Beads::new(Some(noting), String::new()));
+    let calls = |verb: &str| {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.split(' ').any(|w| w == verb))
+            .count()
+    };
+
+    let pass = api::spawn_task_issues(state.clone());
+    // Its status, then its children.
+    for _ in 0..200 {
+        if calls("list") >= 2 || calls("close") > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    pass.abort();
+    assert!(calls("list") >= 2, "the pass did not look for children");
+    assert_eq!(calls("close"), 0, "a close Beads would refuse");
+    assert_eq!(h.store.open_task_issues(&pid).unwrap().len(), 1);
+
+    let (status, closed) = call(
+        &h.app,
+        "PATCH",
+        &format!("{issues}/{child}"),
+        Some(json!({"close": "Done"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    let pass = api::spawn_task_issues(state);
+    for _ in 0..200 {
+        if h.store.open_task_issues(&pid).unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    pass.abort();
+    let (_, now) = call(&h.app, "GET", &format!("{issues}/{parent}"), None).await;
+    assert_eq!(now["status"], "closed", "{now}");
+}
+
 /// Filing and changing issues through `/v1`: create with a blocker and a
 /// parent, edit fields, comment, link and unlink, close with a reason.
 #[tokio::test]
