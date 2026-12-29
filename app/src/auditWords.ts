@@ -97,12 +97,18 @@ export function actorWords(a: AuditActor | null | undefined): string {
   return personLine(a);
 }
 
-const ACCOUNTABLE_SOURCE_WORDS: Record<string, string> = {
+export const ACCOUNTABLE_SOURCE_WORDS: Record<string, string> = {
   asked: "asked for this",
   owner: "the Project's owner",
+  declared: "nobody signs in on this Quark",
   not_known: "Not known",
   not_recorded: "Not recorded",
 };
+
+/** Why a person is accountable, in words; an unknown source is shown as stored. */
+export function accountableSourceWords(source: string): string {
+  return ACCOUNTABLE_SOURCE_WORDS[source] ?? source;
+}
 
 /** The accountable person in words, with why they are accountable. */
 export function accountableWords(a: AuditAccountable | null | undefined): string {

@@ -244,6 +244,16 @@ pub struct Access {
 }
 
 impl Access {
+    /// An `Access` for a paired device id, for tests that drive a
+    /// request as that device without going through pairing.
+    pub fn for_device(device: String, pairing: Arc<Pairing>) -> Self {
+        Self {
+            device,
+            pairing: pairing.clone(),
+            ended: pairing.ended.subscribe(),
+        }
+    }
+
     /// Returns once `access`'s sign-in has ended; never for a caller that
     /// isn't a paired device (loopback, a gateway).
     pub async fn ended(access: Option<Access>) {

@@ -14,7 +14,7 @@ import { forgetAuditAccess } from "../auditAccess";
 import { useStore } from "../store";
 import { errText } from "../util";
 import { Button, Dialog, Drawer, EmptyState, Facts, Fit, Select, StatePill, TextInput } from "../ui";
-import { actorWords, countWords, entryWhatWords, isValidRetention, listPersonDisplay, personDisplay, prunedNote, proofLine, retentionCutoff, retentionShort, retentionWords, resultWords, targetWords, timeWords } from "../auditWords";
+import { accountableSourceWords, actorWords, countWords, entryWhatWords, isValidRetention, listPersonDisplay, personDisplay, prunedNote, proofLine, retentionCutoff, retentionShort, retentionWords, resultWords, targetWords, timeWords } from "../auditWords";
 
 type LoadState = "loading" | "ok" | "forbidden" | "disabled" | "unavailable" | "failed";
 type PersonFilter = { issuer: string; subject: string; label: string };
@@ -478,10 +478,7 @@ function AuditDetails({ e, nameFor }: { e: AuditEntry; nameFor: (kind: string, i
   if (countWords(e.count)) rows.push(["How many", countWords(e.count)!]);
   if (e.before) rows.push(["Owner before", <span>Sign-in service: {e.before.issuer ?? "Not known"} · Person id: {e.before.subject ?? "Not known"} · Proof: {e.before.proof ?? "Not known"}</span>]);
   if (e.after) rows.push(["Owner after", <span>Sign-in service: {e.after.issuer ?? "Not known"} · Person id: {e.after.subject ?? "Not known"} · Proof: {e.after.proof ?? "Not known"}</span>]);
-  const accountableWhy = e.accountable.source === "asked" ? "asked for this"
-    : e.accountable.source === "owner" ? "the Project's owner"
-    : e.accountable.source === "not_known" ? "Not known"
-    : e.accountable.source === "not_recorded" ? "Not recorded" : e.accountable.source;
+  const accountableWhy = accountableSourceWords(e.accountable.source);
   return (
     <div className="flex flex-col gap-4" data-testid="audit-details-body">
       <h3 className="m-0 text-s font-semibold">Who</h3>

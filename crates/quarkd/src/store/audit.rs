@@ -87,6 +87,9 @@ pub enum AccountableSource {
     Asked,
     /// The Project's owner, because no asker was given.
     Owner,
+    /// The declared person of a Quark without sign-in, because no
+    /// proven asker and no owner were given. Nobody checked them.
+    Declared,
     /// No accountable person could be worked out.
     NotKnown,
     /// Rows taken over from `secret_audit`: never recorded.
@@ -98,6 +101,7 @@ impl AccountableSource {
         match self {
             Self::Asked => "asked",
             Self::Owner => "owner",
+            Self::Declared => "declared",
             Self::NotKnown => "not_known",
             Self::NotRecorded => "not_recorded",
         }
@@ -107,6 +111,7 @@ impl AccountableSource {
         Some(match s {
             "asked" => Self::Asked,
             "owner" => Self::Owner,
+            "declared" => Self::Declared,
             "not_known" => Self::NotKnown,
             "not_recorded" => Self::NotRecorded,
             _ => return None,
@@ -126,6 +131,27 @@ impl Accountable {
         Self {
             person: AuditPerson::from_person(&person),
             source: AccountableSource::Asked,
+        }
+    }
+
+    pub fn declared(person: Person) -> Self {
+        Self {
+            person: AuditPerson::from_person(&person),
+            source: AccountableSource::Declared,
+        }
+    }
+
+    pub fn owner(owner: &super::ProjectOwner) -> Self {
+        Self {
+            person: AuditPerson::from_owner(owner),
+            source: AccountableSource::Owner,
+        }
+    }
+
+    pub fn not_known() -> Self {
+        Self {
+            person: AuditPerson::default(),
+            source: AccountableSource::NotKnown,
         }
     }
 }
@@ -197,6 +223,12 @@ pub struct AuditEntry {
     pub actor_device_id: Option<String>,
     pub actor_id: Option<String>,
     pub accountable: Option<Accountable>,
+    /// The declared person of a Quark without sign-in, for an entry
+    /// made by a caller. Only the writer's fallback uses it, after
+    /// the Project's owner: a proven asker and an owner both win.
+    /// `None` for Quark's own background work, which never names
+    /// the declared person.
+    pub declared: Option<Person>,
     /// For `owner.change` and `project.delete`: who the target was
     /// tied to before and after (each `None` when there was no such
     /// owner). `project.delete` sets only the before side: the owner
@@ -225,6 +257,7 @@ impl AuditEntry {
             actor_device_id: None,
             actor_id: None,
             accountable: None,
+            declared: None,
             owner_change: None,
             count: None,
         }
@@ -341,31 +374,26 @@ impl AuditEntry {
         Ok(())
     }
 
-    /// Fallback only: the Project's owner, or not known. An explicit
-    /// accountable person (even `NotKnown`) never reaches here.
+    /// Fallback only: the Project's owner, then the declared person
+    /// when the entry carries one (a caller-made entry on a Quark
+    /// without sign-in), else not known. An explicit accountable
+    /// person (even `NotKnown`) never reaches here.
     fn resolve_accountable(&self, tx: &Transaction) -> Result<Accountable> {
-        let Some(project_id) = &self.project_id else {
-            return Ok(Accountable {
-                person: AuditPerson::default(),
-                source: AccountableSource::NotKnown,
-            });
-        };
-        let owner: Option<super::ProjectOwner> = tx
-            .query_row(
-                &format!("{} WHERE project_id = ?1", super::owners::OWNER_SELECT),
-                [project_id],
-                super::ProjectOwner::from_row,
-            )
-            .optional()?;
-        match owner {
-            Some(owner) => Ok(Accountable {
-                person: AuditPerson::from_owner(&owner),
-                source: AccountableSource::Owner,
-            }),
-            None => Ok(Accountable {
-                person: AuditPerson::default(),
-                source: AccountableSource::NotKnown,
-            }),
+        if let Some(project_id) = &self.project_id {
+            let owner: Option<super::ProjectOwner> = tx
+                .query_row(
+                    &format!("{} WHERE project_id = ?1", super::owners::OWNER_SELECT),
+                    [project_id],
+                    super::ProjectOwner::from_row,
+                )
+                .optional()?;
+            if let Some(owner) = owner {
+                return Ok(Accountable::owner(&owner));
+            }
+        }
+        match &self.declared {
+            Some(person) => Ok(Accountable::declared(person.clone())),
+            None => Ok(Accountable::not_known()),
         }
     }
 }

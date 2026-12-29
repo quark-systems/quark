@@ -150,6 +150,18 @@ pub fn accountable_for<'a>(
     AccountableInput::NotKnown
 }
 
+/// The same accountable person, in the audit log's shape. Audit
+/// entries use [`accountable_for`] too, so a Project, a task and an
+/// audit entry name the same person for the same act.
+pub(crate) fn accountable_audit(input: &AccountableInput) -> super::audit::Accountable {
+    match input {
+        AccountableInput::Asked(p) => super::audit::Accountable::asked((*p).clone()),
+        AccountableInput::Owner(o) => super::audit::Accountable::owner(o),
+        AccountableInput::Declared(p) => super::audit::Accountable::declared((*p).clone()),
+        AccountableInput::NotKnown => super::audit::Accountable::not_known(),
+    }
+}
+
 const START_COLUMNS: &str = "started_by_kind, started_by_ref, started_by_issuer, \
     started_by_subject, started_by_name, started_by_proof, started_by_id, \
     accountable_source, accountable_issuer, accountable_subject, accountable_name, \

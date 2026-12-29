@@ -191,7 +191,7 @@ pub async fn put_key(
     Json(input): Json<SetClassifierKey>,
 ) -> Result<Json<ClassifierKeyStatus>, ApiError> {
     ensure_secrets(&rt)?;
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     let (service, binding, value) = checked(input)?;
     let credentials = state.accounts.credentials();
     let action = match status(&state, &service).await {
@@ -242,7 +242,7 @@ pub async fn delete_key(
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Result<StatusCode, ApiError> {
     ensure_secrets(&rt)?;
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     let service = checked_service(q.get("service").map_or("quark/classifier", String::as_str))?;
     let saved = status(&state, &service).await.map(|s| s.saved);
     // The action follows from the deletion's own result, not from the

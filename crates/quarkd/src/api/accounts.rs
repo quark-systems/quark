@@ -278,7 +278,7 @@ pub async fn create(
         ensure_secrets(&rt)?;
     }
     let had_token = input.token.as_deref().is_some_and(|t| !t.trim().is_empty());
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     let mut account = state.accounts.create(input).await?;
     // On a Quark Cluster the sign-in is the caller's own: only their
     // Projects' work runs under it.
@@ -358,7 +358,7 @@ pub async fn delete(
     access: Option<Extension<crate::pairing::Access>>,
 ) -> Result<StatusCode, ApiError> {
     ensure_may_change(&state, claims.as_deref(), &id).await?;
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     let (_, plan, _) = gather(&state, &id, AccountChangeAction::Remove).await?;
     account_change::check(&plan, &BTreeMap::new())
         .map_err(|e| ApiError::new(StatusCode::CONFLICT, "needs_disposition", e))?;
@@ -421,7 +421,7 @@ pub async fn set_key(
 ) -> Result<Json<Account>, ApiError> {
     ensure_may_change(&state, claims.as_deref(), &id).await?;
     ensure_secrets(&rt)?;
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     let harness = state.accounts.get(&id).await?.harness;
     ensure_allowed(&harness, crate::agent_policies::Way::ApiKey)?;
     ensure_kept_here(&harness)?;
@@ -478,7 +478,7 @@ pub async fn clear_key(
 ) -> Result<Json<Account>, ApiError> {
     ensure_may_change(&state, claims.as_deref(), &id).await?;
     ensure_secrets(&rt)?;
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     // Presence from the secret store itself, not the marker:
     // `clear_default_key` clears the marker before deleting, so a
     // retry after a failed deletion must still see the key is there.
@@ -540,7 +540,7 @@ pub async fn set_host_token(
 ) -> Result<Json<Account>, ApiError> {
     ensure_may_change(&state, claims.as_deref(), &id).await?;
     ensure_secrets(&rt)?;
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     let harness = state.accounts.get(&id).await?.harness;
     ensure_allowed(&harness, crate::agent_policies::Way::Subscription)?;
     ensure_kept_here(&harness)?;
@@ -586,7 +586,7 @@ pub async fn clear_host_token(
 ) -> Result<Json<Account>, ApiError> {
     ensure_may_change(&state, claims.as_deref(), &id).await?;
     ensure_secrets(&rt)?;
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     let kept = state.accounts.credentials().kept(
         crate::credentials::ACCOUNT,
         &id,
@@ -782,7 +782,7 @@ pub async fn remove(
     Json(input): Json<ApplyAccountChange>,
 ) -> Result<Json<AccountChangeOutcome>, ApiError> {
     ensure_may_change(&state, claims.as_deref(), &id).await?;
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     let before = account_secrets_kept(&state, &id).await;
     let changed = settle(
         &state,
