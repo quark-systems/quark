@@ -521,6 +521,38 @@ func TestFrontDoorSendsOtherPathsToQuarkCloud(t *testing.T) {
 	}
 }
 
+// The well-known sign-in answer is Quark Cloud's, not the gateway's: it
+// goes to the upstream with the path unchanged and comes back unchanged.
+func TestWellKnownQuarkCloudPassesThroughUnchanged(t *testing.T) {
+	const body = `{"schema":1,"sign_in":{"start_parameters":["redirect_port","redirect_uri"],"code_challenge_methods":["S256"]}}`
+	var gotPath string
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(cloud.Close)
+	g := newGateway("X-Forwarded-Email", newMemRegistry(nil), &fakeProv{}, 8080, &routerDialer{})
+	c := newClusters(g, http.DefaultTransport, "svc-token", testCloud, cloud.URL, &memClusterKeys{keys: map[string][]byte{}, seen: map[string]bool{"dp_abc": true}, marked: map[string]bool{}, tomb: map[string]bool{}}, &recPusher{})
+	r := httptest.NewRequest("GET", "/.well-known/quark-cloud.json", nil)
+	w := httptest.NewRecorder()
+	c.ServeHTTP(w, r)
+	if gotPath != "/.well-known/quark-cloud.json" {
+		t.Fatalf("upstream path: %q", gotPath)
+	}
+	if w.Code != http.StatusOK || w.Body.String() != body {
+		t.Fatalf("well-known answer: %d %q", w.Code, w.Body.String())
+	}
+	if got := w.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type: %q", got)
+	}
+	if got := w.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control: %q", got)
+	}
+}
+
 func TestClusterAsleepStaysAsleepForAnOpenTab(t *testing.T) {
 	f := newClusterFixture(t, 200)
 	wk := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)

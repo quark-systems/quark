@@ -60,6 +60,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/console/", get(crate::web::console))
         .route("/console/{*path}", get(crate::web::console))
         .route("/.well-known/jwks.json", get(jwks))
+        .route("/.well-known/quark-cloud.json", get(quark_cloud))
         // Sign-in (anyone).
         .route("/v1/auth/{provider}/start", get(auth_start))
         .route("/v1/auth/{provider}/callback", get(auth_callback))
@@ -414,8 +415,34 @@ async fn jwks(State(app): St) -> Json<Jwks> {
     Json(Jwks::of(&[app.issuer.key()]))
 }
 
+/// What sign-in this installation takes, for a client to ask before it
+/// signs in. Fixed content: no database access and no installation-specific
+/// data — not its version, organisations or configuration — and the same
+/// answer whether sign-in is configured or not. Fields may be added under
+/// schema 1 and readers ignore what they don't know; a change that breaks
+/// readers gets a new number.
+async fn quark_cloud() -> Response {
+    let mut r = Response::new(axum::body::Body::from(
+        r#"{"schema":1,"sign_in":{"start_parameters":["redirect_port","redirect_uri"],"code_challenge_methods":["S256"]}}"#,
+    ));
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    r
+}
+
 // ---- sign-in ----------------------------------------------------------------
 
+/// The start route's query. Whoever adds or removes a way to return, or a
+/// challenge method, changes the list in `quark_cloud()` too; the test
+/// proves that everything listed works, not that everything that works
+/// is listed.
 #[derive(Deserialize)]
 struct StartQuery {
     #[serde(default)]

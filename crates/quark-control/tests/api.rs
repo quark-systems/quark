@@ -928,6 +928,148 @@ async fn sign_in_refuses_network_redirects_and_plain_challenges() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
+/// A raw GET, keeping the headers and the exact body: `call` keeps only
+/// the location.
+async fn raw_get(r: &axum::Router, path: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let res = r
+        .clone()
+        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, bytes.to_vec())
+}
+
+const QUARK_CLOUD_JSON: &str = r#"{"schema":1,"sign_in":{"start_parameters":["redirect_port","redirect_uri"],"code_challenge_methods":["S256"]}}"#;
+
+/// The well-known answer says what sign-in takes, and the start route
+/// takes what it lists: every listed start parameter with a valid value
+/// redirects, every listed challenge method redirects, and a method
+/// outside the list is refused.
+#[tokio::test]
+async fn well_known_quark_cloud_matches_the_start_route() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let (s, h, body) = raw_get(&r, "/.well-known/quark-cloud.json").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        h.get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    assert_eq!(
+        h.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(h.get("access-control-allow-origin"), None);
+    assert_eq!(String::from_utf8(body).unwrap(), QUARK_CLOUD_JSON);
+
+    let listed: Value = serde_json::from_str(QUARK_CLOUD_JSON).unwrap();
+    let params: Vec<&str> = listed["sign_in"]["start_parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(!params.is_empty());
+    let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    for param in &params {
+        let q = match *param {
+            "redirect_port" => "redirect_port=4545".to_string(),
+            "redirect_uri" => "redirect_uri=quark%3A%2F%2Fcb".to_string(),
+            other => panic!("listed start parameter the test does not know: {other}"),
+        };
+        let (s, _, _) = call(
+            &r,
+            "GET",
+            &format!("/v1/auth/github/start?{q}&code_challenge={challenge}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::SEE_OTHER, "listed start parameter {param}");
+    }
+    let methods: Vec<&str> = listed["sign_in"]["code_challenge_methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(!methods.is_empty());
+    for method in &methods {
+        let (s, _, _) = call(
+            &r,
+            "GET",
+            &format!(
+                "/v1/auth/github/start?redirect_port=4545&code_challenge={challenge}&code_challenge_method={method}"
+            ),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::SEE_OTHER, "listed challenge method {method}");
+    }
+    let outside = if methods.contains(&"plain") {
+        "S512"
+    } else {
+        "plain"
+    };
+    let (s, _, _) = call(
+        &r,
+        "GET",
+        &format!(
+            "/v1/auth/github/start?redirect_port=4545&code_challenge={challenge}&code_challenge_method={outside}"
+        ),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::BAD_REQUEST,
+        "challenge method {outside} outside the list"
+    );
+}
+
+/// The well-known answer is the same while no identity provider is
+/// configured: it needs no sign-in and reads no configuration.
+#[tokio::test]
+async fn well_known_quark_cloud_needs_no_identity_provider() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let app = quark_control::router(Arc::new(App {
+        github: Arc::new(quark_control::github::NotConfigured),
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(quark_control::idp::NotConfigured("github")),
+        clusters: None,
+        sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
+        sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
+    }));
+    let (s, h, body) = raw_get(&app, "/.well-known/quark-cloud.json").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        h.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(String::from_utf8(body).unwrap(), QUARK_CLOUD_JSON);
+}
+
 /// What `quark-control bootstrap` does: an admin who has never signed in,
 /// their org and a pending data plane, then a fresh code for it until it
 /// registers.
