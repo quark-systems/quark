@@ -77,6 +77,36 @@ final class NotificationTests: XCTestCase {
     }
 }
 
+@MainActor
+final class LockedStartTests: XCTestCase {
+    func testAStartOnALockedPhoneKeepsItsConnections() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let list = dir.appending(path: "homes.json"), saved = Data(#"{"homes":[{"control":"https://workshop.example"}]}"#.utf8)
+        try saved.write(to: list)
+        // Stands in for the lock: there, but it can't be read.
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: list.path)
+        let model = AppModel(files: Files(dir: dir))
+        XCTAssertFalse(model.isLoaded)
+        // Nothing is written over it either.
+        model.forget([])
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: list.path)
+        XCTAssertEqual(try Data(contentsOf: list), saved)
+
+        model.load()
+        XCTAssertTrue(model.isLoaded)
+        XCTAssertEqual(model.homes.map(\.host), ["workshop.example"])
+        XCTAssertEqual(model.live?.home.id, "daemon:https://workshop.example")
+    }
+
+    func testAFirstStartHasNone() {
+        let model = AppModel(files: Files(dir: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)))
+        XCTAssertTrue(model.isLoaded)
+        XCTAssertTrue(model.homes.isEmpty)
+    }
+}
+
 final class WidgetLinkTests: XCTestCase {
     func testAWidgetOpensWhatItShows() throws {
         let row = Glance.Row(id: "prj_1", name: "Orchard", tone: .idle, line: nil, lastActive: nil, attention: 0)

@@ -36,8 +36,13 @@ struct Home: Codable, Equatable, Identifiable {
 struct Files {
     var dir: URL = ConnectionStore.defaultDir()
 
-    func read<T: Decodable>(_ type: T.Type, _ name: String) -> T? {
-        guard let data = try? Data(contentsOf: dir.appending(path: name)) else { return nil }
+    func read<T: Decodable>(_ type: T.Type, _ name: String) -> T? { (try? load(type, name)) ?? nil }
+
+    /// Nil when there is nothing to read. Throws when there is but it can't be read now, as
+    /// while the phone is locked.
+    func load<T: Decodable>(_ type: T.Type, _ name: String) throws -> T? {
+        let data: Data
+        do { data = try Data(contentsOf: dir.appending(path: name)) } catch CocoaError.fileReadNoSuchFile { return nil }
         return try? JSONDecoder().decode(type, from: data)
     }
 
