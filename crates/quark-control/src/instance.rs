@@ -30,6 +30,17 @@ pub const WARN_AT: f64 = 80.0;
 /// Memory or disk at or over this is an alarm.
 pub const CRIT_AT: f64 = 90.0;
 
+/// A `deleting` runtime alarms once it has been deleting this long and
+/// at least [`DELETING_ALARM_MIN_ATTEMPTS`] tries have failed. Busy
+/// answers do not count as failed tries, so the longer rule below
+/// catches a gateway that only ever answers "busy".
+pub const DELETING_ALARM_AFTER: Duration = Duration::from_secs(60 * 60);
+pub const DELETING_ALARM_MIN_ATTEMPTS: i32 = 5;
+/// A `deleting` runtime alarms after this long however few tries have
+/// failed, including none: a gateway that keeps answering "busy" is
+/// not counted as a failed try.
+pub const DELETING_ALARM_AFTER_BUSY: Duration = Duration::from_secs(6 * 60 * 60);
+
 /// One alarm, as the console's AlarmRow shows it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Alarm {
@@ -314,6 +325,27 @@ pub fn alarms(seen: &Seen) -> Vec<Alarm> {
             told: Some("owner".into()),
             ..blank()
         };
+        if r.status == "deleting" {
+            // No other alarm applies to a `deleting` runtime.
+            if let Some(since) = r.deleting_since {
+                let elapsed = now - since;
+                if (elapsed >= DELETING_ALARM_AFTER
+                    && r.delete_attempts >= DELETING_ALARM_MIN_ATTEMPTS)
+                    || elapsed >= DELETING_ALARM_AFTER_BUSY
+                {
+                    out.push(Alarm {
+                        id: format!("runtime-deleting:{}", r.id),
+                        state: "needs".into(),
+                        title: "A runtime can't be deleted".into(),
+                        note: deleting_alarm_note(r.delete_attempts),
+                        since: Some(rfc(since)),
+                        told: None,
+                        ..base()
+                    });
+                }
+            }
+            continue;
+        }
         if r.status == "pending" && now - r.created_at > deadline("runtime-pending") {
             out.push(plain(
                 "runtime-pending",
@@ -383,6 +415,20 @@ pub fn alarms(seen: &Seen) -> Vec<Alarm> {
         }
     }
     out
+}
+
+/// The deleting alarm's note, in one place: with failed tries the
+/// count is named, without any the gateway has only been busy. Never
+/// carries a gateway reason, address or error text.
+fn deleting_alarm_note(attempts: i32) -> String {
+    if attempts >= 1 {
+        format!(
+            "Quark has tried {attempts} {} and keeps trying. Check the gateway in the cluster. If that Quark Cluster is gone for good, you can remove the runtime from Quark Cloud.",
+            if attempts == 1 { "time" } else { "times" }
+        )
+    } else {
+        "The Quark Cluster has been busy with it since then, and Quark keeps asking. Check the gateway in the cluster.".into()
+    }
 }
 
 fn blank() -> Alarm {
@@ -698,6 +744,7 @@ async fn gather(app: &App) -> ApiResult<Value> {
                         "id": r.id, "status": r.status,
                         "delete_attempts": r.delete_attempts,
                         "last_delete_attempt_at": r.last_delete_attempt_at.map(rfc),
+                        "deleting_since": r.deleting_since.map(rfc),
                         "state": c.state, "owner": r.owner,
                         "version": r.version, "last_seen": r.last_seen.map(rfc),
                         "wake_error": c.wake_error, "wake_error_since": c.wake_error_since,
@@ -921,6 +968,7 @@ mod tests {
             status: status.into(),
             delete_attempts: 0,
             last_delete_attempt_at: None,
+            deleting_since: None,
             version: None,
             last_seen: Some(at("2026-12-18T09:59:00Z")),
             created_at: at("2026-12-18T08:00:00Z"),
@@ -975,6 +1023,87 @@ mod tests {
             disk: Some(20.0),
         }];
         assert_eq!(alarms(&s), vec![]);
+    }
+
+    fn deleting(id: &str, since: &str, attempts: i32) -> InstanceRuntime {
+        let mut r = runtime(id, "deleting");
+        r.deleting_since = Some(at(since));
+        r.delete_attempts = attempts;
+        r
+    }
+
+    fn deleting_alarms(s: &Seen) -> Vec<Alarm> {
+        alarms(s)
+            .into_iter()
+            .filter(|a| a.id.starts_with("runtime-deleting:"))
+            .collect()
+    }
+
+    #[test]
+    fn deleting_alarm_below_and_at_the_try_limit() {
+        // Just below 1 hour, even with 5 tries: nothing.
+        let mut s = base();
+        s.runtimes = vec![deleting("dp_1", "2026-12-18T09:00:01Z", 5)];
+        assert!(deleting_alarms(&s).is_empty());
+        // At 1 hour but only 4 tries: nothing.
+        s.runtimes = vec![deleting("dp_1", "2026-12-18T09:00:00Z", 4)];
+        assert!(deleting_alarms(&s).is_empty());
+        // At 1 hour with 5 tries: the alarm, since deleting_since.
+        s.runtimes = vec![deleting("dp_1", "2026-12-18T09:00:00Z", 5)];
+        let a = &deleting_alarms(&s)[0];
+        assert_eq!(a.id, "runtime-deleting:dp_1");
+        assert_eq!(a.state, "needs");
+        assert_eq!(a.title, "A runtime can't be deleted");
+        assert_eq!(a.since.as_deref(), Some("2026-12-18T09:00:00Z"));
+        assert_eq!(a.org.as_deref(), Some("org_1"));
+        assert_eq!(a.runtime.as_deref(), Some("dp_1"));
+        assert_eq!(a.place, "Acme · Dana Ruiz's runtime");
+        assert_eq!(a.told, None);
+        assert_eq!(
+            a.note,
+            "Quark has tried 5 times and keeps trying. Check the gateway in the cluster. If that Quark Cluster is gone for good, you can remove the runtime from Quark Cloud."
+        );
+    }
+
+    #[test]
+    fn deleting_alarm_many_tries_within_minutes_raises_nothing() {
+        let mut s = base();
+        s.runtimes = vec![deleting("dp_1", "2026-12-18T09:59:00Z", 9)];
+        assert!(alarms(&s).is_empty());
+    }
+
+    #[test]
+    fn deleting_alarm_after_six_hours_without_failed_tries() {
+        let mut s = base();
+        // Just below 6 hours, busy only: nothing.
+        s.runtimes = vec![deleting("dp_1", "2026-12-18T04:00:01Z", 0)];
+        assert!(deleting_alarms(&s).is_empty());
+        // At 6 hours, still no failed try: the busy note.
+        s.runtimes = vec![deleting("dp_1", "2026-12-18T04:00:00Z", 0)];
+        let a = &deleting_alarms(&s)[0];
+        assert_eq!(a.state, "needs");
+        assert_eq!(
+            a.note,
+            "The Quark Cluster has been busy with it since then, and Quark keeps asking. Check the gateway in the cluster."
+        );
+        // The singular (one try can only alarm via the six-hour rule),
+        // and no other alarm for the same runtime.
+        s.runtimes = vec![deleting("dp_1", "2026-12-18T04:00:00Z", 1)];
+        s.now = Some(at("2026-12-18T10:00:00Z"));
+        let all = alarms(&s);
+        assert_eq!(all.len(), 1);
+        assert!(all[0]
+            .note
+            .contains("Quark has tried 1 time and keeps trying."));
+    }
+
+    #[test]
+    fn deleting_alarm_needs_a_known_start() {
+        let mut s = base();
+        let mut r = runtime("dp_1", "deleting");
+        r.delete_attempts = 9;
+        s.runtimes = vec![r];
+        assert!(alarms(&s).is_empty());
     }
 
     #[test]
