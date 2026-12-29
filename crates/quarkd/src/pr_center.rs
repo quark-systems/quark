@@ -2290,6 +2290,35 @@ impl PrCenter {
                 found.unknown = true;
             }
         }
+        // An open question (a form, a permission, a worker question)
+        // holds the merge: the worker is waiting on the coordinator,
+        // and merging now could land work the answer would change.
+        match self.engine.open_decisions(&ws, &task).await {
+            Ok(open) if !open.is_empty() => {
+                // A worker may finish with its question open, so an
+                // open decision can outlive the worker: hold only
+                // while a worker can answer it.
+                match self.engine.worker_can_answer(&ws, &task).await {
+                    Ok(true) => found.blocking.push(format!(
+                        "an open question is waiting for an answer: {}",
+                        open.join(", ")
+                    )),
+                    Ok(false) => found.unanswerable.push(format!(
+                        "an open question is waiting for an answer: {}",
+                        open.join(", ")
+                    )),
+                    Err(e) => {
+                        tracing::debug!(pr = %pr.url, error = %e, "worker liveness not read");
+                        found.unknown = true;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!(pr = %pr.url, error = %e, "open decisions not read");
+                found.unknown = true;
+            }
+        }
         // A `working` report after the worker's `done` started a new
         // round (a review comment) and marked the message that started
         // it as answered, but the round is not finished: merging now
@@ -2455,7 +2484,13 @@ fn is_last_try(kind: MergeWaitKind) -> bool {
 /// own sentence, which `merge_holds` puts in `blocking`.
 fn hold_wait(found: &MergeHolds) -> (MergeWaitKind, String) {
     let first = found.blocking.first().map(String::as_str).unwrap_or("");
-    if first.starts_with("the worker reported working after its last done") {
+    if first.starts_with("an open question is waiting for an answer") {
+        (
+            MergeWaitKind::UnansweredMessage,
+            "A question from the worker is still open. It merges once the question is answered or closed, or you can merge by hand."
+                .to_string(),
+        )
+    } else if first.starts_with("the worker reported working after its last done") {
         (
             MergeWaitKind::UnansweredMessage,
             "The worker started a new round after its last done and has not reported done yet. It merges once the worker reports done, or you can merge by hand."
@@ -3217,6 +3252,17 @@ mod tests {
             submitted_at: None,
             commit: Some(commit.into()),
         }
+    }
+
+    #[test]
+    fn an_open_question_holds_the_merge() {
+        let mut found = MergeHolds::default();
+        found
+            .blocking
+            .push("an open question is waiting for an answer: form:frm_1".to_string());
+        let (kind, wait) = hold_wait(&found);
+        assert_eq!(kind, MergeWaitKind::UnansweredMessage);
+        assert!(wait.contains("still open"), "{wait}");
     }
 
     #[test]

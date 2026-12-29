@@ -35,7 +35,19 @@ pub fn hook_message(
 ) -> Result<WorkerMessage> {
     // A harness permission request (OpenCode's plugin) carries the
     // request itself, not a signal: the body is the message.
-    if matches!(event, "permission_asked" | "permission_replied") {
+    // Every event name the OpenCode plugin posts, with the body as
+    // the message. A name missing here answers 4xx and the plugin
+    // counts the post as delivered, so a refusal would never reach
+    // the coordinator.
+    if matches!(
+        event,
+        "permission_asked"
+            | "permission_replied"
+            | "form_asked"
+            | "form_replied"
+            | "form_cancelled"
+            | "form_reply_failed"
+    ) {
         return serde_json::from_value(body.clone())
             .map_err(|e| CoreError::Invalid(format!("hook {event} body: {e}")));
     }

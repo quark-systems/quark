@@ -349,6 +349,10 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
              `artifact`, `done`, from the MCP server `quark`), report with them and leave the \
              status file below alone. Without them, use the file.\n",
         );
+        out.push_str(
+            "\nAsk questions with `ask`, not the harness's question tool: only `ask` reaches \
+             the coordinator.\n",
+        );
     }
     out.push_str(
         "\nIf you start subagents, tell each one in its prompt not to use Quark's tools or \

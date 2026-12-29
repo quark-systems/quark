@@ -90,7 +90,11 @@ pub fn message_transitions(
         | WorkerMessage::Review { .. }
         | WorkerMessage::Signal { .. }
         | WorkerMessage::PermissionAsked { .. }
-        | WorkerMessage::PermissionReplied { .. } => {}
+        | WorkerMessage::PermissionReplied { .. }
+        | WorkerMessage::FormAsked { .. }
+        | WorkerMessage::FormReplied { .. }
+        | WorkerMessage::FormCancelled { .. }
+        | WorkerMessage::FormReplyFailed { .. } => {}
     }
     events
 }

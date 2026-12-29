@@ -79,7 +79,18 @@ async fn fake_provider() -> u16 {
                     .into_iter()
                     .flatten()
                     .any(|m| m.get("role").and_then(|r| r.as_str()) == Some("tool"));
-                let (first, second) = if has_tool_result {
+                // A denied question tool leaves no tool result: carry on
+                // once the denial shows in the history instead.
+                let denied = req
+                    .get("messages")
+                    .and_then(|m| m.as_array())
+                    .into_iter()
+                    .flatten()
+                    .any(|m| {
+                        m.to_string().contains("Permission denied")
+                            || m.to_string().contains("Asked 0 questions")
+                    });
+                let (first, second) = if has_tool_result || denied {
                     (
                         chunk(serde_json::json!({"content": "done"}), Some("stop")),
                         None,
@@ -90,6 +101,19 @@ async fn fake_provider() -> u16 {
                         tool(
                             "shell",
                             serde_json::json!({"command": "sleep 20", "timeout": 3000, "description": "sleep bg"}),
+                        ),
+                        Some(chunk(serde_json::json!({}), Some("tool_calls"))),
+                    )
+                } else if last_user.contains("askme") {
+                    (
+                        tool(
+                            "question",
+                            serde_json::json!({"questions": [{
+                                "header": "Pick",
+                                "question": "Pick one?",
+                                "options": [{"label": "A", "value": "a", "description": "choice A"}],
+                                "multiple": false
+                            }]}),
                         ),
                         Some(chunk(serde_json::json!({}), Some("tool_calls"))),
                     )
@@ -388,4 +412,174 @@ async fn opencode_job_rows_for_background_foreground_and_subagent_commands() {
     );
     // `child` is dropped here (and on any earlier panic), killing
     // the server.
+}
+
+#[tokio::test]
+#[ignore = "needs opencode 2.6.7 on PATH; uses only a temporary home"]
+async fn worker_config_denies_the_question_tool() {
+    let port = fake_provider().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cfg_dir = home.join(".config/opencode");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("opencode.json"),
+        format!(
+            r#"{{"providers":{{"fake":{{"name":"Fake","package":"@ai-sdk/openai-compatible","settings":{{"baseURL":"http://127.0.0.1:{port}/v1","apiKey":"test"}},"models":{{"test":{{"name":"test","limit":{{"context":100000,"output":1000}}}}}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let dir = tmp.path().join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut env = env_for(&home);
+    // Quark's own worker config, from `wire`, not a hand-written one.
+    let reg = quark_harness::ManifestRegistry::builtin();
+    let m = reg.get("opencode").unwrap();
+    let wiring = quark_harness::opencode::wire(
+        m,
+        &dir.join("tools"),
+        &Default::default(),
+        &Default::default(),
+        false,
+    )
+    .unwrap()
+    .unwrap();
+    for (k, v) in &wiring.env {
+        env.insert(k.clone(), v.clone());
+    }
+    let out = tokio::process::Command::new("timeout")
+        .args(["30s", "opencode", "run", "--model", "fake/test", "askme"])
+        .current_dir(&dir)
+        .env_clear()
+        .envs(&env)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "opencode run failed: {} stdout: {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The refusal itself, not just a later "done": the question tool
+    // was denied (hidden from the model) before it could open a form.
+    assert!(
+        text.contains("No tool named \"question\"")
+            || text.contains("Asked") && text.contains("failed"),
+        "no refusal of the question tool: {text}"
+    );
+    assert!(text.contains("done"), "turn did not carry on: {text}");
+}
+
+#[tokio::test]
+#[ignore = "needs opencode 2.6.7 on PATH; uses only a temporary home"]
+async fn without_the_deny_the_question_tool_opens_a_form() {
+    // Control: the same run with Quark's config minus the question
+    // deny opens a form and waits, so the deny above is what
+    // refuses it (opencode run alone does not refuse questions).
+    let port = fake_provider().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cfg_dir = home.join(".config/opencode");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("opencode.json"),
+        format!(
+            r#"{{"providers":{{"fake":{{"name":"Fake","package":"@ai-sdk/openai-compatible","settings":{{"baseURL":"http://127.0.0.1:{port}/v1","apiKey":"test"}},"models":{{"test":{{"name":"test","limit":{{"context":100000,"output":1000}}}}}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let dir = tmp.path().join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let env = env_for(&home);
+    // `opencode run` refuses questions on its own, so the control
+    // runs a server: the form opens and stays pending.
+    let serve_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = ChildGuard(
+        std::process::Command::new("opencode")
+            .args([
+                "serve",
+                "--port",
+                &serve_port.to_string(),
+                "--hostname",
+                "127.0.0.1",
+            ])
+            .env_clear()
+            .envs(&env)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let password = {
+        use std::io::BufRead;
+        let mut stdout = child.0.stdout.take().unwrap();
+        let mut lines = std::io::BufReader::new(&mut stdout).lines();
+        loop {
+            if let Some(pw) = lines
+                .next()
+                .unwrap()
+                .unwrap()
+                .split("server password ")
+                .nth(1)
+            {
+                break pw.split_whitespace().next().unwrap().to_string();
+            }
+        }
+    };
+    api(
+        &env,
+        serve_port,
+        &password,
+        &[
+            "session.create",
+            "--data",
+            &format!(
+                r#"{{"id":"ses_ctl","title":"ctl","model":{{"providerID":"fake","id":"test"}},"location":{{"directory":"{}"}}}}"#,
+                dir.display()
+            ),
+        ],
+    );
+    api(
+        &env,
+        serve_port,
+        &password,
+        &[
+            "session.prompt",
+            "--param",
+            "sessionID=ses_ctl",
+            "--data",
+            r#"{"id":"msg_ctl","text":"askme","delivery":"queue"}"#,
+        ],
+    );
+    wait_until("a pending form", {
+        let env = env.clone();
+        move || {
+            let out = std::process::Command::new("opencode")
+                .args([
+                    "api",
+                    "--server",
+                    &format!("http://127.0.0.1:{serve_port}"),
+                    "session.form.list",
+                    "--param",
+                    "sessionID=ses_ctl",
+                ])
+                .env_clear()
+                .envs(&env)
+                .env("OPENCODE_PASSWORD", &password)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).contains("\"id\":\"frm_")
+        }
+    })
+    .await;
 }

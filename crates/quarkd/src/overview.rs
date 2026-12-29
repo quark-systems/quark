@@ -59,6 +59,10 @@ struct TaskFold {
     model: Option<String>,
     open: BTreeSet<String>,
     pull_request: Option<String>,
+    /// The verb before the first of a run of open decisions, so a
+    /// `DecisionCancelled` can restore an ended or in-review task
+    /// instead of flipping it back to working.
+    underlying: Option<String>,
 }
 
 struct Entry {
@@ -218,6 +222,7 @@ impl TaskFold {
             model: None,
             open: BTreeSet::new(),
             pull_request: None,
+            underlying: None,
         }
     }
 
@@ -233,7 +238,11 @@ impl TaskFold {
             | WorkerMessage::Review { .. }
             | WorkerMessage::Signal { .. }
             | WorkerMessage::PermissionAsked { .. }
-            | WorkerMessage::PermissionReplied { .. } => return,
+            | WorkerMessage::PermissionReplied { .. }
+            | WorkerMessage::FormAsked { .. }
+            | WorkerMessage::FormReplied { .. }
+            | WorkerMessage::FormCancelled { .. }
+            | WorkerMessage::FormReplyFailed { .. } => return,
         };
         if !note.is_empty() {
             self.note = clip(note);
@@ -241,6 +250,16 @@ impl TaskFold {
     }
 
     fn transition(&mut self, ev: &TaskEvent, at: OffsetDateTime) -> What {
+        if !matches!(
+            ev,
+            TaskEvent::DecisionNeeded { .. }
+                | TaskEvent::DecisionAnswered { .. }
+                | TaskEvent::DecisionCancelled { .. }
+                | TaskEvent::PullRequest { .. }
+                | TaskEvent::PullRequestRemoved { .. }
+        ) {
+            self.underlying = None;
+        }
         let (mut opened, mut closed) = (false, false);
         let mut url = None;
         let (verb, note): (&str, Option<&str>) = match ev {
@@ -274,11 +293,56 @@ impl TaskFold {
             TaskEvent::Queued { title } => ("queued", Some(title)),
             TaskEvent::Started { .. } | TaskEvent::Resumed => ("working", None),
             TaskEvent::DecisionNeeded { key, question } => {
+                if self.open.is_empty() && self.underlying.is_none() {
+                    self.underlying = Some(self.verb.clone());
+                }
                 opened = self.open.insert(key.clone());
                 ("needs-decision", Some(question))
             }
             TaskEvent::DecisionAnswered { key } => {
                 closed = self.open.remove(key);
+                if self.open.is_empty() {
+                    self.underlying = None;
+                }
+                ("resolved", None)
+            }
+            TaskEvent::DecisionCancelled { key } => {
+                closed = self.open.remove(key);
+                // A closed question is not the task ending: like an
+                // answered one, it resolves. But `cancel` and `fail`
+                // record the task's end first and close its forms
+                // afterwards (`stop` -> `close_forms`), and a form in
+                // review closes over a `done` verb: restore the verb
+                // from before the decisions opened, or the task
+                // would flip back to working.
+                if self.open.is_empty() {
+                    // The ending event may already have set the verb
+                    // (`cancel` before `stop` closes its forms), or the
+                    // verb from before the decisions opened may be the
+                    // ended or in-review one.
+                    let keep = if matches!(
+                        self.verb.as_str(),
+                        "done" | "completed" | "failed" | "cancelled"
+                    ) {
+                        Some(self.verb.clone())
+                    } else {
+                        self.underlying.take().filter(|v| {
+                            matches!(v.as_str(), "done" | "completed" | "failed" | "cancelled")
+                        })
+                    };
+                    if let Some(keep) = keep {
+                        self.verb = keep.clone();
+                        self.at = at;
+                        return What::Status {
+                            verb: keep,
+                            note: self.note.clone(),
+                            url: None,
+                            opened: false,
+                            closed,
+                        };
+                    }
+                    self.underlying = None;
+                }
                 ("resolved", None)
             }
             TaskEvent::Blocked { reason } => ("blocked", Some(reason)),
@@ -395,25 +459,28 @@ impl ProjectFold {
                     opened,
                     closed,
                 } => {
-                    let kind = match verb.as_str() {
-                        "done" => {
-                            d.done += 1;
-                            d.pull_requests += u32::from(url.is_some());
-                            DigestKind::Done
+                    // A close over a kept `done`/`failed` verb (a form
+                    // closed after the task ended, or in review) is a
+                    // resolved decision, not a second done or failure.
+                    let kind = if *opened {
+                        d.decisions_opened += 1;
+                        DigestKind::DecisionOpened
+                    } else if *closed {
+                        d.decisions_resolved += 1;
+                        DigestKind::DecisionResolved
+                    } else {
+                        match verb.as_str() {
+                            "done" => {
+                                d.done += 1;
+                                d.pull_requests += u32::from(url.is_some());
+                                DigestKind::Done
+                            }
+                            "failed" => {
+                                d.failed += 1;
+                                DigestKind::Failed
+                            }
+                            _ => continue,
                         }
-                        "failed" => {
-                            d.failed += 1;
-                            DigestKind::Failed
-                        }
-                        _ if *opened => {
-                            d.decisions_opened += 1;
-                            DigestKind::DecisionOpened
-                        }
-                        _ if *closed => {
-                            d.decisions_resolved += 1;
-                            DigestKind::DecisionResolved
-                        }
-                        _ => continue,
                     };
                     (kind, note.clone(), url.clone())
                 }
@@ -623,6 +690,87 @@ mod tests {
         let o = m.overview("p1", None, later);
         assert!(o.live.tasks.iter().all(|t| t.engine_task != "a"));
         assert!(o.digest.is_none());
+    }
+
+    fn cancelled(key: &str) -> TaskEvent {
+        TaskEvent::DecisionCancelled { key: key.into() }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_question_shows_the_task_as_it_was() {
+        // A form cancelled while the task runs: working again.
+        let dir = tempfile::tempdir().unwrap();
+        let log = SqliteEventLog::open(dir.path().join("events.db")).unwrap();
+        add(&log, "p1", "run", started()).await;
+        add(&log, "p1", "run", ask("form:form_1", "pick?")).await;
+        add(&log, "p1", "run", cancelled("form:form_1")).await;
+        // With a second form still open: needs a decision.
+        add(&log, "p1", "two", started()).await;
+        add(&log, "p1", "two", ask("form:a", "a?")).await;
+        add(&log, "p1", "two", ask("form:b", "b?")).await;
+        add(&log, "p1", "two", cancelled("form:a")).await;
+        // In review: shown as before the form.
+        add(&log, "p1", "rev", started()).await;
+        add(
+            &log,
+            "p1",
+            "rev",
+            TaskEvent::InReview {
+                pull_request: Some("https://github.com/o/r/pull/7".into()),
+            },
+        )
+        .await;
+        add(&log, "p1", "rev", ask("form:c", "c?")).await;
+        add(&log, "p1", "rev", cancelled("form:c")).await;
+        // A really cancelled task with an open form: cancelled, and
+        // the form closing afterwards (cancel, then stop) keeps it.
+        add(&log, "p1", "dead", started()).await;
+        add(&log, "p1", "dead", ask("form:d", "d?")).await;
+        add(&log, "p1", "dead", TaskEvent::Cancelled).await;
+        add(&log, "p1", "dead", cancelled("form:d")).await;
+        // Same order for a failure.
+        add(&log, "p1", "bad", started()).await;
+        add(&log, "p1", "bad", ask("form:e", "e?")).await;
+        add(
+            &log,
+            "p1",
+            "bad",
+            TaskEvent::Failed {
+                reason: "boom".into(),
+            },
+        )
+        .await;
+        add(&log, "p1", "bad", cancelled("form:e")).await;
+        let mut m = OverviewModel::new(log);
+        m.catch_up().await.unwrap();
+        let o = m.overview("p1", None, OffsetDateTime::now_utc());
+        let state = |id: &str| {
+            o.live
+                .tasks
+                .iter()
+                .find(|t| t.engine_task == id)
+                .unwrap()
+                .state
+        };
+        assert_eq!(state("run"), PulseState::Working);
+        assert_eq!(state("two"), PulseState::NeedsDecision);
+        assert_eq!(state("rev"), PulseState::Done);
+        assert_eq!(state("dead"), PulseState::Cancelled);
+        assert_eq!(state("bad"), PulseState::Failed);
+        let open = |id: &str| {
+            o.live
+                .tasks
+                .iter()
+                .find(|t| t.engine_task == id)
+                .unwrap()
+                .open_decisions
+                .clone()
+        };
+        assert!(open("run").is_empty());
+        assert_eq!(open("two"), ["form:b".to_string()]);
+        assert!(open("rev").is_empty());
+        assert!(open("dead").is_empty());
+        assert!(open("bad").is_empty());
     }
 
     #[tokio::test]

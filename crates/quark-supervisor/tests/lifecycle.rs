@@ -3193,6 +3193,889 @@ async fn an_opencode_permission_request_is_asked_and_answered_through_the_plugin
 }
 
 #[tokio::test]
+async fn a_harness_form_is_asked_steers_wait_and_the_answer_goes_by_id() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    say(
+        &sup,
+        &g.id,
+        WorkerMessage::FormAsked {
+            form_id: "form_1".into(),
+            session_id: "ses_1".into(),
+            title: "Approve the plan?".into(),
+            fields: vec![quark_core::worker::FormField {
+                key: "q0".into(),
+                title: "Approve?".into(),
+                description: String::new(),
+                field_type: "string".into(),
+                options: vec![
+                    quark_core::worker::FormOption {
+                        value: "a".into(),
+                        label: "Approve".into(),
+                        description: String::new(),
+                    },
+                    quark_core::worker::FormOption {
+                        value: "r".into(),
+                        label: "Reject".into(),
+                        description: String::new(),
+                    },
+                ],
+                required: true,
+                custom: false,
+                min: None,
+                max: None,
+                min_length: None,
+                max_length: None,
+                pattern: None,
+                min_items: None,
+                max_items: None,
+                url: None,
+            }],
+            dropped: vec![],
+            nested: false,
+        },
+    )
+    .await;
+    eventually("the form asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
+    })
+    .await;
+    assert!(sup
+        .task(&p, &t)
+        .unwrap()
+        .0
+        .open_decisions
+        .contains("form:form_1"));
+    // A steer waits, and its result says so.
+    let waited = sup.steer(&p, &t, "carry on").await.unwrap();
+    assert!(waited.contains("waiting on form:form_1"), "{waited}");
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        SteerStatus::Queued
+    );
+    // A choice the form did not offer is refused; the question stays.
+    assert!(sup
+        .answer(&p, &t, "form:form_1", "Maybe", "user")
+        .await
+        .is_err());
+    assert!(sup
+        .answer(&p, &t, "form:form_1", "Approve", "user")
+        .await
+        .is_ok());
+    assert_eq!(
+        sup.recorder()
+            .form_answer(&t, &g.id, "form_1")
+            .map(|(_, v)| v),
+        Some(serde_json::json!({ "q0": "a" }))
+    );
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::NeedsDecision);
+    say(
+        &sup,
+        &g.id,
+        WorkerMessage::FormReplied {
+            form_id: "form_1".into(),
+            session_id: "ses_1".into(),
+            answer: serde_json::json!({ "q0": "a" }),
+        },
+    )
+    .await;
+    eventually("the reply closes it and the steer goes", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::Running && w.steers[0].status() != SteerStatus::Queued
+    })
+    .await;
+    // A cancelled form closes without an answer.
+    say(
+        &sup,
+        &g.id,
+        WorkerMessage::FormAsked {
+            form_id: "form_2".into(),
+            session_id: "ses_1".into(),
+            title: "Again?".into(),
+            fields: vec![],
+            dropped: vec![],
+            nested: false,
+        },
+    )
+    .await;
+    eventually("the second form asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .0
+            .open_decisions
+            .contains("form:form_2")
+    })
+    .await;
+    say(
+        &sup,
+        &g.id,
+        WorkerMessage::FormCancelled {
+            form_id: "form_2".into(),
+            session_id: "ses_1".into(),
+        },
+    )
+    .await;
+    eventually("the cancel closes it", async || {
+        sup.tick().await.unwrap();
+        !sup.task(&p, &t)
+            .unwrap()
+            .0
+            .open_decisions
+            .contains("form:form_2")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn two_forms_from_two_subagent_sessions_are_both_answerable_in_either_order() {
+    for first in ["form_a", "form_b"] {
+        let env = Env::new();
+        let pty = Arc::new(PtySupervisor::new());
+        let sup = env.supervisor(pty.clone()).await;
+        let (p, t) = ids("t1");
+        let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+        eventually("the brief", async || {
+            received(&env, "t1", &g.id)
+                .iter()
+                .any(|l| l == "Fix the parser.")
+        })
+        .await;
+        say(&sup, &g.id, form_asked("form_a", "ses_child", true)).await;
+        say(&sup, &g.id, form_asked("form_b", "ses_grandchild", true)).await;
+        eventually("both forms asked", async || {
+            sup.tick().await.unwrap();
+            let r = &sup.task(&p, &t).unwrap().0;
+            r.state == TaskState::NeedsDecision
+                && r.open_decisions.contains("form:form_a")
+                && r.open_decisions.contains("form:form_b")
+        })
+        .await;
+        // Each question woke the coordinator once: one `Ask` per key.
+        assert_eq!(asks_for(&env, "form:form_a").await, 1);
+        assert_eq!(asks_for(&env, "form:form_b").await, 1);
+        sup.steer(&p, &t, "carry on").await.unwrap();
+        sup.tick().await.unwrap();
+        assert_eq!(
+            sup.task(&p, &t).unwrap().1.steers[0].status(),
+            SteerStatus::Queued
+        );
+        let (first_id, first_session, second_id, second_session) = if first == "form_a" {
+            ("form_a", "ses_child", "form_b", "ses_grandchild")
+        } else {
+            ("form_b", "ses_grandchild", "form_a", "ses_child")
+        };
+        sup.answer(&p, &t, &format!("form:{first_id}"), "Approve", "user")
+            .await
+            .unwrap();
+        say(&sup, &g.id, form_replied(first_id, first_session)).await;
+        eventually("the first reply closes only the first", async || {
+            sup.tick().await.unwrap();
+            let (r, w) = sup.task(&p, &t).unwrap();
+            !r.open_decisions.contains(&format!("form:{first_id}"))
+                && r.open_decisions.contains(&format!("form:{second_id}"))
+                && w.steers[0].status() == SteerStatus::Queued
+        })
+        .await;
+        // Still answerable after the first closed.
+        sup.answer(&p, &t, &format!("form:{second_id}"), "Approve", "user")
+            .await
+            .unwrap();
+        say(&sup, &g.id, form_replied(second_id, second_session)).await;
+        eventually("the last reply delivers the waiting message", async || {
+            sup.tick().await.unwrap();
+            let (r, w) = sup.task(&p, &t).unwrap();
+            r.open_decisions.is_empty()
+                && r.state == TaskState::Running
+                && w.steers[0].status() != SteerStatus::Queued
+                && received(&env, "t1", &g.id).iter().any(|l| l == "carry on")
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn steer_now_cancels_every_open_form_then_sends() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = std::sync::Arc::new(env.supervisor(pty.clone()).await);
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "esc".into();
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    say(&sup, &g.id, form_asked("form_a", "ses_child", true)).await;
+    say(&sup, &g.id, form_asked("form_b", "ses_grandchild", true)).await;
+    eventually("both forms asked", async || {
+        sup.tick().await.unwrap();
+        let r = &sup.task(&p, &t).unwrap().0;
+        r.open_decisions.contains("form:form_a") && r.open_decisions.contains("form:form_b")
+    })
+    .await;
+    let (sp, st) = (p.clone(), t.clone());
+    let sender = sup.clone();
+    let sending = tokio::spawn(async move { sender.steer_now(&sp, &st, "stop and rebase").await });
+    // The plugin would fetch the cancel requests; stand in for it
+    // once both have been asked for.
+    eventually("both cancels asked for", async || {
+        let watcher = sup.clone();
+
+        watcher.tick().await.unwrap();
+        watcher
+            .recorder()
+            .form_cancel_requested(&t, &g.id, "form_a")
+            .is_some()
+            && watcher
+                .recorder()
+                .form_cancel_requested(&t, &g.id, "form_b")
+                .is_some()
+    })
+    .await;
+    // Cancel both, as the plugin would once it fetches the requests.
+    say(
+        &sup,
+        &g.id,
+        WorkerMessage::FormCancelled {
+            form_id: "form_a".into(),
+            session_id: "ses_child".into(),
+        },
+    )
+    .await;
+    say(
+        &sup,
+        &g.id,
+        WorkerMessage::FormCancelled {
+            form_id: "form_b".into(),
+            session_id: "ses_grandchild".into(),
+        },
+    )
+    .await;
+    eventually("both forms closed", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.open_decisions.is_empty()
+    })
+    .await;
+    assert!(sending.await.unwrap().is_ok());
+    eventually("the message arrives", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "stop and rebase")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn steer_now_refuses_when_a_form_does_not_close() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = std::sync::Arc::new(env.supervisor(pty.clone()).await);
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    say(&sup, &g.id, form_asked("form_a", "ses_child", true)).await;
+    say(&sup, &g.id, form_asked("form_b", "ses_grandchild", true)).await;
+    eventually("both forms asked", async || {
+        sup.tick().await.unwrap();
+        let r = &sup.task(&p, &t).unwrap().0;
+        r.open_decisions.contains("form:form_a") && r.open_decisions.contains("form:form_b")
+    })
+    .await;
+    let (sp, st) = (p.clone(), t.clone());
+    let sender = sup.clone();
+    let sending = tokio::spawn(async move { sender.steer_now(&sp, &st, "stop and rebase").await });
+    eventually("both cancels asked for", async || {
+        let watcher = sup.clone();
+
+        watcher.tick().await.unwrap();
+        watcher
+            .recorder()
+            .form_cancel_requested(&t, &g.id, "form_a")
+            .is_some()
+            && watcher
+                .recorder()
+                .form_cancel_requested(&t, &g.id, "form_b")
+                .is_some()
+    })
+    .await;
+    // Only the first closes; form_b stays open for the whole wait.
+    say(
+        &sup,
+        &g.id,
+        WorkerMessage::FormCancelled {
+            form_id: "form_a".into(),
+            session_id: "ses_child".into(),
+        },
+    )
+    .await;
+    eventually("the first form closed", async || {
+        sup.tick().await.unwrap();
+        !sup.task(&p, &t)
+            .unwrap()
+            .0
+            .open_decisions
+            .contains("form:form_a")
+    })
+    .await;
+    let err = sending.await.unwrap().unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("form_b"), "{text}");
+    assert!(!text.contains("form_a"), "{text}");
+    assert!(text.contains("nothing was typed"), "{text}");
+    sup.tick().await.unwrap();
+    assert!(
+        !received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "stop and rebase"),
+        "nothing was typed while a form stayed open"
+    );
+}
+
+#[tokio::test]
+async fn a_form_beside_a_permission_request_waits_for_both() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    say(&sup, &g.id, form_asked("form_1", "ses_child", true)).await;
+    say(&sup, &g.id, asked("per_1", false)).await;
+    eventually("both asked", async || {
+        sup.tick().await.unwrap();
+        let r = &sup.task(&p, &t).unwrap().0;
+        r.open_decisions.contains("form:form_1") && r.open_decisions.contains("opencode-perm-per_1")
+    })
+    .await;
+    assert_eq!(asks_for(&env, "form:form_1").await, 1);
+    assert_eq!(asks_for(&env, "opencode-perm-per_1").await, 1);
+    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        SteerStatus::Queued
+    );
+    // Close the permission first: the form still holds the message.
+    sup.answer(&p, &t, "opencode-perm-per_1", "1", "user")
+        .await
+        .unwrap();
+    say(&sup, &g.id, replied("per_1", "once")).await;
+    eventually("the permission closes, the form stays", async || {
+        sup.tick().await.unwrap();
+        let (r, w) = sup.task(&p, &t).unwrap();
+        !r.open_decisions.contains("opencode-perm-per_1")
+            && r.open_decisions.contains("form:form_1")
+            && w.steers[0].status() == SteerStatus::Queued
+    })
+    .await;
+    sup.answer(&p, &t, "form:form_1", "Approve", "user")
+        .await
+        .unwrap();
+    say(&sup, &g.id, form_replied("form_1", "ses_child")).await;
+    eventually("the form reply delivers", async || {
+        sup.tick().await.unwrap();
+        let (r, w) = sup.task(&p, &t).unwrap();
+        r.open_decisions.is_empty() && w.steers[0].status() != SteerStatus::Queued
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_form_beside_a_worker_ask_waits_for_both() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    say(&sup, &g.id, form_asked("form_1", "ses_main", false)).await;
+    say(
+        &sup,
+        &g.id,
+        WorkerMessage::Ask {
+            key: "k1".into(),
+            question: "which way?".into(),
+        },
+    )
+    .await;
+    eventually("both asked", async || {
+        sup.tick().await.unwrap();
+        let r = &sup.task(&p, &t).unwrap().0;
+        r.open_decisions.contains("form:form_1") && r.open_decisions.contains("k1")
+    })
+    .await;
+    assert_eq!(asks_for(&env, "form:form_1").await, 1);
+    assert_eq!(asks_for(&env, "k1").await, 1);
+    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        SteerStatus::Queued
+    );
+    // Answering the worker's ask moves the state to Running as before,
+    // but the form stays open and the message still waits.
+    sup.answer(&p, &t, "k1", "left", "user").await.unwrap();
+    eventually("the ask closes, the form stays", async || {
+        sup.tick().await.unwrap();
+        let (r, w) = sup.task(&p, &t).unwrap();
+        !r.open_decisions.contains("k1")
+            && r.open_decisions.contains("form:form_1")
+            && w.steers[0].status() == SteerStatus::Queued
+    })
+    .await;
+    sup.answer(&p, &t, "form:form_1", "Approve", "user")
+        .await
+        .unwrap();
+    say(&sup, &g.id, form_replied("form_1", "ses_main")).await;
+    eventually("the form reply delivers", async || {
+        sup.tick().await.unwrap();
+        let (r, w) = sup.task(&p, &t).unwrap();
+        r.open_decisions.is_empty() && w.steers[0].status() != SteerStatus::Queued
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_form_asked_and_closed_in_one_pass_opens_no_decision() {
+    // The reply or cancel is already in the log when the form is
+    // handled, so the synthetic `Ask` lands behind it: it must not
+    // open a decision for a form that is already closed.
+    for closing in ["replied", "cancelled"] {
+        let env = Env::new();
+        let pty = Arc::new(PtySupervisor::new());
+        let sup = env.supervisor(pty.clone()).await;
+        let (p, t) = ids("t1");
+        let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+        eventually("the brief", async || {
+            received(&env, "t1", &g.id)
+                .iter()
+                .any(|l| l == "Fix the parser.")
+        })
+        .await;
+        say(
+            &sup,
+            &g.id,
+            WorkerMessage::FormAsked {
+                form_id: "form_1".into(),
+                session_id: "ses_1".into(),
+                title: "Pick?".into(),
+                fields: vec![form_field("q0", &[("a", "Approve")])],
+                dropped: vec![],
+                nested: false,
+            },
+        )
+        .await;
+        match closing {
+            "replied" => {
+                say(
+                    &sup,
+                    &g.id,
+                    WorkerMessage::FormReplied {
+                        form_id: "form_1".into(),
+                        session_id: "ses_1".into(),
+                        answer: serde_json::json!({ "q0": "a" }),
+                    },
+                )
+                .await;
+            }
+            _ => {
+                say(
+                    &sup,
+                    &g.id,
+                    WorkerMessage::FormCancelled {
+                        form_id: "form_1".into(),
+                        session_id: "ses_1".into(),
+                    },
+                )
+                .await;
+            }
+        }
+        // One pass handles both, then the synthetic `Ask`.
+        sup.tick().await.unwrap();
+        sup.tick().await.unwrap();
+        assert!(
+            !sup.task(&p, &t)
+                .unwrap()
+                .0
+                .open_decisions
+                .contains("form:form_1"),
+            "{closing}: a closed form opened a decision"
+        );
+        assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
+        // A waiting message is delivered, not held for a dead form.
+        sup.steer(&p, &t, "carry on").await.unwrap();
+        eventually("the message is delivered", async || {
+            sup.tick().await.unwrap();
+            received(&env, "t1", &g.id).iter().any(|l| l == "carry on")
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn relaunch_closes_an_open_form_and_delivers_to_the_new_worker() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    say(
+        &sup,
+        &g.id,
+        WorkerMessage::FormAsked {
+            form_id: "form_1".into(),
+            session_id: "ses_1".into(),
+            title: "Pick?".into(),
+            fields: vec![form_field("q0", &[("a", "Approve")])],
+            dropped: vec![],
+            nested: false,
+        },
+    )
+    .await;
+    eventually("the form asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .0
+            .open_decisions
+            .contains("form:form_1")
+    })
+    .await;
+    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        SteerStatus::Queued
+    );
+    let new_g = sup
+        .relaunch(&p, &t, quark_supervisor::Relaunch::default())
+        .await
+        .unwrap();
+    assert_ne!(new_g.id, g.id);
+    // The waiting message reaches the new worker in its brief, and
+    // the steer is marked delivered to this generation.
+    eventually("the new worker gets the message", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &new_g.id)
+            .iter()
+            .any(|l| l == "- carry on")
+            && sup.task(&p, &t).unwrap().1.steers[0].status() != SteerStatus::Queued
+    })
+    .await;
+    assert!(
+        !sup.task(&p, &t)
+            .unwrap()
+            .0
+            .open_decisions
+            .contains("form:form_1"),
+        "the new worker inherited the old form"
+    );
+}
+
+fn form_asked(id: &str, session_id: &str, nested: bool) -> WorkerMessage {
+    WorkerMessage::FormAsked {
+        form_id: id.into(),
+        session_id: session_id.into(),
+        title: format!("{id}?"),
+        fields: vec![form_field("q0", &[("a", "Approve")])],
+        dropped: vec![],
+        nested,
+    }
+}
+
+fn form_replied(id: &str, session_id: &str) -> WorkerMessage {
+    WorkerMessage::FormReplied {
+        form_id: id.into(),
+        session_id: session_id.into(),
+        answer: serde_json::json!({ "q0": "a" }),
+    }
+}
+
+/// How many `Ask` events for `key` the log holds: one per question
+/// the coordinator is woken about.
+async fn asks_for(env: &Env, key: &str) -> usize {
+    env.log()
+        .read(Seq::ZERO, 1000)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            e.decode::<quark_core::worker::WorkerEnvelope>()
+                .is_ok_and(|m| matches!(&m.message, WorkerMessage::Ask { key: k, .. } if k == key))
+        })
+        .count()
+}
+
+fn form_field(key: &str, options: &[(&str, &str)]) -> quark_core::worker::FormField {
+    quark_core::worker::FormField {
+        key: key.into(),
+        title: key.into(),
+        description: String::new(),
+        field_type: "string".into(),
+        options: options
+            .iter()
+            .map(|(value, label)| quark_core::worker::FormOption {
+                value: value.to_string(),
+                label: label.to_string(),
+                description: String::new(),
+            })
+            .collect(),
+        required: true,
+        custom: false,
+        min: None,
+        max: None,
+        min_length: None,
+        max_length: None,
+        pattern: None,
+        min_items: None,
+        max_items: None,
+        url: None,
+    }
+}
+
+#[tokio::test]
+async fn a_two_field_form_and_a_form_in_review_stay_in_review() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    // Two fields: the answer names each key.
+    say(
+        &sup,
+        &g.id,
+        WorkerMessage::FormAsked {
+            form_id: "form_1".into(),
+            session_id: "ses_1".into(),
+            title: "Two questions".into(),
+            fields: vec![
+                form_field("q0", &[("a", "Approve"), ("r", "Reject")]),
+                form_field("q1", &[("x", "X"), ("y", "Y")]),
+            ],
+            dropped: vec![],
+            nested: false,
+        },
+    )
+    .await;
+    eventually("the form asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .0
+            .open_decisions
+            .contains("form:form_1")
+    })
+    .await;
+    assert!(sup
+        .answer(&p, &t, "form:form_1", r#"{"q0":"Approve"}"#, "user")
+        .await
+        .is_err());
+    sup.answer(
+        &p,
+        &t,
+        "form:form_1",
+        r#"{"q0":"Approve","q1":"Y"}"#,
+        "user",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sup.recorder()
+            .form_answer(&t, &g.id, "form_1")
+            .map(|(_, v)| v),
+        Some(serde_json::json!({ "q0": "a", "q1": "y" }))
+    );
+    say(
+        &sup,
+        &g.id,
+        WorkerMessage::FormReplied {
+            form_id: "form_1".into(),
+            session_id: "ses_1".into(),
+            answer: serde_json::json!({ "q0": "a", "q1": "y" }),
+        },
+    )
+    .await;
+    eventually("the reply closes it", async || {
+        sup.tick().await.unwrap();
+        !sup.task(&p, &t)
+            .unwrap()
+            .0
+            .open_decisions
+            .contains("form:form_1")
+    })
+    .await;
+
+    // In review: a form opens and closes without leaving review.
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    say(
+        &sup,
+        &g.id,
+        WorkerMessage::FormAsked {
+            form_id: "form_2".into(),
+            session_id: "ses_1".into(),
+            title: "One more".into(),
+            fields: vec![form_field("q0", &[("a", "Yes")])],
+            dropped: vec![],
+            nested: false,
+        },
+    )
+    .await;
+    eventually("the review form asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .0
+            .open_decisions
+            .contains("form:form_2")
+    })
+    .await;
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::InReview);
+    sup.answer(&p, &t, "form:form_2", "Yes", "user")
+        .await
+        .unwrap();
+    say(
+        &sup,
+        &g.id,
+        WorkerMessage::FormReplied {
+            form_id: "form_2".into(),
+            session_id: "ses_1".into(),
+            answer: serde_json::json!({ "q0": "a" }),
+        },
+    )
+    .await;
+    eventually("answered in review", async || {
+        sup.tick().await.unwrap();
+        !sup.task(&p, &t)
+            .unwrap()
+            .0
+            .open_decisions
+            .contains("form:form_2")
+    })
+    .await;
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::InReview);
+    // A cancelled form in review also stays in review.
+    say(
+        &sup,
+        &g.id,
+        WorkerMessage::FormAsked {
+            form_id: "form_3".into(),
+            session_id: "ses_1".into(),
+            title: "Again".into(),
+            fields: vec![form_field("q0", &[("a", "Yes")])],
+            dropped: vec![],
+            nested: false,
+        },
+    )
+    .await;
+    eventually("the second review form asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .0
+            .open_decisions
+            .contains("form:form_3")
+    })
+    .await;
+    say(
+        &sup,
+        &g.id,
+        WorkerMessage::FormCancelled {
+            form_id: "form_3".into(),
+            session_id: "ses_1".into(),
+        },
+    )
+    .await;
+    eventually("cancelled in review", async || {
+        sup.tick().await.unwrap();
+        !sup.task(&p, &t)
+            .unwrap()
+            .0
+            .open_decisions
+            .contains("form:form_3")
+    })
+    .await;
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::InReview);
+}
+
+#[tokio::test]
+async fn a_menu_on_screen_without_a_detectable_prompt_still_holds_a_steer() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    // One option only: shows_menu sees it, prompt::detect does not.
+    show(&pty, &g.session, "❯ 1. Yes\n").await;
+    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[0].status(),
+        SteerStatus::Queued
+    );
+    show(&pty, &g.session, &"done\n".repeat(60)).await;
+    eventually("the steer goes once the menu leaves", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.steers[0].status() != SteerStatus::Queued
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_coordinator_may_not_choose_always_for_a_permission() {
     let env = Env::new();
     let pty = Arc::new(PtySupervisor::new());
@@ -6614,4 +7497,219 @@ async fn relaunch_of_a_done_task_onto_another_harness_starts_fresh() {
         got.iter().any(|l| l == "Fix the parser.") && !got.iter().any(|l| l.contains("--continue"))
     })
     .await;
+}
+
+async fn held_back_events(env: &Env) -> Vec<quark_supervisor::SupervisorEvent> {
+    let events = env.log().read(Seq::ZERO, 1000).await.unwrap();
+    events
+        .iter()
+        .filter_map(|e| e.decode::<quark_supervisor::SupervisorEvent>().ok())
+        .filter(|e| matches!(e, quark_supervisor::SupervisorEvent::MessageHeldBack { .. }))
+        .collect()
+}
+
+async fn form_refused_events(env: &Env) -> Vec<quark_supervisor::SupervisorEvent> {
+    let events = env.log().read(Seq::ZERO, 1000).await.unwrap();
+    events
+        .iter()
+        .filter_map(|e| e.decode::<quark_supervisor::SupervisorEvent>().ok())
+        .filter(|e| matches!(e, quark_supervisor::SupervisorEvent::FormRefused { .. }))
+        .collect()
+}
+
+async fn ask_form(sup: &Supervisor, g: &quark_supervisor::Generation, form_id: &str) {
+    say(
+        sup,
+        &g.id,
+        WorkerMessage::FormAsked {
+            form_id: form_id.into(),
+            session_id: "ses_1".into(),
+            title: "Approve?".into(),
+            fields: vec![form_field("q0", &[("a", "Approve")])],
+            dropped: vec![],
+            nested: false,
+        },
+    )
+    .await;
+    eventually("the form asked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&ids("t1").0, &ids("t1").1)
+            .unwrap()
+            .0
+            .open_decisions
+            .contains(&format!("form:{form_id}"))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_held_back_message_is_told_in_review_without_leaving_review() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let mut config = env.config();
+    config.ready_timeout = std::time::Duration::from_millis(50);
+    let sup = env.supervisor_with(pty.clone(), config).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    // A menu on screen (no form decision, so only the screen block
+    // can tell the coordinator) holds the message in review.
+    show(&pty, &g.session, "❯ 1. Yes\n").await;
+    sup.steer(&p, &t, "carry on").await.unwrap();
+    eventually("held back told in review", async || {
+        sup.tick().await.unwrap();
+        !held_back_events(&env).await.is_empty()
+    })
+    .await;
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::InReview);
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.steers[1].status(),
+        SteerStatus::Queued
+    );
+    show(&pty, &g.session, &"done\n".repeat(60)).await;
+    eventually("the steer goes once the menu leaves", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.steers[1].status() != SteerStatus::Queued
+    })
+    .await;
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::InReview);
+}
+
+#[tokio::test]
+async fn a_held_back_message_is_told_while_running_and_the_same_answer_can_be_given_again_after_a_refusal(
+) {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let mut config = env.config();
+    config.ready_timeout = std::time::Duration::from_millis(50);
+    let sup = env.supervisor_with(pty.clone(), config).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    ask_form(&sup, &g, "form_1").await;
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::NeedsDecision);
+    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.tick().await.unwrap();
+    // A form block does not record a held-back event: the decision
+    // itself already woke the coordinator.
+    assert!(held_back_events(&env).await.is_empty());
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::NeedsDecision);
+    // Answer, then OpenCode refuses it by id: the coordinator hears
+    // it, the answer is dropped, the decision stays open, and the
+    // same correct answer can be given again under a new id.
+    sup.answer(&p, &t, "form:form_1", "Approve", "user")
+        .await
+        .unwrap();
+    let (answer_id, _) = sup.recorder().form_answer(&t, &g.id, "form_1").unwrap();
+    say(
+        &sup,
+        &g.id,
+        WorkerMessage::FormReplyFailed {
+            form_id: "form_1".into(),
+            session_id: "ses_1".into(),
+            error: "OpenCode refused it".into(),
+            answer_id: Some(answer_id.clone()),
+        },
+    )
+    .await;
+    eventually("refusal recorded", async || {
+        sup.tick().await.unwrap();
+        !form_refused_events(&env).await.is_empty()
+    })
+    .await;
+    assert!(sup.recorder().form_answer(&t, &g.id, "form_1").is_none());
+    assert!(sup
+        .task(&p, &t)
+        .unwrap()
+        .0
+        .open_decisions
+        .contains("form:form_1"));
+    sup.answer(&p, &t, "form:form_1", "Approve", "user")
+        .await
+        .unwrap();
+    let (again_id, value) = sup.recorder().form_answer(&t, &g.id, "form_1").unwrap();
+    assert_ne!(again_id, answer_id, "a fresh answer gets a fresh id");
+    assert_eq!(value, serde_json::json!({ "q0": "a" }));
+}
+
+#[tokio::test]
+async fn the_second_enter_waits_for_a_form_reported_after_the_paste() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "enter".into();
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let empties_before = received(&env, "t1", &g.id)
+        .iter()
+        .filter(|l| l.is_empty())
+        .count();
+    sup.steer(&p, &t, "carry on").await.unwrap();
+    // A form opens before the second Enter fires: the gate, not just
+    // the screen, must hold it.
+    ask_form(&sup, &g, "form_1").await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let empties_after = received(&env, "t1", &g.id)
+        .iter()
+        .filter(|l| l.is_empty())
+        .count();
+    assert_eq!(
+        empties_before, empties_after,
+        "second Enter went in over an open form"
+    );
+    assert!(received(&env, "t1", &g.id).iter().any(|l| l == "carry on"));
+}
+
+#[tokio::test]
+async fn a_worker_exit_with_an_open_form_in_review_closes_it_and_stays_in_review() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    ask_form(&sup, &g, "form_1").await;
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::InReview);
+    let _ = pty.kill(&g.session).await;
+    eventually("the exit closes the form", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.open_decisions.is_empty()
+    })
+    .await;
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::InReview);
 }

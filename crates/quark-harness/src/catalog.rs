@@ -21,9 +21,17 @@ pub enum Listing {
     Unreadable(String),
 }
 
-/// Look `model` up in `m`'s catalog.
-pub async fn check(m: &HarnessManifest, model: &str, timeout: Duration) -> Listing {
-    match list(m, timeout).await {
+/// Look `model` up in `m`'s catalog, reading it as the environment
+/// `env` selects (the worker's own home, when its assignment sets
+/// one): a catalog run in another home lists another account's
+/// models and would refuse a model the worker would find.
+pub async fn check(
+    m: &HarnessManifest,
+    model: &str,
+    timeout: Duration,
+    env: &[(String, String)],
+) -> Listing {
+    match list(m, timeout, env).await {
         None => Listing::Listed,
         Some(Err(why)) => Listing::Unreadable(why),
         Some(Ok(ids)) if ids.iter().any(|i| i == model) => Listing::Listed,
@@ -33,12 +41,16 @@ pub async fn check(m: &HarnessManifest, model: &str, timeout: Duration) -> Listi
 
 /// The model ids `m`'s catalog command prints: `None` when the harness has
 /// no catalog command, `Err` with the reason when it could not be read.
-pub async fn list(m: &HarnessManifest, timeout: Duration) -> Option<Result<Vec<String>, String>> {
+pub async fn list(
+    m: &HarnessManifest,
+    timeout: Duration,
+    env: &[(String, String)],
+) -> Option<Result<Vec<String>, String>> {
     if m.models.list.is_empty() {
         return None;
     }
     Some(
-        run(&m.models.list, &[], timeout)
+        run(&m.models.list, env, timeout)
             .await
             .and_then(|out| ids(&out).ok_or_else(|| unreadable(&m.models.list))),
     )
@@ -289,7 +301,7 @@ mod tests {
     async fn checks_against_the_command() {
         let reg = ManifestRegistry::builtin();
         assert_eq!(
-            check(reg.get("claude-code").unwrap(), "opus", TIMEOUT).await,
+            check(reg.get("claude-code").unwrap(), "opus", TIMEOUT, &[]).await,
             Listing::Listed
         );
         let mut kiro = (**reg.get("kiro").unwrap()).clone();
@@ -298,24 +310,24 @@ mod tests {
             "-c".into(),
             r#"echo '{"models":[{"model_id":"auto"},{"model_id":"claude-sonnet-4.6"}]}'"#.into(),
         ];
-        assert_eq!(check(&kiro, "auto", TIMEOUT).await, Listing::Listed);
+        assert_eq!(check(&kiro, "auto", TIMEOUT, &[]).await, Listing::Listed);
         assert_eq!(
-            check(&kiro, "gpt-9", TIMEOUT).await,
+            check(&kiro, "gpt-9", TIMEOUT, &[]).await,
             Listing::Unlisted(vec!["auto".into(), "claude-sonnet-4.6".into()])
         );
         kiro.models.list = vec!["sh".into(), "-c".into(), "echo nope; exit 3".into()];
         assert!(matches!(
-            check(&kiro, "auto", TIMEOUT).await,
+            check(&kiro, "auto", TIMEOUT, &[]).await,
             Listing::Unreadable(_)
         ));
         kiro.models.list = vec!["/no/such/kiro-cli".into()];
         assert!(matches!(
-            check(&kiro, "auto", TIMEOUT).await,
+            check(&kiro, "auto", TIMEOUT, &[]).await,
             Listing::Unreadable(_)
         ));
         kiro.models.list = vec!["sleep".into(), "5".into()];
         assert!(matches!(
-            check(&kiro, "auto", Duration::from_millis(100)).await,
+            check(&kiro, "auto", Duration::from_millis(100), &[]).await,
             Listing::Unreadable(_)
         ));
     }

@@ -1113,6 +1113,100 @@ async fn standing_approval_is_held_for_an_unanswered_message_until_answered() {
 }
 
 #[tokio::test]
+async fn standing_approval_is_held_for_an_open_question_until_answered() {
+    let h = approved().await;
+    h.engine
+        .set_open_decisions("ship-pr-center", vec!["form:frm_1".into()]);
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .all(|w| !matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+    let held = held_reasons(&h);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].contains("form:frm_1"), "{held:?}");
+
+    // Answered: the merge goes ahead.
+    h.engine.set_open_decisions("ship-pr-center", vec![]);
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .any(|w| matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+}
+
+#[tokio::test]
+async fn two_open_forms_hold_a_merge_until_the_last_is_answered() {
+    let h = approved().await;
+    h.engine.set_open_decisions(
+        "ship-pr-center",
+        vec!["form:frm_1".into(), "form:frm_2".into()],
+    );
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .all(|w| !matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+    let held = held_reasons(&h);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(
+        held[0].contains("form:frm_1") && held[0].contains("form:frm_2"),
+        "{held:?}"
+    );
+    // One answered: the other still holds.
+    h.engine
+        .set_open_decisions("ship-pr-center", vec!["form:frm_2".into()]);
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .all(|w| !matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+    h.engine.set_open_decisions("ship-pr-center", vec![]);
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .any(|w| matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+}
+
+#[tokio::test]
+async fn an_open_question_does_not_hold_a_merge_when_the_worker_is_gone() {
+    let h = approved().await;
+    h.engine
+        .set_open_decisions("ship-pr-center", vec!["form:frm_1".into()]);
+    h.engine.set_worker_can_answer("ship-pr-center", false);
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .any(|w| matches!(w, StubWrite::MergePullRequest { .. })),
+        "a question left open by a gone worker must not hold for ever: {:?}",
+        h.engine.writes()
+    );
+}
+
+#[tokio::test]
 async fn a_message_handed_to_a_replacement_worker_holds_until_it_answers() {
     // The supervisor re-delivers an unanswered message to a replacement
     // worker, so it shows as Delivered (or Read) to the new generation,

@@ -195,6 +195,34 @@ exit = "/exit"
         let worktrees = Arc::new(GitWorktrees::new(dir.path().join("pool")));
         Self {
             manifests: Arc::new(ManifestRegistry::with([
+                // Like Bob: a second Enter after a paste, so the gate
+                // on that Enter is exercised.
+                quark_harness::parse(&format!(
+                    r#"
+schema = 1
+id = "enter"
+name = "Fake agent with a second Enter"
+efforts = ["low", "high"]
+[detect]
+bins = ["sh"]
+[launch]
+argv = ["sh", "{agent}"]
+prompt_via = "paste"
+resume = ["--continue"]
+enter_again_ms = 200
+[turn_signals]
+busy = "none"
+turn_end = "none"
+idle_patterns = ["fake agent ready"]
+stall_patterns = ["connection was interrupted"]
+fatal_patterns = ["Variant unavailable"]
+[keys]
+interrupt = ["C-c"]
+exit = "/exit"
+"#,
+                    agent = agent.display()
+                ))
+                .unwrap(),
                 manifest("fake", r#"["low", "high"]"#, "C-c"),
                 // Like Bob: no model or effort to choose.
                 manifest("plain", "[]", "C-c"),

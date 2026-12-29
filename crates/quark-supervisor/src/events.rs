@@ -198,6 +198,23 @@ pub enum SupervisorEvent {
     },
     /// The task's worktree was given back (or kept, with unlanded work).
     Released { outcome: ReturnOutcome },
+    /// A steering message waits because typing would answer a question
+    /// on the worker's screen (or the screen could not be read), for
+    /// longer than `ready_timeout`. Recorded once per block, in every
+    /// state the worker can be in, without changing the task's state:
+    /// the coordinator sees the hold in the log and the message is
+    /// delivered once the block ends. Cleared by the next delivery
+    /// (`SupervisorEvent::Delivered` / the block ending).
+    MessageHeldBack { generation: String, reason: String },
+    /// OpenCode refused a form answer or cancel the plugin tried by id.
+    /// The refused one is dropped and the form stays open, so the
+    /// coordinator can answer again; this is how the refusal reaches
+    /// the coordinator, not just a log line.
+    FormRefused {
+        generation: String,
+        form_id: String,
+        error: String,
+    },
 }
 
 fn is_false(b: &bool) -> bool {
@@ -227,6 +244,8 @@ impl SupervisorEvent {
             SupervisorEvent::Handled { .. } => "handled",
             SupervisorEvent::Warning { .. } => "warning",
             SupervisorEvent::Released { .. } => "released",
+            SupervisorEvent::MessageHeldBack { .. } => "message_held_back",
+            SupervisorEvent::FormRefused { .. } => "form_refused",
         };
         EventKind::new(format!("{PREFIX}.{name}"))
     }
