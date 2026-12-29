@@ -131,6 +131,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/031_runtime_fleet.sql"),
     ),
     ("032_devices", include_str!("../migrations/032_devices.sql")),
+    (
+        "033_deleting_clusters",
+        include_str!("../migrations/033_deleting_clusters.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -1616,6 +1620,34 @@ impl Db {
                 "SELECT d.id FROM data_planes d
                    JOIN memberships m ON m.org_id = d.org_id AND m.user_id = d.created_by
                   WHERE d.created_by = $1 AND d.region = 'cluster'
+                    -- A Cluster being deleted no longer counts: a new one
+                    -- may start while the old one is still being taken away.
+                    AND d.status NOT IN ('deleted', 'deleting')
+                    AND ($2::TEXT IS NULL OR d.org_id = $2)
+                  ORDER BY d.id",
+                &[&user_id, &org_id],
+            )
+            .await?
+            .iter()
+            .map(|r| r.get(0))
+            .collect())
+    }
+
+    /// Like [`runtimes_of`], but a `deleting` Cluster counts too: when a
+    /// member is removed, its sign-ins must stop going into a Cluster
+    /// that is still being taken away, and it must be stopped.
+    pub async fn runtimes_of_including_deleting(
+        &self,
+        user_id: &str,
+        org_id: Option<&str>,
+    ) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                "SELECT d.id FROM data_planes d
+                   JOIN memberships m ON m.org_id = d.org_id AND m.user_id = d.created_by
+                  WHERE d.created_by = $1 AND d.region = 'cluster'
                     AND d.status <> 'deleted'
                     AND ($2::TEXT IS NULL OR d.org_id = $2)
                   ORDER BY d.id",
@@ -2187,9 +2219,46 @@ impl Db {
 
     /// Delete an org and everything it holds. Refused while it still has a
     /// Cluster that isn't deleted: those are torn down first, one by one.
+    /// The org's row is locked first, so a Cluster inserted meanwhile
+    /// cannot slip past the check; a Cluster made after the org was
+    /// marked as being deleted clears the mark and leaves the org.
     pub async fn delete_org(&self, org_id: &str) -> anyhow::Result<OrgUpdate> {
         let mut c = self.conn().await?;
         let tx = c.transaction().await?;
+        let Some(marked) = tx
+            .query_opt(
+                "SELECT deleting_since FROM orgs WHERE id = $1 FOR UPDATE",
+                &[&org_id],
+            )
+            .await?
+        else {
+            tx.rollback().await?;
+            return Ok(OrgUpdate::NotFound);
+        };
+        let marked: Option<OffsetDateTime> = marked.get(0);
+        if let Some(since) = marked {
+            // Any Cluster made after the mark, whatever its status
+            // now: no Cluster can be made while the mark stands, so a
+            // newer row, even one since deleted, shows the
+            // organisation was used again after the mark. The `live`
+            // query below still counts only Clusters not deleted.
+            let newer = tx
+                .query_opt(
+                    "SELECT 1 FROM data_planes WHERE org_id = $1
+                      AND created_at > $2 LIMIT 1",
+                    &[&org_id, &since],
+                )
+                .await?;
+            if newer.is_some() {
+                tx.execute(
+                    "UPDATE orgs SET deleting_since = NULL WHERE id = $1",
+                    &[&org_id],
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(OrgUpdate::Superseded);
+            }
+        }
         let live = tx
             .query_opt(
                 "SELECT 1 FROM data_planes WHERE org_id = $1 AND status <> 'deleted' LIMIT 1",
@@ -2197,17 +2266,13 @@ impl Db {
             )
             .await?;
         if live.is_some() {
+            tx.rollback().await?;
             return Ok(OrgUpdate::HasClusters);
         }
-        let n = tx
-            .execute("DELETE FROM orgs WHERE id = $1", &[&org_id])
+        tx.execute("DELETE FROM orgs WHERE id = $1", &[&org_id])
             .await?;
         tx.commit().await?;
-        Ok(if n == 0 {
-            OrgUpdate::NotFound
-        } else {
-            OrgUpdate::Done
-        })
+        Ok(OrgUpdate::Done)
     }
 
     /// The orgs a user belongs to, with their role in each.
@@ -2801,6 +2866,10 @@ impl Db {
 
     // ---- data planes ----------------------------------------------------
 
+    /// Makes a data plane, in one transaction under the org's row
+    /// lock: no Cluster can be inserted after the org was marked as
+    /// being deleted, and a person gets one live managed Cluster at a
+    /// time. The caller turns the result into its answer.
     pub async fn create_data_plane(
         &self,
         org_id: &str,
@@ -2808,17 +2877,60 @@ impl Db {
         region: &str,
         registration_hash: &str,
         created_by: Option<&str>,
-    ) -> anyhow::Result<DataPlane> {
-        let id = secret::id("dp");
-        self.conn()
-            .await?
-            .execute(
-                "INSERT INTO data_planes (id, org_id, name, region, status, registration_hash, created_by)
-                 VALUES ($1, $2, $3, $4, 'pending', $5, $6)",
-                &[&id, &org_id, &name, &region, &registration_hash, &created_by],
+    ) -> anyhow::Result<CreateDataPlane> {
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await?;
+        let Some(row) = tx
+            .query_opt(
+                "SELECT deleting_since FROM orgs WHERE id = $1 FOR UPDATE",
+                &[&org_id],
             )
-            .await?;
-        self.data_plane(&id).await?.context("data plane vanished")
+            .await?
+        else {
+            tx.rollback().await?;
+            return Ok(CreateDataPlane::NoSuchOrg);
+        };
+        if row.get::<_, Option<OffsetDateTime>>(0).is_some() {
+            tx.rollback().await?;
+            return Ok(CreateDataPlane::BeingDeleted);
+        }
+        if region == "cluster" {
+            if let Some(by) = created_by {
+                // `failed` counts too: the undo of a failed start is
+                // asked only once, so a failed Cluster can still hold
+                // something in the Quark Cluster, and repeated calls
+                // would leave several side by side. `deleting` does
+                // not count: start-again marks failed ones deleting
+                // first, then makes a new one.
+                let one = tx
+                    .query_opt(
+                        "SELECT 1 FROM data_planes WHERE org_id = $1 AND created_by = $2
+                          AND region = 'cluster' AND status IN ('pending', 'active', 'failed') LIMIT 1",
+                        &[&org_id, &by],
+                    )
+                    .await?;
+                if one.is_some() {
+                    tx.rollback().await?;
+                    return Ok(CreateDataPlane::HasOneAlready);
+                }
+            }
+        }
+        let id = secret::id("dp");
+        tx.execute(
+            "INSERT INTO data_planes (id, org_id, name, region, status, registration_hash, created_by)
+              VALUES ($1, $2, $3, $4, 'pending', $5, $6)",
+            &[&id, &org_id, &name, &region, &registration_hash, &created_by],
+        )
+        .await?;
+        // Read the row back in this same transaction, before the
+        // commit: a second connection would wait on this one.
+        let row = tx
+            .query_opt(&format!("{DP_SELECT} WHERE id = $1"), &[&id])
+            .await?
+            .context("data plane vanished")?;
+        let dp = data_plane_of(&row)?;
+        tx.commit().await?;
+        Ok(CreateDataPlane::Created(Box::new(dp)))
     }
 
     /// A new registration code for a data plane that has not registered.
@@ -2879,16 +2991,286 @@ impl Db {
         Ok(n == 1)
     }
 
-    pub async fn delete_data_plane(&self, id: &str) -> anyhow::Result<()> {
-        self.conn()
+    /// Marks a live Cluster `deleting`, before the Quark Cluster is asked
+    /// to take it away: its keys and registration code go now, so nothing
+    /// can sign in or register as it while it is taken away. `false` when
+    /// it was already `deleting` or `deleted`. Never goes back to `active`:
+    /// the only way out of `deleting` is [`finish_deleting`].
+    pub async fn begin_deleting(&self, id: &str) -> anyhow::Result<bool> {
+        let n = self
+            .conn()
             .await?
             .execute(
-                "UPDATE data_planes SET status = 'deleted', registration_hash = NULL, jwks = NULL
-                  WHERE id = $1",
+                "UPDATE data_planes SET status = 'deleting', registration_hash = NULL, jwks = NULL,
+                        delete_attempts = 0, last_delete_attempt_at = now(),
+                        delete_claimed_until = NULL
+                  WHERE id = $1 AND status IN ('pending', 'active', 'failed')",
                 &[&id],
             )
             .await?;
-        Ok(())
+        Ok(n == 1)
+    }
+
+    /// Claims a `deleting` Cluster for one ask, for 360 seconds: only
+    /// when nobody holds it and it is not claimed any more. For the
+    /// background round, also only when its wait has passed, by the
+    /// database's clock. `false` when someone else holds it, or it is
+    /// not `deleting`.
+    pub async fn claim_delete(&self, id: &str, due_only: bool) -> anyhow::Result<bool> {
+        let n = self
+            .conn()
+            .await?
+            .execute(
+                "UPDATE data_planes SET delete_claimed_until = now() + interval '360 seconds'
+                  WHERE id = $1 AND status = 'deleting'
+                    AND (delete_claimed_until IS NULL OR delete_claimed_until <= now())
+                    AND ($2::bool = false OR last_delete_attempt_at IS NULL
+                         OR last_delete_attempt_at <= now() - (
+                            CASE WHEN delete_attempts <= 0 THEN interval '360 seconds'
+                                 WHEN delete_attempts >= 7 THEN interval '3600 seconds'
+                                 ELSE interval '1 minute' * (1 << (delete_attempts - 1)) END))",
+                &[&id, &due_only],
+            )
+            .await?;
+        Ok(n == 1)
+    }
+
+    /// The Quark Cluster was asked to take a `deleting` Cluster away and
+    /// did not confirm it: count the try and stamp it, so the next ask
+    /// waits longer and an instance administrator can tell a try failed.
+    /// Clears the claim. `false` when it is no longer `deleting`.
+    pub async fn record_delete_attempt(&self, id: &str) -> anyhow::Result<bool> {
+        let n = self
+            .conn()
+            .await?
+            .execute(
+                "UPDATE data_planes SET delete_attempts = delete_attempts + 1,
+                        last_delete_attempt_at = now(), delete_claimed_until = NULL
+                  WHERE id = $1 AND status = 'deleting'",
+                &[&id],
+            )
+            .await?;
+        Ok(n == 1)
+    }
+
+    /// The Quark Cluster is busy (409): stamp the try, so the next ask
+    /// waits, but do not count it as a failed try. Clears the claim.
+    /// `false` when it is no longer `deleting`.
+    pub async fn record_delete_busy(&self, id: &str) -> anyhow::Result<bool> {
+        let n = self
+            .conn()
+            .await?
+            .execute(
+                "UPDATE data_planes SET last_delete_attempt_at = now(),
+                        delete_claimed_until = NULL
+                  WHERE id = $1 AND status = 'deleting'",
+                &[&id],
+            )
+            .await?;
+        Ok(n == 1)
+    }
+
+    /// The Quark Cluster confirmed a `deleting` Cluster is gone: only now
+    /// is it `deleted`. Clears the claim. `false` when it was not
+    /// `deleting`.
+    pub async fn finish_deleting(&self, id: &str) -> anyhow::Result<bool> {
+        let n = self
+            .conn()
+            .await?
+            .execute(
+                "UPDATE data_planes SET status = 'deleted', registration_hash = NULL, jwks = NULL,
+                        delete_claimed_until = NULL
+                  WHERE id = $1 AND status = 'deleting'",
+                &[&id],
+            )
+            .await?;
+        Ok(n == 1)
+    }
+
+    /// Every Cluster still `deleting`, oldest ask first: the background
+    /// round asks the Quark Cluster again for these.
+    pub async fn deleting_clusters(&self) -> anyhow::Result<Vec<DataPlane>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                &format!(
+                    "{DP_SELECT} WHERE status = 'deleting'
+                     ORDER BY last_delete_attempt_at NULLS FIRST, created_at"
+                ),
+                &[],
+            )
+            .await?;
+        rows.iter().map(data_plane_of).collect()
+    }
+
+    /// Whether the organisation exists at all.
+    pub async fn org_exists(&self, org_id: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .conn()
+            .await?
+            .query_opt("SELECT 1 FROM orgs WHERE id = $1", &[&org_id])
+            .await?
+            .is_some())
+    }
+
+    /// Whether the organisation's deletion was asked for.
+    pub async fn org_deleting(&self, org_id: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT deleting_since IS NOT NULL FROM orgs WHERE id = $1",
+                &[&org_id],
+            )
+            .await?
+            .is_some_and(|r| r.get(0)))
+    }
+
+    /// Records that the organisation's deletion was asked for, under
+    /// the org's row lock, writing the time again every time: a new
+    /// confirmed deletion supersedes an old mark, and a Cluster made
+    /// before this mark never looks newer than it. `false` when there
+    /// is no such org.
+    pub async fn mark_org_deleting(&self, org_id: &str) -> anyhow::Result<bool> {
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await?;
+        let Some(_row) = tx
+            .query_opt(
+                "SELECT deleting_since FROM orgs WHERE id = $1 FOR UPDATE",
+                &[&org_id],
+            )
+            .await?
+        else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        tx.execute(
+            "UPDATE orgs SET deleting_since = clock_timestamp() WHERE id = $1",
+            &[&org_id],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Organisations whose deletion was asked for and not finished yet.
+    pub async fn deleting_orgs(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                "SELECT id FROM orgs WHERE deleting_since IS NOT NULL ORDER BY created_at",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| r.get(0))
+            .collect())
+    }
+
+    /// Whether the org still has a Cluster that is not `deleted`.
+    pub async fn has_live_clusters(&self, org_id: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT 1 FROM data_planes WHERE org_id = $1 AND status <> 'deleted' LIMIT 1",
+                &[&org_id],
+            )
+            .await?
+            .is_some())
+    }
+
+    /// An instance administrator removing a `deleting` Cluster from
+    /// Quark Cloud anyway, in one transaction: the Cluster is marked
+    /// `deleted` and the record (kept apart from `data_planes`, so it
+    /// outlives the organisation) is written together, from the same
+    /// row. Only a `deleting` Cluster with at least one failed try
+    /// qualifies. Returns `(org_id, delete_attempts)`, or `None` when
+    /// it did not qualify.
+    pub async fn remove_deleting_cluster(
+        &self,
+        data_plane: &str,
+        removed_by: &str,
+    ) -> anyhow::Result<Option<(String, i32)>> {
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await?;
+        let row = tx
+            .query_opt(
+                "UPDATE data_planes SET status = 'deleted', registration_hash = NULL, jwks = NULL
+                  WHERE id = $1 AND status = 'deleting' AND delete_attempts >= 1
+                  RETURNING org_id, delete_attempts",
+                &[&data_plane],
+            )
+            .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let (org_id, attempts): (String, i32) = (row.get(0), row.get(1));
+        tx.execute(
+            "INSERT INTO removed_clusters (data_plane, org_id, removed_by, delete_attempts)
+              VALUES ($1, $2, $3, $4)
+             ON CONFLICT (data_plane) DO UPDATE SET
+                org_id = EXCLUDED.org_id, removed_by = EXCLUDED.removed_by,
+                delete_attempts = EXCLUDED.delete_attempts, removed_at = now()",
+            &[&data_plane, &org_id, &removed_by, &attempts],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some((org_id, attempts)))
+    }
+
+    /// Marks every Cluster that is neither `deleting` nor `deleted` in
+    /// an organisation whose deletion was asked for, and returns their
+    /// ids: a stop between marking the organisation and marking its
+    /// Clusters, or a Cluster inserted meanwhile, is recovered here.
+    pub async fn begin_deleting_in_deleting_orgs(&self) -> anyhow::Result<Vec<String>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "UPDATE data_planes d SET status = 'deleting', registration_hash = NULL, jwks = NULL,
+                        delete_attempts = 0, last_delete_attempt_at = now(),
+                        delete_claimed_until = NULL
+                  FROM orgs o
+                  WHERE o.id = d.org_id AND o.deleting_since IS NOT NULL
+                    AND d.status NOT IN ('deleting', 'deleted')
+                    -- An organisation with a Cluster made after the
+                    -- mark is no longer being deleted: leave it alone.
+                    -- Any newer Cluster counts, whatever its status
+                    -- now: no Cluster can be made while the mark
+                    -- stands, so a newer row, even one since deleted,
+                    -- shows the organisation was used again after the
+                    -- mark.
+                    AND NOT EXISTS (
+                      SELECT 1 FROM data_planes newer
+                       WHERE newer.org_id = o.id
+                         AND newer.created_at > o.deleting_since)
+                  RETURNING d.id",
+                &[],
+            )
+            .await?;
+        Ok(rows.iter().map(|r| r.get(0)).collect())
+    }
+
+    /// What was recorded for a Cluster removed from Quark Cloud anyway,
+    /// as `(org_id, removed_by, delete_attempts, removed_at)`.
+    pub async fn removed_cluster(
+        &self,
+        data_plane: &str,
+    ) -> anyhow::Result<Option<(String, String, i32, OffsetDateTime)>> {
+        Ok(self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT org_id, removed_by, delete_attempts, removed_at
+                   FROM removed_clusters WHERE data_plane = $1",
+                &[&data_plane],
+            )
+            .await?
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3))))
     }
 
     /// Spend a pending data plane's registration code and record its keys.
@@ -3120,7 +3502,8 @@ impl Db {
             .await?
             .query(
                 &format!(
-                    "SELECT d.id, d.org_id, d.status, d.version, d.last_seen, d.created_at,
+                    "SELECT d.id, d.org_id, d.status, d.delete_attempts, d.last_delete_attempt_at,
+                            d.version, d.last_seen, d.created_at,
                             u.id, u.name, u.login, {}
                        FROM data_planes d LEFT JOIN users u ON u.id = d.created_by
                       WHERE d.status <> 'deleted'
@@ -3135,14 +3518,16 @@ impl Db {
                 id: r.get(0),
                 org_id: r.get(1),
                 status: r.get(2),
-                version: r.get(3),
-                last_seen: r.get(4),
-                created_at: r.get(5),
-                owner: r.get::<_, Option<String>>(6).map(|id| User {
+                delete_attempts: r.get(3),
+                last_delete_attempt_at: r.get(4),
+                version: r.get(5),
+                last_seen: r.get(6),
+                created_at: r.get(7),
+                owner: r.get::<_, Option<String>>(8).map(|id| User {
                     id,
-                    name: r.get(7),
-                    login: r.get(8),
-                    avatar_url: r.get(9),
+                    name: r.get(9),
+                    login: r.get(10),
+                    avatar_url: r.get(11),
                 }),
             })
             .collect())
@@ -3339,7 +3724,9 @@ impl Db {
 }
 
 const DP_SELECT: &str = "SELECT id, org_id, name, region, status, jwks, address, version, epoch, \
-     nodes, last_seen, created_at, created_by FROM data_planes";
+     nodes, last_seen, created_at, created_by, delete_attempts, last_delete_attempt_at,
+     delete_claimed_until, (SELECT deleting_since IS NOT NULL FROM orgs WHERE id = data_planes.org_id) \
+     FROM data_planes";
 
 fn data_plane_of(r: &Row) -> anyhow::Result<DataPlane> {
     let jwks: Option<serde_json::Value> = r.get(5);
@@ -3357,6 +3744,10 @@ fn data_plane_of(r: &Row) -> anyhow::Result<DataPlane> {
         last_seen: r.get(10),
         created_at: r.get(11),
         created_by: r.get(12),
+        delete_attempts: r.get(13),
+        last_delete_attempt_at: r.get(14),
+        delete_claimed_until: r.get(15),
+        org_deleting: r.get(16),
     })
 }
 
@@ -3427,6 +3818,15 @@ pub struct Org {
     pub owner: bool,
 }
 
+/// What became of making a data plane.
+#[derive(Debug)]
+pub enum CreateDataPlane {
+    Created(Box<DataPlane>),
+    BeingDeleted,
+    HasOneAlready,
+    NoSuchOrg,
+}
+
 /// What became of a change to an org itself.
 #[derive(Debug, PartialEq, Eq)]
 pub enum OrgUpdate {
@@ -3434,6 +3834,9 @@ pub enum OrgUpdate {
     NotFound,
     SlugTaken,
     HasClusters,
+    /// A Cluster was made after the organisation was marked as being
+    /// deleted: the mark was cleared and the organisation was left.
+    Superseded,
 }
 
 /// An org's slug from its name: lower case letters and digits, other runs as
@@ -3677,6 +4080,12 @@ pub struct InstanceRuntime {
     pub id: String,
     pub org_id: String,
     pub status: String,
+    /// How often the Quark Cluster has been asked to take a `deleting`
+    /// runtime away, and when last: the administrator's way out needs
+    /// at least one failed try.
+    pub delete_attempts: i32,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_delete_attempt_at: Option<OffsetDateTime>,
     pub version: Option<String>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_seen: Option<OffsetDateTime>,
@@ -3716,6 +4125,16 @@ pub struct DataPlane {
     pub created_at: OffsetDateTime,
     /// The user who made it, when known.
     pub created_by: Option<String>,
+    /// How often the Quark Cluster has been asked to take a `deleting`
+    /// Cluster away, and when last.
+    pub delete_attempts: i32,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_delete_attempt_at: Option<OffsetDateTime>,
+    /// Until when an ask of the Quark Cluster is claimed by someone.
+    #[serde(skip)]
+    pub delete_claimed_until: Option<OffsetDateTime>,
+    /// Whether its organisation's deletion was asked for.
+    pub org_deleting: bool,
 }
 
 /// An org's cloud account: a role in its AWS account Quark may assume.

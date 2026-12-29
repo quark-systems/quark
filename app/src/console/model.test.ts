@@ -34,6 +34,12 @@ describe("clusterRow", () => {
     expect(clusterRow(cluster({ status: "pending", last_seen: null }), undefined, [], now)).toMatchObject({ stateLabel: "Starting" });
     expect(clusterRow(cluster({ status: "failed" }), undefined, [], now)).toMatchObject({ stateLabel: "Couldn't start", filter: "attention" });
   });
+  it("shows a Cluster being deleted, with no way to open, wake or upgrade it", () => {
+    expect(clusterRow(cluster({ status: "deleting" }), undefined, [], now)).toMatchObject({
+      state: "queued", stateLabel: "Deleting…", filter: "attention",
+      problem: "This runtime is being deleted. Quark will keep trying, and you can try again.",
+    });
+  });
   it("says so when the owner isn't known", () => {
     expect(clusterRow(cluster({ created_by: null }), undefined, [matt], now).owner).toBe("—");
   });

@@ -69,7 +69,8 @@ An invitation link is `/invite/<code>`. It shows the org, the role and who sent 
 | `PATCH /v1/orgs/{org}/members/{user} {role}`, `DELETE …` | admin (anyone may leave); never leaves an org with no admin |
 | `POST /v1/orgs/{org}/invitations {role, login?}` | admin; the code is shown once, valid 7 days |
 | `GET /v1/orgs/{org}/invitations`, `DELETE …/{id}` | admin: the invitations nobody has used yet (never their codes), and withdrawing one |
-| `POST /v1/orgs/{org}/data-planes {name, region}`, `DELETE …/{dp}` | admin; the registration code is shown once |
+| `POST /v1/orgs/{org}/data-planes {name, region}`, `DELETE …/{dp}` | admin; the registration code is shown once. Deleting a `cluster`-region Cluster marks it `deleting` first (keys and registration code cleared), asks the Quark Cluster, and marks it `deleted` only once the Quark Cluster confirms (204). Until then `DELETE` answers 502 `delete_unfinished`, Quark Cloud asks again by itself with a growing wait (one minute after a failed try, doubling up to one hour; six minutes only when the first ask left no answer, kept in the database), and the person can try again. Wake, suspend and upgrade are refused (409 `deleting`) while it is `deleting`. A `cluster`-region Cluster with no gateway configured counts as a gateway that does not answer. A Cluster deployed by hand, with no Quark Cluster to ask, is forgotten at once |
+| `POST /v1/orgs/{org}/data-planes/{dp}/remove {confirm_id}` | a deployment admin only: removes a `deleting` Cluster from Quark Cloud anyway, when a gateway is gone for good. The Cluster must be `deleting` after at least one failed try, and its id typed (`confirm_id`). A client must name in its second confirmation what may be left behind at the gateway: the core, worker hosts, encrypted secrets, saved state, and the key. A record of who did it, when, and which Cluster id is kept in `removed_clusters`, apart from the org, so it outlives the org. The instance fleet (`GET /v1/instance/fleet`) lists `deleting` runtimes with `delete_attempts` and `last_delete_attempt_at` next to `status` |
 | `POST /v1/data-planes/{dp}/register {code, jwk, address, version}` | the core, once, with its registration code |
 | `POST /v1/data-planes/{dp}/heartbeat {address, version, epoch, nodes}` | the core, with its own `core` token |
 | `GET /v1/instance/fleet`, `…/alarms`, `…/history` | a deployment admin: every org, runtime, worker host and node with its use, and the alarms |
@@ -86,7 +87,11 @@ People outside an org get 404 for it, not 403, so org ids can't be probed. Error
 
 ## Data model
 
-Postgres tables: `users`, `identities` (provider + subject → user), `orgs`, `memberships` (role), `invitations`, `data_planes` (status `pending` → `active` → `deleted`, the core's JWKS, address, version, epoch, last heartbeat), `login_states`, `login_codes`, `refresh_tokens`. Schema: `crates/quark-control/migrations`.
+Postgres tables: `users`, `identities` (provider + subject → user), `orgs`, `memberships` (role), `invitations`, `data_planes` (status `pending` → `active` → `deleting` → `deleted`, the core's JWKS, address, version, epoch, last heartbeat; `delete_attempts` and `last_delete_attempt_at` hold the growing wait before asking the Quark Cluster again), `removed_clusters` (an instance administrator removing a `deleting` Cluster from Quark Cloud anyway: who, when, which Cluster id; no foreign keys, so it outlives the org), `login_states`, `login_codes`, `refresh_tokens`. Schema: `crates/quark-control/migrations`.
+
+Deleting an org with `confirm_name` marks the org as being deleted (no new Clusters), marks each Cluster `deleting` and asks the Quark Cluster for each; the org goes only once every Cluster is `deleted`. Otherwise it stays, with 502 `delete_unfinished`, and the background round finishes it once its last Cluster is gone.
+
+Going back to an older version: it ignores the mark (`deleting_since`) and the `deleting` status, so nothing asks again for a `deleting` Cluster there, and the person cannot make a new one until they delete it again (the same can show for a moment during a roll-out). The organisations with a mark are listed by `SELECT id, deleting_since FROM orgs WHERE deleting_since IS NOT NULL`. On the next upgrade, the background round clears the mark — and leaves the organisation and its live Clusters — when a Cluster was made after the mark; only a new confirmed deletion deletes it.
 
 ## Not yet
 

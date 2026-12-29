@@ -266,6 +266,12 @@ fn query(url: &str, key: &str) -> Option<String> {
 
 static N: AtomicU64 = AtomicU64::new(0);
 
+/// Held for the whole length of every test that marks an organisation
+/// as being deleted or runs a deletion round: those work on every
+/// organisation in the shared database, so they must not run beside
+/// another such test.
+static ORG_DELETION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A unique person for this run.
 fn person() -> String {
     let n = N.fetch_add(1, Ordering::SeqCst);
@@ -286,6 +292,25 @@ async fn sign_in(r: &axum::Router, who: &str) -> Value {
 }
 
 async fn sign_in_via(r: &axum::Router, who: &str, redirect: &str, comes_back: &str) -> Value {
+    // The tests share one database: the allowlist test stores a rule
+    // that refuses fresh people for a while. Retry until it is back
+    // to open.
+    for attempt in 0..20 {
+        if let Some(v) = sign_in_once(r, who, redirect, comes_back).await {
+            return v;
+        }
+        assert!(attempt < 19, "sign-in refused for {who}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    unreachable!()
+}
+
+async fn sign_in_once(
+    r: &axum::Router,
+    who: &str,
+    redirect: &str,
+    comes_back: &str,
+) -> Option<Value> {
     let verifier = "v".repeat(20) + &B64.encode(who.as_bytes()) + &"x".repeat(20);
     let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
     let (s, _, loc) = call(
@@ -310,7 +335,9 @@ async fn sign_in_via(r: &axum::Router, who: &str, redirect: &str, comes_back: &s
     .await;
     assert_eq!(s, StatusCode::SEE_OTHER);
     let back = loc.unwrap();
-    assert!(back.starts_with(comes_back), "{back}");
+    if !back.starts_with(comes_back) {
+        return None;
+    }
     assert_eq!(query(&back, "state").as_deref(), Some("app1"));
     let code = query(&back, "code").unwrap();
 
@@ -333,7 +360,7 @@ async fn sign_in_via(r: &axum::Router, who: &str, redirect: &str, comes_back: &s
     )
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED, "a code works once");
-    v
+    Some(v)
 }
 
 #[tokio::test]
@@ -929,10 +956,14 @@ async fn bootstrap_makes_an_admin_and_renews_a_pending_code() {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     };
-    let dp = db
+    let dp = match db
         .create_data_plane(&org.id, "pilot", "us-west-2", &hash("first"), None)
         .await
-        .unwrap();
+        .unwrap()
+    {
+        quark_control::db::CreateDataPlane::Created(dp) => *dp,
+        _ => panic!("pilot Cluster was not created"),
+    };
     assert!(db
         .renew_registration(&dp.id, &hash("second"))
         .await
@@ -2543,13 +2574,24 @@ async fn a_cluster_that_cant_be_made_waits_for_try_again_instead_of_piling_up() 
     let (s, to, _) = browser_post(&r, "/start-again", &cookies, Some(URL)).await;
     assert_eq!(s, StatusCode::SEE_OTHER);
     assert!(to.unwrap().starts_with("/?org="));
-    for _ in 0..100 {
-        if cluster.deleted.lock().unwrap().len() == 2 {
+    for _ in 0..200 {
+        if cluster.provisions.load(Ordering::SeqCst) == 2 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(cluster.provisions.load(Ordering::SeqCst), 2);
+    // The second make fails and stays `failed`; the first one is gone.
+    for _ in 0..200 {
+        let (_, list, _) = call(&r, "GET", &planes, Some(at), None).await;
+        if list["data_planes"]
+            .as_array()
+            .is_some_and(|rows| rows.len() == 1 && rows[0]["status"] == "failed")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     // The failed ones don't show as the person's Clusters any more, beyond the latest.
     let (_, list, _) = call(
@@ -2928,6 +2970,7 @@ async fn an_org_keeps_an_owner_who_alone_renames_or_deletes_it() {
         eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
         return;
     };
+    let _guard = ORG_DELETION.lock().await;
     let ann = sign_in(&r, &person()).await;
     let at = ann["access_token"].as_str().unwrap();
     let ann_id = call(&r, "GET", "/v1/me", Some(at), None).await.1["user"]["id"]
@@ -6582,4 +6625,2376 @@ async fn a_runtime_notifies_its_owners_devices_until_they_sign_out() {
     call(&r, "POST", "/v1/auth/logout", None, Some(out)).await;
     let (_, listed, _) = call(&r, "GET", &devices, Some(&core), None).await;
     assert_eq!(listed["devices"], json!([]));
+}
+
+// ---- deleting Clusters, confirmed by the Quark Cluster -------------------
+
+/// A Quark Cluster whose delete answers per Cluster: "ok", "busy",
+/// "failed" or "unreachable" (its default is "ok").
+#[derive(Default)]
+struct DeletingCluster {
+    behaviour: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    deletes: std::sync::Mutex<Vec<String>>,
+    acts: std::sync::Mutex<Vec<(String, String)>>,
+    provisions: AtomicU64,
+    provisioned: std::sync::Mutex<Vec<String>>,
+    released: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+    /// A delete in "hang" waits here until the test lets it go.
+    gate: tokio::sync::Notify,
+}
+
+impl DeletingCluster {
+    fn set(&self, dp: &str, behaviour: &str) {
+        self.behaviour
+            .lock()
+            .unwrap()
+            .insert(dp.into(), behaviour.into());
+    }
+}
+
+#[async_trait]
+impl quark_control::clusters::Clusters for DeletingCluster {
+    async fn provision(
+        &self,
+        data_plane: &str,
+        _: &str,
+        _: Option<&str>,
+        _: &str,
+    ) -> anyhow::Result<()> {
+        self.provisions.fetch_add(1, Ordering::SeqCst);
+        self.provisioned.lock().unwrap().push(data_plane.into());
+        Ok(())
+    }
+    async fn release_runtimes(&self, user: &str, clusters: &[String]) -> anyhow::Result<()> {
+        self.released
+            .lock()
+            .unwrap()
+            .push((user.into(), clusters.to_vec()));
+        Ok(())
+    }
+    async fn delete(&self, data_plane: &str) -> anyhow::Result<()> {
+        self.deletes.lock().unwrap().push(data_plane.into());
+        let behaviour = self.behaviour.lock().unwrap().get(data_plane).cloned();
+        match behaviour.as_deref() {
+            Some("busy") => Err(anyhow::Error::new(
+                quark_control::clusters::DeleteError::Busy,
+            )),
+            Some("failed") => Err(anyhow::Error::new(
+                quark_control::clusters::DeleteError::Failed,
+            )),
+            Some("unreachable") => Err(anyhow::Error::new(
+                quark_control::clusters::DeleteError::Unreachable,
+            )),
+            Some("hang") => {
+                self.gate.notified().await;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    async fn act(
+        &self,
+        data_plane: &str,
+        action: quark_control::clusters::ClusterAction,
+    ) -> anyhow::Result<()> {
+        self.acts.lock().unwrap().push((
+            data_plane.into(),
+            match action {
+                quark_control::clusters::ClusterAction::Suspend => "suspend",
+                quark_control::clusters::ClusterAction::Upgrade => "upgrade",
+                quark_control::clusters::ClusterAction::Wake => "wake",
+            }
+            .into(),
+        ));
+        Ok(())
+    }
+    fn is_cluster(&self, _: &str) -> bool {
+        false
+    }
+    fn github_at_egress(&self) -> bool {
+        false
+    }
+    async fn set_org_agent(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: &[String],
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// An App on a Quark Cluster, with `admin` (a `subject:login` person, when
+/// given) as the instance administrator.
+async fn deleting_app(
+    cluster: Arc<DeletingCluster>,
+    admin: Option<&str>,
+) -> Option<(Arc<App>, axum::Router)> {
+    let url = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").ok()?;
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let admin_id = admin
+        .and_then(|a| a.split_once(':').map(|(id, _)| id.to_string()))
+        .unwrap_or_default();
+    let app = Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: Some(cluster),
+        sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
+        sign_in: quark_control::sign_in::Policy::parse("open", &admin_id, Arc::new(FakeLookup))
+            .unwrap(),
+        push: Arc::new(quark_control::push::NotConfigured),
+    });
+    let r = quark_control::router(app.clone());
+    Some((app, r))
+}
+
+async fn make_cluster(r: &axum::Router, at: &str, org: &str, name: &str) -> (String, String) {
+    let (s, made, _) = call(
+        r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        Some(json!({"name": name, "region": "cluster"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    (
+        made["data_plane"]["id"].as_str().unwrap().to_string(),
+        made["data_plane"]["status"].as_str().unwrap().to_string(),
+    )
+}
+
+async fn cluster_status(r: &axum::Router, at: &str, org: &str) -> Vec<(String, String, i64)> {
+    let (_, list, _) = call(
+        r,
+        "GET",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        None,
+    )
+    .await;
+    // An org that is gone answers 404, which reads as no Clusters.
+    list["data_planes"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|d| {
+                    (
+                        d["id"].as_str().unwrap().to_string(),
+                        d["status"].as_str().unwrap().to_string(),
+                        d["delete_attempts"].as_i64().unwrap_or(-1),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_cluster_is_deleted_only_once_the_quark_cluster_confirms() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((_, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "Confirms"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (dp, status) = make_cluster(&r, &at, &org, "one").await;
+    assert_eq!(status, "pending");
+
+    // The gateway fails: not deleted, but `deleting`, with a try counted.
+    cluster.set(&dp, "failed");
+    let (s, v, _) = call(
+        &r,
+        "DELETE",
+        &format!("/v1/orgs/{org}/data-planes/{dp}"),
+        Some(&at),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::BAD_GATEWAY, Some("delete_unfinished")),
+        "{v}"
+    );
+    assert_eq!(
+        cluster_status(&r, &at, &org).await,
+        vec![(dp.clone(), "deleting".into(), 1)]
+    );
+    // Busy and no answer keep it `deleting`, each counted.
+    cluster.set(&dp, "busy");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/data-planes/{dp}"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::BAD_GATEWAY
+    );
+    cluster.set(&dp, "unreachable");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/data-planes/{dp}"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::BAD_GATEWAY
+    );
+    // Busy stamped the try without counting it: two counted tries.
+    assert_eq!(
+        cluster_status(&r, &at, &org).await,
+        vec![(dp.clone(), "deleting".into(), 2)]
+    );
+    // It confirms now: gone.
+    cluster.set(&dp, "ok");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/data-planes/{dp}"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(cluster_status(&r, &at, &org).await.is_empty());
+    assert_eq!(cluster.deletes.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn actions_are_refused_while_a_cluster_is_deleting_or_deleted() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((_, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "Refuses"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "one").await;
+    cluster.set(&dp, "failed");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/data-planes/{dp}"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::BAD_GATEWAY
+    );
+    for action in ["wake", "suspend", "upgrade"] {
+        let (s, v, _) = call(
+            &r,
+            "POST",
+            &format!("/v1/orgs/{org}/data-planes/{dp}/{action}"),
+            Some(&at),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (s, v["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some("deleting")),
+            "{action}: {v}"
+        );
+    }
+    assert!(cluster.acts.lock().unwrap().is_empty());
+    cluster.set(&dp, "ok");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/data-planes/{dp}"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes/{dp}/wake"),
+        Some(&at),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("deleted")),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn a_cluster_region_without_a_gateway_is_not_silently_deleted() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let r = quark_control::router(Arc::new(App {
+        db: db.clone(),
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: None,
+        sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
+        sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
+    }));
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, me, _) = call(&r, "GET", "/v1/me", Some(&at), None).await;
+    let user_id = me["user"]["id"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "NoGateway"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    // A `cluster`-region Cluster with no gateway configured: the row is
+    // made directly, as a deploy would have.
+    let dp = match db
+        .create_data_plane(&org, "one", "cluster", "hash", Some(&user_id))
+        .await
+        .unwrap()
+    {
+        quark_control::db::CreateDataPlane::Created(dp) => dp.id,
+        _ => panic!("Cluster was not created"),
+    };
+    let (s, v, _) = call(
+        &r,
+        "DELETE",
+        &format!("/v1/orgs/{org}/data-planes/{dp}"),
+        Some(&at),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::BAD_GATEWAY, Some("delete_unfinished")),
+        "{v}"
+    );
+    assert_eq!(
+        cluster_status(&r, &at, &org).await,
+        vec![(dp, "deleting".into(), 1)]
+    );
+}
+
+#[tokio::test]
+async fn the_background_round_retries_deleting_clusters_after_its_wait() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "Rounds"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "one").await;
+    cluster.set(&dp, "failed");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/data-planes/{dp}"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::BAD_GATEWAY
+    );
+    let now = OffsetDateTime::now_utc();
+    // The wait lives in the database, so a restarted process reads the
+    // same: fetch the row fresh before each round, as the sweep does.
+    let row = || async {
+        app.db
+            .data_plane(&dp)
+            .await
+            .unwrap()
+            .expect("the Cluster is still there")
+    };
+    // One minute wait after the first try: at once and at 30 s, no ask.
+    assert!(
+        !quark_control::deletions::retry_if_due(&app, &row().await, now)
+            .await
+            .unwrap()
+    );
+    assert!(!quark_control::deletions::retry_if_due(
+        &app,
+        &row().await,
+        now + time::Duration::seconds(30)
+    )
+    .await
+    .unwrap());
+    assert_eq!(cluster.deletes.lock().unwrap().len(), 1);
+    // Past the wait (by the database's clock), it asks again.
+    let url = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").unwrap();
+    raw_sql(
+        &url,
+        "UPDATE data_planes SET last_delete_attempt_at = now() - interval '2 minutes' WHERE id = $1",
+        &[&dp],
+    )
+    .await;
+    assert!(
+        quark_control::deletions::retry_if_due(&app, &row().await, OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        cluster_status(&r, &at, &org).await,
+        vec![(dp.clone(), "deleting".into(), 2)]
+    );
+    // Two minutes after the second try, the gateway confirms: gone.
+    cluster.set(&dp, "ok");
+    raw_sql(
+        &url,
+        "UPDATE data_planes SET last_delete_attempt_at = now() - interval '10 minutes' WHERE id = $1",
+        &[&dp],
+    )
+    .await;
+    assert!(
+        quark_control::deletions::retry_if_due(&app, &row().await, OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+    );
+    assert!(cluster_status(&r, &at, &org).await.is_empty());
+}
+
+#[tokio::test]
+async fn an_organisation_stays_until_its_last_cluster_is_gone() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "StuckOrg"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    // The stuck Cluster comes first: the one after it must still be
+    // asked, even though the first one fails.
+    let (stuck, _) = make_cluster(&r, &at, &org, "stuck").await;
+    cluster.set(&stuck, "failed");
+    // One runtime per person: the second Cluster is a member's.
+    let (_, inv, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/invitations"),
+        Some(&at),
+        Some(json!({"role": "member"})),
+    )
+    .await;
+    let bob = sign_in(&r, &person()).await;
+    let bt = bob["access_token"].as_str().unwrap().to_string();
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/invitations/accept",
+        Some(&bt),
+        Some(json!({"code": inv["code"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (gone, _) = make_cluster(&r, &bt, &org, "gone").await;
+    let (s, v, _) = call(
+        &r,
+        "DELETE",
+        &format!("/v1/orgs/{org}"),
+        Some(&at),
+        Some(json!({"confirm_name": "StuckOrg"})),
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::BAD_GATEWAY, Some("delete_unfinished")),
+        "{v}"
+    );
+    // The org stays, the gone Cluster is deleted, the stuck one deletes,
+    // and its data planes say the org is being deleted.
+    assert_eq!(
+        call(
+            &r,
+            "GET",
+            &format!("/v1/orgs/{org}/members"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        cluster_status(&r, &at, &org).await,
+        vec![(stuck.clone(), "deleting".into(), 1)]
+    );
+    let (_, list, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(&at),
+        None,
+    )
+    .await;
+    assert_eq!(list["data_planes"][0]["org_deleting"], true);
+    // Nobody makes a new Cluster in an organisation being deleted.
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(&at),
+        Some(json!({"name": "new", "region": "cluster"})),
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("org_deleting")),
+        "{v}"
+    );
+    // The background round finishes the org once its last Cluster goes.
+    cluster.set(&stuck, "ok");
+    let url = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").unwrap();
+    raw_sql(
+        &url,
+        "UPDATE data_planes SET last_delete_attempt_at = now() - interval '10 minutes' WHERE id = $1",
+        &[&stuck],
+    )
+    .await;
+    let stuck_row = app
+        .db
+        .data_plane(&stuck)
+        .await
+        .unwrap()
+        .expect("still deleting");
+    assert!(
+        quark_control::deletions::retry_if_due(&app, &stuck_row, OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+    );
+    quark_control::deletions::finish_deleting_orgs(&app)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            &r,
+            "GET",
+            &format!("/v1/orgs/{org}/members"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let _ = gone;
+}
+
+#[tokio::test]
+async fn start_again_starts_a_new_cluster_while_the_old_one_is_deleting() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((_, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let who = person();
+    let (session, _) = browser_sign_in(&r, &who, &[]).await;
+    let cookies = [session];
+    let (_, to) = browser_form(&r, "/orgs", &cookies, "name=AgainOrg").await;
+    assert!(to.unwrap().starts_with("/?org="));
+    let ada = sign_in(&r, &who).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, me, _) = call(&r, "GET", "/v1/me", Some(&at), None).await;
+    let org = me["orgs"][0]["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "old").await;
+    cluster.set(&dp, "failed");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/data-planes/{dp}"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::BAD_GATEWAY
+    );
+    let before = cluster.provisions.load(Ordering::SeqCst);
+    let (s, to, _) = browser_post(&r, "/start-again", &cookies, Some(URL)).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert!(to.unwrap().starts_with("/?org="));
+    // A new Cluster was started; the old one is still deleting.
+    let mut started = false;
+    for _ in 0..100 {
+        if cluster.provisions.load(Ordering::SeqCst) > before {
+            started = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(started, "start again started a new Cluster");
+    let rows = cluster_status(&r, &at, &org).await;
+    assert!(
+        rows.iter()
+            .any(|(id, status, _)| id == &dp && status == "deleting"),
+        "the old Cluster is still deleting: {rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn only_an_instance_admin_can_remove_a_cluster_from_quark_cloud_anyway() {
+    let admin = person();
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((_, r)) = deleting_app(cluster.clone(), Some(&admin)).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    // A second Db, to check the record outlives the org.
+    let url = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").unwrap();
+    let check = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "RemoveMe"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "stuck").await;
+    let remove = format!("/v1/orgs/{org}/data-planes/{dp}/remove");
+    let a = sign_in(&r, &admin).await;
+    let admin_at = a["access_token"].as_str().unwrap().to_string();
+    // Not deleting yet: refused, even for the instance admin.
+    assert_eq!(
+        call(
+            &r,
+            "POST",
+            &remove,
+            Some(&admin_at),
+            Some(json!({"confirm_id": dp}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    // Deleting, but no try has failed yet (marked by hand here, as a
+    // crash between marking and asking would leave it): refused.
+    check.begin_deleting(&dp).await.unwrap();
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        &remove,
+        Some(&admin_at),
+        Some(json!({"confirm_id": dp})),
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("delete_not_attempted")),
+        "{v}"
+    );
+    // One failed try, from a gateway that does not answer.
+    cluster.set(&dp, "unreachable");
+    // The real delete path asks again, and counts the failed try.
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/data-planes/{dp}"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::BAD_GATEWAY
+    );
+    // The org's owner and a member of another org are not the way out.
+    for who in [
+        &at,
+        &sign_in(&r, &person()).await["access_token"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    ] {
+        assert_eq!(
+            call(
+                &r,
+                "POST",
+                &remove,
+                Some(who),
+                Some(json!({"confirm_id": dp}))
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    // The instance admin still needs the Cluster's id typed.
+    assert_eq!(
+        call(
+            &r,
+            "POST",
+            &remove,
+            Some(&admin_at),
+            Some(json!({"confirm_id": "dp_wrong"}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    // Asking to delete the org marks it, and tries the Cluster again.
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}"),
+            Some(&at),
+            Some(json!({"confirm_name": "RemoveMe"}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_GATEWAY
+    );
+    assert_eq!(
+        call(
+            &r,
+            "POST",
+            &remove,
+            Some(&admin_at),
+            Some(json!({"confirm_id": dp}))
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(cluster_status(&r, &at, &org).await.is_empty());
+    // The record is there, with who and how many tries.
+    let rec = check.removed_cluster(&dp).await.unwrap().expect("recorded");
+    assert_eq!(rec.0, org);
+    assert_eq!(rec.2, 2);
+    // Removing its last Cluster frees the org at once, and the record
+    // outlives it.
+    assert_eq!(
+        call(
+            &r,
+            "GET",
+            &format!("/v1/orgs/{org}/members"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(check.removed_cluster(&dp).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn start_again_starts_the_new_cluster_while_the_old_one_is_still_being_taken_away() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let who = person();
+    let (session, _) = browser_sign_in(&r, &who, &[]).await;
+    let cookies = [session];
+    let (_, to) = browser_form(&r, "/orgs", &cookies, "name=HangOrg").await;
+    assert!(to.unwrap().starts_with("/?org="));
+    let ada = sign_in(&r, &who).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, me, _) = call(&r, "GET", "/v1/me", Some(&at), None).await;
+    let org = me["orgs"][0]["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "old").await;
+    app.db.begin_deleting(&dp).await.unwrap();
+    cluster.set(&dp, "hang");
+    // The gateway never answers this delete; start again must not wait.
+    let (s, to, _) = browser_post(&r, "/start-again", &cookies, Some(URL)).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert!(to.unwrap().starts_with("/?org="));
+    let mut started = false;
+    for _ in 0..100 {
+        if cluster.provisions.load(Ordering::SeqCst) >= 2 {
+            started = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        started,
+        "the new Cluster started while the old one was still being taken away"
+    );
+    let rows = cluster_status(&r, &at, &org).await;
+    assert!(
+        rows.iter()
+            .any(|(id, status, _)| id == &dp && status == "deleting"),
+        "the old Cluster is still deleting: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|(_, status, _)| status == "pending"),
+        "the new Cluster is pending: {rows:?}"
+    );
+    // A second click makes nothing more.
+    let (s, _, _) = browser_post(&r, "/start-again", &cookies, Some(URL)).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(cluster.provisions.load(Ordering::SeqCst), 2);
+    cluster.gate.notify_one();
+}
+
+#[tokio::test]
+async fn the_round_marks_live_clusters_in_an_organisation_being_deleted() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "RecoverOrg"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "live").await;
+    // A stop between marking the org and marking its Clusters: the org
+    // is marked, the Cluster is still live.
+    app.db.mark_org_deleting(&org).await.unwrap();
+    assert_eq!(
+        cluster_status(&r, &at, &org).await,
+        vec![(dp.clone(), "pending".into(), 0)]
+    );
+    // The round's phases, for this Cluster only: mark the live ones in
+    // deleting organisations, ask, then finish the organisation.
+    assert!(app
+        .db
+        .begin_deleting_in_deleting_orgs()
+        .await
+        .unwrap()
+        .contains(&dp));
+    let row = app.db.data_plane(&dp).await.unwrap().unwrap();
+    assert_eq!(row.status, "deleting");
+    let url = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").unwrap();
+    raw_sql(
+        &url,
+        "UPDATE data_planes SET last_delete_attempt_at = now() - interval '10 minutes' WHERE id = $1",
+        &[&dp],
+    )
+    .await;
+    let row = app.db.data_plane(&dp).await.unwrap().unwrap();
+    assert!(
+        quark_control::deletions::retry_if_due(&app, &row, OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+    );
+    quark_control::deletions::finish_deleting_orgs(&app)
+        .await
+        .unwrap();
+    // The round marked it and asked: the gateway confirmed, so it is gone.
+    assert!(cluster_status(&r, &at, &org).await.is_empty());
+    assert_eq!(cluster.deletes.lock().unwrap().len(), 1);
+    assert_eq!(
+        call(
+            &r,
+            "GET",
+            &format!("/v1/orgs/{org}/members"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND,
+        "the round finished the org"
+    );
+}
+
+#[tokio::test]
+async fn an_outsider_gets_the_same_answer_when_an_organisation_is_being_deleted() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((_, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "OutsiderOrg"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let outsider = sign_in(&r, &person()).await;
+    let ot = outsider["access_token"].as_str().unwrap().to_string();
+    let before = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(&ot),
+        Some(json!({"name": "x", "region": "cluster"})),
+    )
+    .await
+    .0;
+    assert_eq!(before, StatusCode::NOT_FOUND);
+    let (dp, _) = make_cluster(&r, &at, &org, "stuck").await;
+    cluster.set(&dp, "failed");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}"),
+            Some(&at),
+            Some(json!({"confirm_name": "OutsiderOrg"}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_GATEWAY
+    );
+    let after = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(&ot),
+        Some(json!({"name": "x", "region": "cluster"})),
+    )
+    .await
+    .0;
+    assert_eq!(
+        after, before,
+        "an outsider cannot tell the org is being deleted"
+    );
+}
+
+#[tokio::test]
+async fn the_admin_removal_marks_and_records_in_one_step() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let user = db
+        .upsert_identity("github", "9001", Some("remover"), "Remover")
+        .await
+        .unwrap();
+    let org = db.create_org("RemoveTx", &user.id).await.unwrap();
+    let dp = match db
+        .create_data_plane(&org.id, "one", "cluster", "hash", Some(&user.id))
+        .await
+        .unwrap()
+    {
+        quark_control::db::CreateDataPlane::Created(dp) => *dp,
+        _ => panic!("Cluster was not created"),
+    };
+    // No try yet: nothing is marked, nothing is recorded.
+    assert!(db.begin_deleting(&dp.id).await.unwrap());
+    assert!(db
+        .remove_deleting_cluster(&dp.id, &user.id)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        db.data_plane(&dp.id).await.unwrap().unwrap().status,
+        "deleting"
+    );
+    assert!(db.removed_cluster(&dp.id).await.unwrap().is_none());
+    // One failed try: marked and recorded together.
+    assert!(db.record_delete_attempt(&dp.id).await.unwrap());
+    let rec = db
+        .remove_deleting_cluster(&dp.id, &user.id)
+        .await
+        .unwrap()
+        .expect("removed");
+    assert_eq!(rec, (org.id.clone(), 1));
+    assert_eq!(
+        db.data_plane(&dp.id).await.unwrap().unwrap().status,
+        "deleted"
+    );
+    assert_eq!(
+        db.removed_cluster(&dp.id).await.unwrap().unwrap().1,
+        user.id
+    );
+    // A second removal does nothing.
+    assert!(db
+        .remove_deleting_cluster(&dp.id, &user.id)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn an_organisation_with_no_clusters_goes_at_once() {
+    let Some(r) = app().await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "EmptyOrg"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}"),
+            Some(&at),
+            Some(json!({"confirm_name": "EmptyOrg"}))
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            &r,
+            "GET",
+            &format!("/v1/orgs/{org}/members"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn a_marked_organisation_with_no_clusters_left_is_finished_by_the_next_round() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let r = quark_control::router(Arc::new(App {
+        db: db.clone(),
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: None,
+        sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
+        sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
+    }));
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "StrandedOrg"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let dp = match db
+        .create_data_plane(&org, "one", "cluster", "hash", None)
+        .await
+        .unwrap()
+    {
+        quark_control::db::CreateDataPlane::Created(dp) => *dp,
+        _ => panic!("Cluster was not created"),
+    };
+    // A stop after marking the org and its Cluster, before finishing.
+    db.mark_org_deleting(&org).await.unwrap();
+    assert!(db.begin_deleting(&dp.id).await.unwrap());
+    assert!(db.finish_deleting(&dp.id).await.unwrap());
+    // Until the round runs, the org still answers as a normal org.
+    assert_eq!(
+        call(
+            &r,
+            "GET",
+            &format!("/v1/orgs/{org}/members"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_, me, _) = call(&r, "GET", "/v1/me", Some(&at), None).await;
+    assert!(me["orgs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["id"] == org));
+    // The next round finishes it.
+    let app = Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: None,
+        sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
+        sign_in: Default::default(),
+        push: Arc::new(quark_control::push::NotConfigured),
+    });
+    quark_control::deletions::sweep(&app, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            &r,
+            "GET",
+            &format!("/v1/orgs/{org}/members"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn the_instance_admin_sees_a_deleting_cluster_and_removes_it() {
+    let admin = person();
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((_, r)) = deleting_app(cluster.clone(), Some(&admin)).await else {
+        return;
+    };
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "FleetRemove"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "stuck").await;
+    cluster.set(&dp, "unreachable");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/data-planes/{dp}"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::BAD_GATEWAY
+    );
+    // The instance admin is not a member of the org, and still sees it.
+    let a = sign_in(&r, &admin).await;
+    let admin_at = a["access_token"].as_str().unwrap().to_string();
+    let (s, fleet, _) = call(&r, "GET", "/v1/instance/fleet", Some(&admin_at), None).await;
+    assert_eq!(s, StatusCode::OK, "{fleet}");
+    let row = fleet["orgs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|o| o["runtimes"].as_array().unwrap().iter())
+        .find(|r| r["id"] == dp)
+        .expect("the deleting Cluster is listed");
+    assert_eq!(row["status"], "deleting");
+    assert_eq!(row["delete_attempts"], 1);
+    assert!(row["last_delete_attempt_at"].is_string());
+    // And removes it.
+    assert_eq!(
+        call(
+            &r,
+            "POST",
+            &format!("/v1/orgs/{org}/data-planes/{dp}/remove"),
+            Some(&admin_at),
+            Some(json!({"confirm_id": dp}))
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(cluster_status(&r, &at, &org).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_round_finishes_a_hand_deployed_cluster_in_a_deleting_organisation_without_asking() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "HandOrg"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let dp = match app
+        .db
+        .create_data_plane(&org, "hand", "us-west-2", "hash", None)
+        .await
+        .unwrap()
+    {
+        quark_control::db::CreateDataPlane::Created(dp) => *dp,
+        _ => panic!("Cluster was not created"),
+    };
+    app.db.mark_org_deleting(&org).await.unwrap();
+    quark_control::deletions::sweep(&app, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    // The round finished it (its row went with the org).
+    assert!(app.db.data_plane(&dp.id).await.unwrap().is_none());
+    assert!(
+        cluster.deletes.lock().unwrap().is_empty(),
+        "no gateway was asked for a Cluster deployed by hand"
+    );
+    assert_eq!(
+        call(
+            &r,
+            "GET",
+            &format!("/v1/orgs/{org}/members"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND,
+        "the round finished the organisation"
+    );
+}
+
+/// A direct connection, for rows an older version would have written.
+async fn raw_sql(url: &str, sql: &str, params: &[&(dyn tokio_postgres::types::ToSql + Sync)]) {
+    let (client, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            eprintln!("raw connection error: {e}");
+        }
+    });
+    client
+        .execute(sql, params)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+#[tokio::test]
+async fn two_starts_at_once_make_one_cluster_through_the_api() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((_, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "RaceApi"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/orgs/{org}/data-planes");
+    let (a, b) = tokio::join!(
+        call(
+            &r,
+            "POST",
+            &path,
+            Some(&at),
+            Some(json!({"name": "one", "region": "cluster"}))
+        ),
+        call(
+            &r,
+            "POST",
+            &path,
+            Some(&at),
+            Some(json!({"name": "two", "region": "cluster"}))
+        ),
+    );
+    let mut codes: Vec<u16> = vec![a.0.as_u16(), b.0.as_u16()];
+    codes.sort_unstable();
+    assert_eq!(codes, vec![201, 409]);
+    for _ in 0..200 {
+        if cluster.provisions.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(cluster.provisions.load(Ordering::SeqCst), 1);
+    let rows = cluster_status(&r, &at, &org).await;
+    assert_eq!(rows.len(), 1);
+}
+
+#[tokio::test]
+async fn two_start_again_clicks_make_one_cluster() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let who = person();
+    let (session, _) = browser_sign_in(&r, &who, &[]).await;
+    let cookies = [session];
+    let (_, to) = browser_form(&r, "/orgs", &cookies, "name=RaceAgain").await;
+    assert!(to.unwrap().starts_with("/?org="));
+    let ada = sign_in(&r, &who).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, me, _) = call(&r, "GET", "/v1/me", Some(&at), None).await;
+    let org = me["orgs"][0]["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "old").await;
+    app.db.begin_deleting(&dp).await.unwrap();
+    let (a, b) = tokio::join!(
+        browser_post(&r, "/start-again", &cookies, Some(URL)),
+        browser_post(&r, "/start-again", &cookies, Some(URL)),
+    );
+    assert_eq!(a.0, StatusCode::SEE_OTHER);
+    assert_eq!(b.0, StatusCode::SEE_OTHER);
+    let mut made = 0;
+    for _ in 0..200 {
+        if cluster.provisions.load(Ordering::SeqCst) >= 2 {
+            made = 1;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(made, 1, "exactly one new Cluster was made");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(cluster.provisions.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn creating_and_deleting_an_org_at_once_never_provisions_without_a_row() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let url = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").unwrap();
+    for _ in 0..3 {
+        let before = cluster.provisions.load(Ordering::SeqCst);
+        let provisioned_before = cluster.provisioned.lock().unwrap().len();
+        let ada = sign_in(&r, &person()).await;
+        let at = ada["access_token"].as_str().unwrap().to_string();
+        let (_, o, _) = call(
+            &r,
+            "POST",
+            "/v1/orgs",
+            Some(&at),
+            Some(json!({"name": "RaceOrg"})),
+        )
+        .await;
+        let org = o["id"].as_str().unwrap().to_string();
+        // Hold the org row with FOR KEY SHARE from a second
+        // connection: an insert's foreign key check passes while the
+        // org's DELETE waits, which is exactly the gap that code
+        // without the row lock leaves open.
+        let (holder, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                eprintln!("raw connection error: {e}");
+            }
+        });
+        holder.batch_execute("BEGIN").await.unwrap();
+        holder
+            .query_opt(
+                "SELECT deleting_since FROM orgs WHERE id = $1 FOR KEY SHARE",
+                &[&org],
+            )
+            .await
+            .unwrap();
+        let holder_pid: i32 = holder
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let app2 = app.clone();
+        let org2 = org.clone();
+        let deleting = tokio::spawn(async move { app2.db.delete_org(&org2).await });
+        // Wait until a backend is blocked by the holder, within 5 s.
+        let mut blocked = false;
+        for _ in 0..250 {
+            blocked = holder
+                .query_opt(
+                    "SELECT 1 FROM pg_stat_activity WHERE pid <> $1
+                      AND $1 = ANY(pg_blocking_pids(pid))",
+                    &[&holder_pid],
+                )
+                .await
+                .unwrap()
+                .is_some();
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            blocked,
+            "delete_org was not blocked by the holder within 5 s"
+        );
+        let planes = format!("/v1/orgs/{org}/data-planes");
+        let creating = tokio::spawn({
+            let r = r.clone();
+            let at = at.clone();
+            let planes = planes.clone();
+            async move {
+                call(
+                    &r,
+                    "POST",
+                    &planes,
+                    Some(&at),
+                    Some(json!({"name": "one", "region": "cluster"})),
+                )
+                .await
+            }
+        });
+        // Give the create up to 1 s to finish while the delete waits.
+        for _ in 0..50 {
+            if creating.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        holder.batch_execute("COMMIT").await.unwrap();
+        drop(holder);
+        let created = creating.await.unwrap();
+        let _deleted = deleting.await.unwrap().unwrap();
+        // Wait for any provision the create started.
+        for _ in 0..100 {
+            if cluster.provisions.load(Ordering::SeqCst) > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let made = cluster.provisions.load(Ordering::SeqCst) - before;
+        if created.0 == StatusCode::CREATED {
+            assert_eq!(made, 1, "a created Cluster is provisioned once");
+        } else {
+            assert_eq!(made, 0, "no provision without a row");
+        }
+        // Every provisioned Cluster either still has a row, or the
+        // gateway was asked to delete it: never a provision with
+        // neither.
+        let provisioned: Vec<String> =
+            cluster.provisioned.lock().unwrap()[provisioned_before..].to_vec();
+        for id in &provisioned {
+            assert!(
+                app.db.data_plane(id).await.unwrap().is_some()
+                    || cluster.deletes.lock().unwrap().contains(id),
+                "provisioned {id} has no row and was never asked to be deleted"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn two_rounds_at_once_ask_the_gateway_once() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "ClaimOrg"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "one").await;
+    app.db.begin_deleting(&dp).await.unwrap();
+    cluster.set(&dp, "hang");
+    let url = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").unwrap();
+    raw_sql(
+        &url,
+        "UPDATE data_planes SET last_delete_attempt_at = now() - interval '10 minutes' WHERE id = $1",
+        &[&dp],
+    )
+    .await;
+    let row = app.db.data_plane(&dp).await.unwrap().unwrap();
+    let app2 = app.clone();
+    let row2 = row.clone();
+    let first = tokio::spawn(async move {
+        quark_control::deletions::retry_if_due(&app2, &row2, OffsetDateTime::now_utc()).await
+    });
+    for _ in 0..100 {
+        if !cluster.deletes.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(cluster.deletes.lock().unwrap().len(), 1);
+    // The second finds the claim, and asks nothing.
+    assert!(
+        !quark_control::deletions::retry_if_due(&app, &row, OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+    );
+    assert_eq!(cluster.deletes.lock().unwrap().len(), 1);
+    cluster.gate.notify_one();
+    assert!(first.await.unwrap().unwrap());
+}
+
+#[tokio::test]
+async fn try_again_during_an_ask_does_not_count_as_a_try() {
+    let admin = person();
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), Some(&admin)).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "ClaimTry"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "one").await;
+    app.db.begin_deleting(&dp).await.unwrap();
+    cluster.set(&dp, "hang");
+    let app2 = app.clone();
+    let dp2 = dp.clone();
+    let first =
+        tokio::spawn(
+            async move { quark_control::deletions::ask_gateway(&app2, &dp2, false).await },
+        );
+    for _ in 0..100 {
+        if !cluster.deletes.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(cluster.deletes.lock().unwrap().len(), 1);
+    // A person tries again while the first ask runs: unfinished, and
+    // nothing was counted.
+    let (s, v, _) = call(
+        &r,
+        "DELETE",
+        &format!("/v1/orgs/{org}/data-planes/{dp}"),
+        Some(&at),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::BAD_GATEWAY, Some("delete_unfinished")),
+        "{v}"
+    );
+    assert_eq!(
+        app.db
+            .data_plane(&dp)
+            .await
+            .unwrap()
+            .unwrap()
+            .delete_attempts,
+        0
+    );
+    let a = sign_in(&r, &admin).await;
+    let admin_at = a["access_token"].as_str().unwrap().to_string();
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes/{dp}/remove"),
+        Some(&admin_at),
+        Some(json!({"confirm_id": dp})),
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("delete_not_attempted")),
+        "{v}"
+    );
+    cluster.gate.notify_one();
+    assert!(matches!(
+        first.await.unwrap(),
+        Ok(quark_control::deletions::AskOutcome::Gone)
+    ));
+}
+
+#[tokio::test]
+async fn busy_does_not_count_as_a_failed_try() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "BusyOrg"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "one").await;
+    cluster.set(&dp, "busy");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/data-planes/{dp}"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::BAD_GATEWAY
+    );
+    let row = app.db.data_plane(&dp).await.unwrap().unwrap();
+    assert_eq!(row.delete_attempts, 0);
+    assert!(row.last_delete_attempt_at.is_some());
+    assert_eq!(row.status, "deleting");
+    cluster.set(&dp, "ok");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/data-planes/{dp}"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+}
+
+#[tokio::test]
+async fn a_claim_that_has_passed_is_taken_over() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "ClaimPast"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "one").await;
+    app.db.begin_deleting(&dp).await.unwrap();
+    assert!(app.db.claim_delete(&dp, false).await.unwrap());
+    assert!(!app.db.claim_delete(&dp, false).await.unwrap());
+    // The claim has passed: it can be taken over.
+    raw_sql(
+        &url,
+        "UPDATE data_planes SET delete_claimed_until = now() - interval '1 second' WHERE id = $1",
+        &[&dp],
+    )
+    .await;
+    assert!(app.db.claim_delete(&dp, false).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_cluster_made_after_the_mark_releases_the_organisation() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "SupersededOrg"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "one").await;
+    app.db.mark_org_deleting(&org).await.unwrap();
+    raw_sql(
+        &url,
+        "UPDATE orgs SET deleting_since = now() - interval '1 hour' WHERE id = $1",
+        &[&org],
+    )
+    .await;
+    // As an older version would: a newer Cluster, active, made after
+    // the mark.
+    raw_sql(
+        &url,
+        "INSERT INTO data_planes (id, org_id, name, region, status, created_at)
+         VALUES ('dp_newer', $1, 'newer', 'cluster', 'active', now())",
+        &[&org],
+    )
+    .await;
+    // The round clears the mark, leaves the organisation and its
+    // newer Cluster alone, and does not ask for the old one either:
+    // it is still live, so nothing is finished yet.
+    quark_control::deletions::finish_deleting_orgs(&app)
+        .await
+        .unwrap();
+    assert!(!app.db.org_deleting(&org).await.unwrap());
+    assert_eq!(
+        call(
+            &r,
+            "GET",
+            &format!("/v1/orgs/{org}/members"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let newer = app.db.data_plane("dp_newer").await.unwrap().unwrap();
+    assert_eq!(newer.status, "active");
+    let old = app.db.data_plane(&dp).await.unwrap().unwrap();
+    assert_eq!(old.status, "pending");
+    // A new confirmed deletion deletes it as usual.
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}"),
+            Some(&at),
+            Some(json!({"confirm_name": "SupersededOrg"}))
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let _ = dp;
+}
+
+#[tokio::test]
+async fn a_new_confirmed_deletion_remarks_an_org_marked_before_a_cluster() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "RemarkedOrg"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "one").await;
+    // Marked long ago, then a Cluster made after that mark.
+    app.db.mark_org_deleting(&org).await.unwrap();
+    raw_sql(
+        &url,
+        "UPDATE orgs SET deleting_since = now() - interval '1 hour' WHERE id = $1",
+        &[&org],
+    )
+    .await;
+    let newer_id = format!("dp_remark_{}", N.fetch_add(1, Ordering::SeqCst));
+    raw_sql(
+        &url,
+        "INSERT INTO data_planes (id, org_id, name, region, status, created_at)
+          VALUES ($1, $2, 'newer', 'cluster', 'pending', now())",
+        &[&newer_id, &org],
+    )
+    .await;
+    // The new confirmed deletion writes the mark again, after the
+    // Cluster: make it stop at the gateway, so the mark can be seen.
+    cluster.set(&newer_id, "failed");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}"),
+            Some(&at),
+            Some(json!({"confirm_name": "RemarkedOrg"}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_GATEWAY
+    );
+    let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            eprintln!("raw connection error: {e}");
+        }
+    });
+    let marked_after: OffsetDateTime = client
+        .query_one(
+            "SELECT o.deleting_since FROM orgs o JOIN data_planes d ON d.org_id = o.id
+              WHERE o.id = $1 AND d.id = $2",
+            &[&org, &newer_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let newer_created: OffsetDateTime = client
+        .query_one(
+            "SELECT created_at FROM data_planes WHERE id = $1",
+            &[&newer_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(
+        marked_after > newer_created,
+        "the mark was not written again: {marked_after} <= {newer_created}"
+    );
+    drop(client);
+    // Now the gateway confirms: the organisation and both Clusters go.
+    cluster.set(&newer_id, "ok");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}"),
+            Some(&at),
+            Some(json!({"confirm_name": "RemarkedOrg"}))
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(!app.db.org_exists(&org).await.unwrap());
+    assert!(app.db.data_plane(&dp).await.unwrap().is_none());
+    assert!(app.db.data_plane(&newer_id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn the_sweep_leaves_clusters_alone_when_a_newer_cluster_exists() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "SweepNewerOrg"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let n = N.fetch_add(1, Ordering::SeqCst);
+    let old_id = format!("dp_sweep_old_{n}");
+    let new_id = format!("dp_sweep_new_{n}");
+    raw_sql(
+        &url,
+        "INSERT INTO data_planes (id, org_id, name, region, status, created_at)
+          VALUES ($1, $2, 'old', 'cluster', 'pending', now() - interval '1 hour')",
+        &[&old_id, &org],
+    )
+    .await;
+    raw_sql(
+        &url,
+        "INSERT INTO data_planes (id, org_id, name, region, status, created_at)
+          VALUES ($1, $2, 'new', 'cluster', 'pending', now())",
+        &[&new_id, &org],
+    )
+    .await;
+    // The mark sits between the two Clusters.
+    app.db.mark_org_deleting(&org).await.unwrap();
+    raw_sql(
+        &url,
+        "UPDATE orgs SET deleting_since = now() - interval '30 minutes' WHERE id = $1",
+        &[&org],
+    )
+    .await;
+    quark_control::deletions::sweep(&app, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    assert_eq!(
+        app.db.data_plane(&old_id).await.unwrap().unwrap().status,
+        "pending",
+        "the old Cluster must not become deleting"
+    );
+    assert_eq!(
+        app.db.data_plane(&new_id).await.unwrap().unwrap().status,
+        "pending",
+        "the newer Cluster must not become deleting"
+    );
+}
+
+#[tokio::test]
+async fn delete_one_of_a_gone_cluster_answers_gone_and_the_org_deletes() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "GoneRowOrg"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "one").await;
+    let row = app.db.data_plane(&dp).await.unwrap().unwrap();
+    raw_sql(&url, "DELETE FROM data_planes WHERE id = $1", &[&dp]).await;
+    assert!(matches!(
+        quark_control::deletions::delete_one(&app, &row)
+            .await
+            .unwrap(),
+        quark_control::deletions::AskOutcome::Gone
+    ));
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}"),
+            Some(&at),
+            Some(json!({"confirm_name": "GoneRowOrg"}))
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(!app.db.org_exists(&org).await.unwrap());
+}
+
+#[tokio::test]
+async fn deleting_an_org_the_round_already_finished_answers_204() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "AlreadyGone"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "one").await;
+    cluster.set(&dp, "failed");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}"),
+            Some(&at),
+            Some(json!({"confirm_name": "AlreadyGone"}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_GATEWAY
+    );
+    // The round finishes it first: the Cluster goes, then the org.
+    cluster.set(&dp, "ok");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/data-planes/{dp}"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        app.db.delete_org(&org).await.unwrap(),
+        quark_control::db::OrgUpdate::Done,
+        "delete_org finishes it once the Cluster is gone"
+    );
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}"),
+            Some(&at),
+            Some(json!({"confirm_name": "AlreadyGone"}))
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT,
+        "the deletion worked, so the owner hears 204, not 404"
+    );
+}
+
+#[tokio::test]
+async fn removing_a_member_releases_a_deleting_cluster_too() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((_, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "ReleaseOrg"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (_, inv, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/invitations"),
+        Some(&at),
+        Some(json!({"role": "member"})),
+    )
+    .await;
+    let bob = sign_in(&r, &person()).await;
+    let bt = bob["access_token"].as_str().unwrap().to_string();
+    let bob_id = call(&r, "GET", "/v1/me", Some(&bt), None).await.1["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        call(
+            &r,
+            "POST",
+            "/v1/invitations/accept",
+            Some(&bt),
+            Some(json!({"code": inv["code"]}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (dp, _) = make_cluster(&r, &bt, &org, "one").await;
+    cluster.set(&dp, "failed");
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/data-planes/{dp}"),
+            Some(&bt),
+            None
+        )
+        .await
+        .0,
+        StatusCode::BAD_GATEWAY
+    );
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/members/{bob_id}"),
+            Some(&at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        cluster
+            .released
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(user, ids)| user == &bob_id && ids.contains(&dp)),
+        "the deleting Cluster's sign-ins were released"
+    );
+    assert!(
+        cluster
+            .acts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, action)| id == &dp && action == "suspend"),
+        "the deleting Cluster was stopped"
+    );
+}
+
+#[tokio::test]
+async fn the_sweep_keeps_orgs_with_a_deleted_cluster_made_after_the_mark() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let n = N.fetch_add(1, Ordering::SeqCst);
+    // (a) An older pending Cluster, and a deleted one made after the mark.
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "SweepDeletedNewerA"})),
+    )
+    .await;
+    let org_a = o["id"].as_str().unwrap().to_string();
+    let a_old = format!("dp_sweepdel_a_old_{n}");
+    let a_new = format!("dp_sweepdel_a_new_{n}");
+    raw_sql(
+        &url,
+        "INSERT INTO data_planes (id, org_id, name, region, status, created_at)
+          VALUES ($1, $2, 'old', 'cluster', 'pending', now() - interval '1 hour')",
+        &[&a_old, &org_a],
+    )
+    .await;
+    raw_sql(
+        &url,
+        "INSERT INTO data_planes (id, org_id, name, region, status, created_at)
+          VALUES ($1, $2, 'new', 'cluster', 'deleted', now())",
+        &[&a_new, &org_a],
+    )
+    .await;
+    app.db.mark_org_deleting(&org_a).await.unwrap();
+    raw_sql(
+        &url,
+        "UPDATE orgs SET deleting_since = now() - interval '30 minutes' WHERE id = $1",
+        &[&org_a],
+    )
+    .await;
+    // (b) Both Clusters deleted, the newer one made after the mark.
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(&at),
+        Some(json!({"name": "SweepDeletedNewerB"})),
+    )
+    .await;
+    let org_b = o["id"].as_str().unwrap().to_string();
+    let b_old = format!("dp_sweepdel_b_old_{n}");
+    let b_new = format!("dp_sweepdel_b_new_{n}");
+    raw_sql(
+        &url,
+        "INSERT INTO data_planes (id, org_id, name, region, status, created_at)
+          VALUES ($1, $2, 'old', 'cluster', 'deleted', now() - interval '1 hour')",
+        &[&b_old, &org_b],
+    )
+    .await;
+    raw_sql(
+        &url,
+        "INSERT INTO data_planes (id, org_id, name, region, status, created_at)
+          VALUES ($1, $2, 'new', 'cluster', 'deleted', now())",
+        &[&b_new, &org_b],
+    )
+    .await;
+    app.db.mark_org_deleting(&org_b).await.unwrap();
+    raw_sql(
+        &url,
+        "UPDATE orgs SET deleting_since = now() - interval '30 minutes' WHERE id = $1",
+        &[&org_b],
+    )
+    .await;
+    quark_control::deletions::sweep(&app, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    // (b) The organisation stays, and its mark is cleared.
+    assert!(app.db.org_exists(&org_b).await.unwrap());
+    assert!(!app.db.org_deleting(&org_b).await.unwrap());
+    // (a) The older Cluster stays pending, the organisation stays,
+    // and its mark is cleared.
+    assert_eq!(
+        app.db.data_plane(&a_old).await.unwrap().unwrap().status,
+        "pending",
+        "the older Cluster must not become deleting"
+    );
+    assert!(app.db.org_exists(&org_a).await.unwrap());
+    assert!(!app.db.org_deleting(&org_a).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_failed_cluster_refuses_a_second_one_until_start_again() {
+    let cluster = Arc::new(DeletingCluster::default());
+    let Some((app, r)) = deleting_app(cluster.clone(), None).await else {
+        return;
+    };
+    let _guard = ORG_DELETION.lock().await;
+    let who = person();
+    let (session, _) = browser_sign_in(&r, &who, &[]).await;
+    let cookies = [session];
+    let (_, to) = browser_form(&r, "/orgs", &cookies, "name=FailedRefuses").await;
+    assert!(to.unwrap().starts_with("/?org="));
+    let ada = sign_in(&r, &who).await;
+    let at = ada["access_token"].as_str().unwrap().to_string();
+    let (_, me, _) = call(&r, "GET", "/v1/me", Some(&at), None).await;
+    let org = me["orgs"][0]["id"].as_str().unwrap().to_string();
+    let (dp, _) = make_cluster(&r, &at, &org, "one").await;
+    for _ in 0..200 {
+        if cluster.provisions.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(cluster.provisions.load(Ordering::SeqCst), 1);
+    assert!(app.db.fail_data_plane(&dp).await.unwrap());
+    assert_eq!(
+        app.db.data_plane(&dp).await.unwrap().unwrap().status,
+        "failed"
+    );
+    // A direct POST is refused: no second row, no provision.
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(&at),
+        Some(json!({"name": "two", "region": "cluster"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "has_runtime", "{v}");
+    assert_eq!(cluster.provisions.load(Ordering::SeqCst), 1);
+    assert_eq!(cluster_status(&r, &at, &org).await.len(), 1);
+    // Start again marks the failed one deleting first, then makes
+    // exactly one new Cluster.
+    let (s, _, _) = browser_post(&r, "/start-again", &cookies, Some(URL)).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    for _ in 0..200 {
+        if cluster.provisions.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(cluster.provisions.load(Ordering::SeqCst), 2);
 }

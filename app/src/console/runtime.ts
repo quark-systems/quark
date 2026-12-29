@@ -9,9 +9,10 @@ export function quarkHref(runtime: string, at = ""): string {
   return `/dp/${encodeURIComponent(runtime)}/${at}`;
 }
 
-/** The runtime that is `me`'s in a list of the org's. */
+/** The runtime that is `me`'s in a list of the org's. A `deleting` one is
+ *  going away, so it never counts: a newer one is picked instead. */
 export function mine(list: CloudCluster[], me: string): CloudCluster | undefined {
-  return list.find((c) => c.created_by === me);
+  return list.find((c) => c.created_by === me && c.status !== "deleting");
 }
 
 /** How long a first start may take before Open Quark asks for it again. */

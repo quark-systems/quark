@@ -695,7 +695,10 @@ async fn gather(app: &App) -> ApiResult<Value> {
                     let projects: Vec<&&InstanceProject> =
                         proj_of.get(r.id.as_str()).into_iter().flatten().collect();
                     json!({
-                        "id": r.id, "status": r.status, "state": c.state, "owner": r.owner,
+                        "id": r.id, "status": r.status,
+                        "delete_attempts": r.delete_attempts,
+                        "last_delete_attempt_at": r.last_delete_attempt_at.map(rfc),
+                        "state": c.state, "owner": r.owner,
                         "version": r.version, "last_seen": r.last_seen.map(rfc),
                         "wake_error": c.wake_error, "wake_error_since": c.wake_error_since,
                         "memory_bytes": rt_mem.get(&r.id),
@@ -916,6 +919,8 @@ mod tests {
             id: id.into(),
             org_id: "org_1".into(),
             status: status.into(),
+            delete_attempts: 0,
+            last_delete_attempt_at: None,
             version: None,
             last_seen: Some(at("2026-12-18T09:59:00Z")),
             created_at: at("2026-12-18T08:00:00Z"),

@@ -75,7 +75,7 @@ export interface InstanceNode {
   takes_runtimes?: boolean; taking_wakes?: boolean; held?: { since: string; by: string } | null;
 }
 export interface InstanceRuntime {
-  id: string; status: string; state: string | null; owner: CloudUser | null; version: string | null; last_seen: string | null;
+  id: string; status: string; delete_attempts: number; last_delete_attempt_at: string | null; state: string | null; owner: CloudUser | null; version: string | null; last_seen: string | null;
   wake_error: string | null; wake_error_since: string | null; memory_bytes: number | null; nodes: string[];
   worker_hosts: WorkerHost[] | null;
   /** Workers at work, as it last reported; null while it sleeps or when it is too old to say. */
