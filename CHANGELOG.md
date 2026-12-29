@@ -21,6 +21,7 @@ page lists every merged pull request.
 - The audit log now also records when a Project is deleted, who deleted it and who owned it, so the removal of its secrets is no longer the only trace.
 - Administrators can now view the audit log, with filters and paging, and choose how long it is kept (one year by default, or everything); older entries are then deleted on their own.
 - Projects and tasks now say what started them and who is accountable for them: the person who asked, or else the Project's owner, kept as a snapshot so a later change of owner does not rewrite history. On a Quark without sign-in, a local start names its one declared person. No email is shown in the API.
+- The audit log can now be viewed in the app, on a page of its own, shown only to admins; sign-in ids stay on that page.
 
 ### Changed
 

@@ -11,6 +11,7 @@ import { stateMeta } from "./util";
 import { setThemePreference, themePreference, ThemePreference } from "./theme";
 import { BeadText } from "./ui/BeadText";
 import { useShowHidden } from "./shell/reveal";
+import { probeAuditAccess, useAuditAccess } from "./auditAccess";
 import { SHIFT } from "./shell/askContext";
 import { toggleQuickAsk } from "./shell/QuickAsk";
 import { ProjectLabel, projectName } from "./ui";
@@ -25,6 +26,10 @@ export function Palette({ onClose }: { onClose: () => void }) {
   const proposals = useStore((s) => s.memoryProposals);
   const toReview = (pid: string) => Object.values(proposals).filter((m) => m.project_id === pid && m.state === "proposed").length;
   const showHidden = useShowHidden();
+  // The palette only mounts when opened, so this settings probe on opening
+  // is the light check that keeps the Audit log out of search for non-admins.
+  const auditCan = useAuditAccess();
+  useEffect(() => { void probeAuditAccess(); }, []);
   // A hidden project stays out of the palette too, or its name would surface in search.
   const listed = Object.values(projects).filter((p) => !p.hidden || showHidden);
 
@@ -67,6 +72,7 @@ export function Palette({ onClose }: { onClose: () => void }) {
               <Command.Item value="dispatch app-wide rules tiers agents defaults" onSelect={() => pick(() => go({ name: "defaults" }))}>Dispatch</Command.Item>
               <Command.Item value="about quark version build commit what changed" onSelect={() => pick(() => go({ name: "about" }))}>About Quark</Command.Item>
               <Command.Item value="component catalogue design system ui parts" onSelect={() => pick(() => go({ name: "catalogue" }))}>Component catalogue</Command.Item>
+              {auditCan && <Command.Item value="audit log admin who did what actions" onSelect={() => pick(() => go({ name: "auditlog" }))}>Audit log</Command.Item>}
             </Command.Group>
             {here && projects[here] && (
               <Command.Group heading={`Ask the ${l.role("coordinator")}`}>

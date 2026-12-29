@@ -1,11 +1,12 @@
 // A panel that slides over the right edge of the page with the detail of one row: a project, a
 // person, a runtime. The list stays behind it. Escape, the close button or a click outside closes
 // it and focus returns to the row. For a question that must be answered, use Dialog.
+import { cx } from "./cx";
 import React, { useRef } from "react";
 import { Dialog as RDialog } from "radix-ui";
 import { Icon } from "./Icon";
 
-export function Drawer({ open, onOpenChange, title, kicker, children, footer, width = 440, testid }: {
+export function Drawer({ open, onOpenChange, title, kicker, children, footer, width = 440, testid, noCapture }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** What the drawer is about: the row's name. */
@@ -17,6 +18,8 @@ export function Drawer({ open, onOpenChange, title, kicker, children, footer, wi
   footer?: React.ReactNode;
   width?: number;
   testid?: string;
+  /** Keep this subtree out of usage analytics (ph-no-capture). Portals render outside the page, so each needs its own mark. */
+  noCapture?: boolean;
 }) {
   // Radix returns focus only to its own Trigger; this drawer is opened by state, so it remembers the opener.
   const opener = useRef<HTMLElement | null>(null);
@@ -29,7 +32,7 @@ export function Drawer({ open, onOpenChange, title, kicker, children, footer, wi
         <RDialog.Overlay className="fixed inset-0 z-40 bg-[var(--scrim)]" />
         <RDialog.Content data-testid={testid} aria-describedby={undefined} style={{ width }}
           onCloseAutoFocus={(e) => { e.preventDefault(); opener.current?.focus?.(); }}
-          className="fixed top-0 right-0 bottom-0 z-40 box-border flex max-w-full flex-col border-l border-line-2 bg-popover font-sans text-control text-fg outline-none">
+          className={cx("fixed top-0 right-0 bottom-0 z-40 box-border flex max-w-full flex-col border-l border-line-2 bg-popover font-sans text-control text-fg outline-none", noCapture && "ph-no-capture")}>
           <div className="flex items-start gap-3 border-b border-line px-5 py-4">
             <div className="flex min-w-0 flex-1 flex-col">
               {kicker && <span className="text-xs font-semibold tracking-[0.04em] text-faint uppercase">{kicker}</span>}

@@ -36,6 +36,7 @@ export * from "./activity";
 export * from "./sideChats";
 export * from "./systemHealth";
 export * from "./pairing";
+export * from "./audit";
 
 import { projectsApi } from "./projects";
 import { splitsApi } from "./splits";
@@ -67,6 +68,7 @@ import { activityApi } from "./activity";
 import { sideChatsApi } from "./sideChats";
 import { systemHealthApi } from "./systemHealth";
 import { pairingApi } from "./pairing";
+import { auditApi } from "./audit";
 
 export const api = {
   ...projectsApi,
@@ -99,4 +101,5 @@ export const api = {
   ...sideChatsApi,
   ...systemHealthApi,
   ...pairingApi,
+  ...auditApi,
 };

@@ -10,6 +10,7 @@ import { setThemePreference, useThemePreference, type ThemePreference } from "..
 import { useUpdateStatus } from "../appUpdate";
 import { useTelemetryShown } from "../telemetry";
 import { setShowHidden, useShowHidden } from "./reveal";
+import { probeAuditAccess, useAuditAccess } from "../auditAccess";
 import { setGroupByCollection, useGroupByCollection } from "./grouping";
 
 const svg = (d: React.ReactNode) => <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{d}</svg>;
@@ -33,6 +34,9 @@ export function AppMenu() {
   const caps = useCapabilities();
   const privacy = useTelemetryShown();
   const update = useUpdateStatus();
+  // The shared answer: one light settings probe when the menu opens — never on app start.
+  const auditCan = useAuditAccess();
+  const openMenu = () => { void probeAuditAccess(); };
   const ready = caps.updates && update?.state === "ready" ? update.offer?.version : undefined;
   const tailActions = [
     ...(canSwitch() ? [{
@@ -46,6 +50,11 @@ export function AppMenu() {
       label: "Setup", testid: "nav-setup", onSelect: () => go({ name: "setup" }),
       icon: svg(<><path d="M9 12l2 2 4-4" /><circle cx="12" cy="12" r="9" /></>),
     },
+    // Only for admins of this Quark: the settings probe on menu open says so (403 = no entry).
+    ...(auditCan ? [{
+      label: "Audit log", testid: "nav-audit-log", onSelect: () => go({ name: "auditlog" }),
+      icon: svg(<><path d="M6 3h12v18H6z" /><path d="M9 8h6M9 12h6M9 16h4" /></>),
+    }] : []),
     // Only where telemetry can be sent: a build or Quark Cloud without a PostHog key shows none of it.
     ...(privacy ? [{
       label: "Privacy", testid: "nav-privacy", onSelect: () => go({ name: "privacy" }),
@@ -66,7 +75,7 @@ export function AppMenu() {
         icon: EYE, testid: "menu-show-hidden" },
         actions: [{ label: "Dispatch", testid: "nav-defaults", onSelect: () => go({ name: "defaults" }), icon: DISPATCH }] },
       { actions: tailActions },
-    ]} trigger={
+    ]} onOpen={openMenu} trigger={
       <button type="button" className="ll-new ll-menu" aria-label={ready ? `App menu: update ${ready} ready` : "App menu"}
         title={caps.updates ? "Appearance, projects, dispatch, connections, updates, setup, privacy and about" : "Appearance, projects, dispatch, connections, setup, privacy and about"} data-testid="app-menu">
         {GEAR}

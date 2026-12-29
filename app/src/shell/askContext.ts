@@ -35,6 +35,9 @@ export function dockContext(route: Route, s: Lookup, fallbackProject: string | n
     !projectId ? { projectId: fallbackProject, pinned: false, about: null, link: null, anchor: null }
       : kind && id && about ? { projectId, pinned: true, about, link: href(route), anchor: { kind, id, title: about } }
       : { projectId, pinned: true, about: null, link: null, anchor: null };
+  // The audit log carries sign-in ids and emails: it never becomes the
+  // about/link/anchor of a side chat or coordinator message.
+  if (route.name === "auditlog") return at(undefined);
   if (route.name === "project") return at(route.id);
   if (route.name === "task") { const t = s.tasks[route.id] ?? s.reviewers?.[route.id]; return at(t?.project_id, "worker", route.id, t?.title); }
   if (route.name === "pr" || (route.name === "pulls" && route.id)) { const p = s.pullRequests[route.id!]; return at(p?.project_id, "pull-request", route.id, p ? p.title ?? `${p.repo}#${p.number}` : null); }
