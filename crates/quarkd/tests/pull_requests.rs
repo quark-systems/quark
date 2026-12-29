@@ -2521,6 +2521,158 @@ async fn standing_approval_is_held_while_the_worker_reports_working_after_done()
     );
 }
 
+fn read_message(id: &str, text: &str, sent_at: Option<&str>) -> TaskMessage {
+    TaskMessage {
+        id: id.into(),
+        text: text.into(),
+        status: TaskMessageStatus::Answered,
+        sent_at: sent_at.map(str::to_string),
+        delivered_at: None,
+        read_at: None,
+        answered_at: None,
+    }
+}
+
+#[tokio::test]
+async fn standing_approval_is_held_while_the_worker_read_a_message_without_a_closing_report() {
+    let h = approved().await;
+    h.engine.set_worker_read_unanswered(
+        "ship-pr-center",
+        vec![read_message("m1", "Fix the essential thing.", None)],
+    );
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .all(|w| !matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+    let held = held_reasons(&h);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].contains("Fix the essential thing"), "{held:?}");
+    // A closing report (done) ends the hold.
+    h.engine
+        .set_worker_read_unanswered("ship-pr-center", Vec::new());
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .any(|w| matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+}
+
+#[tokio::test]
+async fn leftovers_stay_while_the_worker_read_a_message_without_a_closing_report() {
+    let h = harness().await;
+    h.engine.set_worker_read_unanswered(
+        "ship-pr-center",
+        vec![read_message("m1", "Fix the essential thing.", None)],
+    );
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    assert_ne!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    assert!(!h.store.leftovers_ids().unwrap().is_empty());
+    h.engine
+        .set_worker_read_unanswered("ship-pr-center", Vec::new());
+    h.center.refresh().await;
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_automatic_read_message_does_not_hold_a_merge() {
+    let h = approved().await;
+    h.engine.set_worker_read_unanswered(
+        "ship-pr-center",
+        vec![read_message(
+            "m1",
+            &format!("Checks failed on your pull request {URL}"),
+            None,
+        )],
+    );
+    h.center.refresh().await;
+    assert!(
+        h.engine
+            .writes()
+            .iter()
+            .any(|w| matches!(w, StubWrite::MergePullRequest { .. })),
+        "{:?}",
+        h.engine.writes()
+    );
+}
+
+#[tokio::test]
+async fn a_read_message_sent_after_the_merge_does_not_keep_leftovers() {
+    let h = harness().await;
+    h.engine.set_worker_read_unanswered(
+        "ship-pr-center",
+        vec![read_message(
+            "m1",
+            "Fix the essential thing.",
+            Some("2026-10-02T18:00:00Z"),
+        )],
+    );
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let task_id = list[0]["task_id"].as_str().unwrap().to_string();
+    assert_eq!(h.store.get_task(&task_id).unwrap().state, TaskState::Done);
+    assert!(h.store.leftovers_ids().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_read_message_already_listed_as_unanswered_is_not_named_twice() {
+    let h = approved().await;
+    // Same message via messages() (unanswered) and read-unanswered.
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer(
+            "m1",
+            "Fix the essential thing.",
+            TaskMessageStatus::Delivered,
+        )],
+    );
+    h.engine.set_worker_read_unanswered(
+        "ship-pr-center",
+        vec![read_message("m1", "Fix the essential thing.", None)],
+    );
+    h.center.refresh().await;
+    let held = held_reasons(&h);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].contains("Fix the essential thing"), "{held:?}");
+}
+
+#[tokio::test]
+async fn an_automatic_read_message_first_and_a_persons_second_holds_once() {
+    let h = approved().await;
+    h.engine.set_worker_read_unanswered(
+        "ship-pr-center",
+        vec![
+            read_message(
+                "m1",
+                &format!("Checks failed on your pull request {URL}"),
+                None,
+            ),
+            read_message("m2", "Fix the essential thing.", None),
+        ],
+    );
+    h.center.refresh().await;
+    let held = held_reasons(&h);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert!(held[0].contains("Fix the essential thing"), "{held:?}");
+}
+
 #[tokio::test]
 async fn a_working_after_done_hold_ends_when_the_worker_cannot_answer() {
     let h = approved().await;

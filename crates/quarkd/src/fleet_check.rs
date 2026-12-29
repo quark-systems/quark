@@ -99,6 +99,12 @@ impl Plan {
             if q.idle < after {
                 continue;
             }
+            if q.read_round && !q.stopped_mid && q.read_round_nudged && s.nudged.is_none() {
+                // The nudge is in the log, so a restart does not
+                // nudge about this message twice: go straight to
+                // the wake stage.
+                s.nudged = Some(now - after - Duration::from_secs(1));
+            }
             let since = |t: Option<Instant>| t.map(|t| now.saturating_duration_since(t));
             match since(s.nudged) {
                 Some(ago) if ago < NUDGE_EVERY => {
@@ -173,6 +179,17 @@ pub fn stopped_mid_nudge_message(idle: Duration) -> String {
     )
 }
 
+/// What a worker that read a message and ended its turn without a
+/// report is told when nudged: what closes the round.
+pub fn read_unanswered_nudge_message(idle: Duration) -> String {
+    format!(
+        "{FLEET_CHECK_NUDGE_PREFIX} you read a message, but your turn ended and nothing \
+         has happened for {} minutes, and you did not report. Report `done` again, or ask \
+         your question, to close the round.",
+        idle.as_secs() / 60
+    )
+}
+
 /// What the coordinator is told about a worker that stopped in the
 /// middle of a new round after its nudge: what it last reported, how
 /// long ago, and whether its worktree has uncommitted changes.
@@ -198,6 +215,28 @@ pub fn stopped_mid_wake_note(
             first_line(&r.note)
         ));
     }
+    wake_note_tail(
+        &mut note,
+        nudged,
+        screen,
+        uncommitted,
+        ". It stopped before reporting done, so it is not waiting. Look at it and \
+         unblock it: steer it, relaunch or cancel it, or ask the user.",
+    );
+    note
+}
+
+/// The shared tail of a stopped-mid and a read-round wake note:
+/// how the nudge went, uncommitted work, the closing sentence,
+/// and the end of the screen.
+fn wake_note_tail(
+    note: &mut String,
+    nudged: Option<Duration>,
+    screen: Option<&str>,
+    uncommitted: Option<bool>,
+    closing: &str,
+) {
+    let mins = |d: Duration| d.as_secs() / 60;
     match nudged {
         Some(ago) => note.push_str(&format!(" after it was nudged {} minutes ago", mins(ago))),
         None => note.push_str(" on a dialog or menu, so it was not nudged"),
@@ -207,10 +246,7 @@ pub fn stopped_mid_wake_note(
         Some(false) => note.push_str(". Its worktree has no uncommitted changes"),
         None => {}
     }
-    note.push_str(
-        ". It stopped before reporting done, so it is not waiting. Look at it and unblock \
-         it: steer it, relaunch or cancel it, or ask the user.",
-    );
+    note.push_str(closing);
     if let Some(screen) = screen {
         let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
         let tail = &lines[lines.len().saturating_sub(SCREEN_LINES)..];
@@ -220,7 +256,6 @@ pub fn stopped_mid_wake_note(
             note.push_str("\n```");
         }
     }
-    note
 }
 
 fn first_line(text: &str) -> String {
@@ -349,6 +384,36 @@ impl FleetCheck {
             }
         }
         let mut done = Vec::new();
+        // Waiting workers (no open round) idle past the limit with
+        // a command provably running: tell the coordinator first,
+        // as for an open round, so parking is never silent.
+        for q in self
+            .supervisor
+            .background_waiting()
+            .into_iter()
+            .filter(|q| q.idle >= limit)
+        {
+            if matches!(
+                self.supervisor.background_state(&q.project, &q.task).await,
+                quark_supervisor::BackgroundState::Running
+            ) && !self.background_woken_recently(&q, now)
+                && self.wake_background(&q).await
+            {
+                self.background_woken
+                    .lock()
+                    .unwrap()
+                    .insert((q.project.clone(), q.task.clone()), now);
+                self.supervisor
+                    .record_mid_round_woken(&q.project, &q.task, &q.generation)
+                    .await
+                    .ok();
+                stalled(&q, "background_limit");
+                done.push(Act::Wake {
+                    quiet: q,
+                    nudged: None,
+                });
+            }
+        }
         for q in over_limit {
             if self.background_woken_recently(&q, now) {
                 continue;
@@ -376,7 +441,9 @@ impl FleetCheck {
         for act in acts {
             match act {
                 Act::Nudge(q) => {
-                    let message = if q.stopped_mid {
+                    let message = if q.stopped_read {
+                        read_unanswered_nudge_message(q.idle)
+                    } else if q.stopped_mid {
                         stopped_mid_nudge_message(q.idle)
                     } else {
                         nudge_message(q.idle)
@@ -406,7 +473,7 @@ impl FleetCheck {
                     }
                 }
                 Act::Wake { quiet, nudged } => {
-                    let woken = if quiet.stopped_mid {
+                    let woken = if quiet.stopped_mid || quiet.stopped_read {
                         let screen = self.supervisor.screen(&quiet.project, &quiet.task).await;
                         let uncommitted = self
                             .supervisor
@@ -456,12 +523,44 @@ impl FleetCheck {
     /// provably running; "cannot tell" is nudged and woken at the
     /// usual times instead.
     async fn wake_background(&self, q: &Quiet) -> bool {
-        let note = format!(
-            "this worker reported `working` after its last done, then its turn ended, and \
-             it has been quiet for {} minutes with a background command still running. \
-             Look at it and unblock it: steer it, relaunch or cancel it, or ask the user.",
-            q.idle.as_secs() / 60
-        );
+        let mins = q.idle.as_secs() / 60;
+        let note = if q.stopped_mid {
+            format!(
+                "this worker reported `working` after its last done, then its turn ended, \
+                 and it has been quiet for {mins} minutes with a background command still \
+                 running. Look at it and unblock it: steer it, relaunch or cancel it, or \
+                 ask the user."
+            )
+        } else if q.stopped_read {
+            let mut note = format!(
+                "this worker read a message and ended its turn without reporting, and \
+                 has been quiet for {mins} minutes with a background command still running",
+            );
+            if let Some(message) = &q.read_message {
+                note.push_str(&format!(" (the message: {message})"));
+            }
+            note.push_str(
+                ". Look at it and unblock it: steer it, relaunch or cancel it, or ask \
+                 the user.",
+            );
+            note
+        } else if q.round_open {
+            // Still in a turn (a `working` report after `done`):
+            // the command runs, the turn has not ended.
+            format!(
+                "this worker is still in a turn with a background command still running, \
+                 and has been quiet for {mins} minutes. Look at it and unblock it: steer \
+                 it, relaunch or cancel it, or ask the user."
+            )
+        } else {
+            // From `background_waiting`: no open round, waiting
+            // after `done` (or on a decision), command still running.
+            format!(
+                "this worker is waiting with a background command still running, and \
+                 has been quiet for {mins} minutes. Look at it and unblock it: steer \
+                 it, relaunch or cancel it, or ask the user."
+            )
+        };
         deliver(
             &self.coordinator,
             q,
@@ -478,7 +577,27 @@ impl FleetCheck {
         screen: Option<&str>,
         uncommitted: Option<bool>,
     ) -> bool {
-        let note = stopped_mid_wake_note(q, nudged, screen, uncommitted);
+        let note = if q.stopped_read {
+            let mut note = format!(
+                "this worker read a message and ended its turn without reporting, and \
+                 has been quiet for {} minutes",
+                q.idle.as_secs() / 60
+            );
+            if let Some(message) = &q.read_message {
+                note.push_str(&format!(" (the message: {message})"));
+            }
+            wake_note_tail(
+                &mut note,
+                nudged,
+                screen,
+                uncommitted,
+                ". The round is still open: it has not reported done or asked. Look at it \
+                 and unblock it: steer it, relaunch or cancel it, or ask the user.",
+            );
+            note
+        } else {
+            stopped_mid_wake_note(q, nudged, screen, uncommitted)
+        };
         deliver(
             &self.coordinator,
             q,
@@ -530,6 +649,10 @@ mod tests {
             idle: Duration::from_secs(mins * 60),
             stopped_mid: false,
             round_open: false,
+            read_round: false,
+            read_round_nudged: false,
+            stopped_read: false,
+            read_message: None,
             last_report: None,
         }
     }
@@ -586,6 +709,18 @@ mod tests {
         assert_eq!(kinds(&plan.decide(&[q.clone()], AFTER, t0)), ["nudge"]);
         assert!(plan.decide(&[q.clone()], AFTER, t0 + mins(5)).is_empty());
         assert_eq!(kinds(&plan.decide(&[q], AFTER, t0 + mins(20))), ["wake"]);
+    }
+
+    #[test]
+    fn a_read_round_already_nudged_in_the_log_wakes_not_nudges_again() {
+        let plan = Plan::default();
+        let t0 = Instant::now();
+        let mut q = quiet("t", "g", 16);
+        q.read_round = true;
+        q.read_round_nudged = true;
+        q.round_open = true;
+        assert_eq!(kinds(&plan.decide(&[q.clone()], AFTER, t0)), ["wake"]);
+        assert!(plan.decide(&[q], AFTER, t0 + mins(5)).is_empty());
     }
 
     #[test]

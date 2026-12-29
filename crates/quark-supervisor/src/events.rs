@@ -164,6 +164,11 @@ pub enum SupervisorEvent {
         /// report was `working` after a `done`), not while waiting.
         #[serde(default, skip_serializing_if = "is_false")]
         stopped_mid: bool,
+        /// A background command that was still running when it was
+        /// parked, redacted and on one line; told to the worker
+        /// when it is woken. Older readers ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background_command: Option<String>,
     },
     /// The fleet check nudged a worker that stopped in the middle of a
     /// new round and it still did not report, and woke the coordinator

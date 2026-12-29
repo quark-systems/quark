@@ -741,6 +741,7 @@ async fn a_parked_worker_frees_its_slot_until_it_wakes() {
             generation: "g1".into(),
             idle_secs: 600,
             stopped_mid: false,
+            background_command: None,
         }))
         .await
         .unwrap();

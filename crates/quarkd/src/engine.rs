@@ -518,6 +518,18 @@ pub trait EngineAdapter: Send + Sync {
         Ok(false)
     }
 
+    /// Every message the worker read with no closing report since:
+    /// rounds open by reading, which hold a merge until a closing
+    /// report. Callers apply the same automatic-message and
+    /// before-merge exclusions as for unanswered messages.
+    async fn worker_read_unanswered(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+    ) -> Result<Vec<quark_systems::TaskMessage>, EngineError> {
+        Ok(Vec::new())
+    }
+
     /// The steering messages sent to a task's worker, oldest first, with
     /// whether the worker acknowledged each. Empty when the engine does not
     /// track them.
@@ -1448,6 +1460,8 @@ pub struct StubEngine {
     /// Engine task ids whose worker's newest report is `working`
     /// after a `done`.
     working_after_done: Mutex<HashSet<String>>,
+    /// Read-unanswered messages per engine task id.
+    read_unanswered: Mutex<HashMap<String, Vec<TaskMessage>>>,
     /// Local work past the head, per engine task id.
     local_work: Mutex<HashMap<String, LocalWork>>,
     /// Local work by `(engine task id, head sha)`, for follow-ups.
@@ -1529,6 +1543,17 @@ impl StubEngine {
             set.insert(task_id.into());
         } else {
             set.remove(task_id);
+        }
+    }
+
+    /// Read-unanswered messages for `task_id`; empty when the
+    /// round is closed.
+    pub fn set_worker_read_unanswered(&self, task_id: &str, messages: Vec<TaskMessage>) {
+        let mut map = self.read_unanswered.lock().unwrap();
+        if messages.is_empty() {
+            map.remove(task_id);
+        } else {
+            map.insert(task_id.into(), messages);
         }
     }
 
@@ -2310,6 +2335,20 @@ impl EngineAdapter for StubEngine {
         task_id: &str,
     ) -> Result<bool, EngineError> {
         Ok(self.working_after_done.lock().unwrap().contains(task_id))
+    }
+
+    async fn worker_read_unanswered(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+    ) -> Result<Vec<TaskMessage>, EngineError> {
+        Ok(self
+            .read_unanswered
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn open_decisions(

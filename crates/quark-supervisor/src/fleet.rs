@@ -68,6 +68,14 @@ pub struct Steer {
     /// undo it.
     #[serde(default)]
     pub answered_by: Option<String>,
+    /// Read (`busy` or a pull request named) with no closing report
+    /// since: the end of a turn sets `answered_at` but does not
+    /// close the round. Cleared only by a closing report (done,
+    /// failed, blocked or a question), a hand-over, or a park of
+    /// this generation, so an upgrade does not re-open rounds a
+    /// worker already parked under the old rule.
+    #[serde(default)]
+    pub read_unanswered: bool,
 }
 
 /// The opening of a fleet-check nudge: a message about the old worker's
@@ -115,6 +123,33 @@ impl Steer {
             read_at: None,
             answered_at: None,
             answered_by: None,
+            read_unanswered: false,
+        }
+    }
+
+    /// Delivered and read with no closing report since: the
+    /// one test for a read-unanswered message.
+    pub fn is_read_unanswered(&self) -> bool {
+        self.delivered_to.is_some()
+            && self.read_at.is_some()
+            && self.read_unanswered
+            && !self.text.starts_with(FLEET_CHECK_NUDGE_PREFIX)
+    }
+
+    /// Whether `message` closes a round: a closing report, not the
+    /// end of a turn. `done`, `failed`, `blocked` (waiting on a
+    /// decision) and a question to the coordinator close it;
+    /// `working` and the signals do not.
+    pub fn is_closing_report(message: &WorkerMessage) -> bool {
+        match message {
+            WorkerMessage::Done { .. }
+            | WorkerMessage::Review { .. }
+            | WorkerMessage::Ask { .. } => true,
+            WorkerMessage::Report { state, .. } => matches!(
+                state.to_ascii_lowercase().as_str(),
+                "done" | "failed" | "blocked" | "needs-decision" | "paused"
+            ),
+            _ => false,
         }
     }
 
@@ -128,6 +163,33 @@ impl Steer {
         } else {
             SteerStatus::Queued
         }
+    }
+
+    /// Whether a worker message at `seq` (from a status file at
+    /// `file`) comes after this message was typed in: past the
+    /// delivery's sequence, and not a status-file line that was
+    /// already there when the message was typed. A line in a
+    /// different file (a later generation's status file, or a
+    /// replaced one) is not below the mark and counts. The one
+    /// test, for [`Steer::acknowledge`] and for closing a read
+    /// round, so the two cannot drift.
+    fn comes_after_delivery(
+        &self,
+        seq: Seq,
+        file: Option<&quark_core::worker::StatusMark>,
+    ) -> bool {
+        if self.delivered_seq.is_some_and(|d| seq <= d) {
+            return false;
+        }
+        if let (Some(mark), Some(file)) = (&self.delivered_mark, file) {
+            // At or below the mark's epoch: a reader rebuilt after a
+            // restart starts at epoch zero, below a persisted mark's
+            // epoch, and its pre-delivery lines still fall under it.
+            if mark.identity == file.identity && file.epoch <= mark.epoch && file.len <= mark.len {
+                return false;
+            }
+        }
+        true
     }
 
     /// A worker message from `generation` at `seq`: a turn starting, or
@@ -144,42 +206,42 @@ impl Steer {
         file: Option<&quark_core::worker::StatusMark>,
     ) {
         if self.delivered_to.as_deref() != Some(generation)
-            || self.delivered_seq.is_some_and(|d| seq <= d)
             || self.answered_at.is_some()
+            || !self.comes_after_delivery(seq, file)
         {
             return;
-        }
-        // A status-file line at or below the file as it stood when this
-        // message was typed was already there before the message was
-        // typed, however late it is polled: it never answers it. A line
-        // in a different file (replaced or cut and re-created) is not
-        // below the mark and answers as before. With no mark (older
-        // delivery, or the file could not be read) the sequence guard
-        // above is all there is.
-        if let (Some(mark), Some(file)) = (&self.delivered_mark, file) {
-            // At or below the mark's epoch: a reader rebuilt after a
-            // restart starts at epoch zero, below a persisted mark's
-            // epoch, and its pre-delivery lines still fall under it.
-            if mark.identity == file.identity && file.epoch <= mark.epoch && file.len <= mark.len {
-                return;
-            }
         }
         match message {
             // The agent starting says nothing about a message.
             WorkerMessage::Signal { signal } if signal == "ready" => {}
             WorkerMessage::Signal { signal } if signal == "busy" => {
                 self.read_at.get_or_insert(at);
+                if !self.text.starts_with(FLEET_CHECK_NUDGE_PREFIX) {
+                    self.read_unanswered = true;
+                }
             }
             // Naming a pull request shows the worker has seen the
             // message, like `busy`, but says nothing about finishing
             // the work it started on.
             WorkerMessage::PullRequest { .. } => {
                 self.read_at.get_or_insert(at);
+                if !self.text.starts_with(FLEET_CHECK_NUDGE_PREFIX) {
+                    self.read_unanswered = true;
+                }
             }
             _ => {
                 self.read_at.get_or_insert(at);
                 self.answered_at = Some(at);
                 self.answered_by = Some(generation.to_string());
+                // Any other message shows reading: a `turn_end`
+                // or a `working` report from a harness that never
+                // sends `busy` (Codex, Grok, Kimi) still read the
+                // message. Only a closing report ends the round.
+                if !Steer::is_closing_report(message)
+                    && !self.text.starts_with(FLEET_CHECK_NUDGE_PREFIX)
+                {
+                    self.read_unanswered = true;
+                }
             }
         }
     }
@@ -218,6 +280,9 @@ pub struct Parked {
     /// Parked after stopping before reporting done, not while waiting.
     #[serde(default)]
     pub stopped_mid: bool,
+    /// Redacted, one-line background command stopped with it, if any.
+    #[serde(default)]
+    pub background_command: Option<String>,
 }
 
 /// A session check that could not tell whether the conversation still
@@ -408,7 +473,14 @@ impl Worker {
             .iter()
             .filter(|s| {
                 s.delivered_to.is_some()
-                    && s.answered_at.is_none()
+                    // A message whose turn ended without a closing
+                    // report keeps its round open (`read_unanswered`)
+                    // even though the turn end set `answered_at`: a
+                    // fresh session has none of the history, so it
+                    // goes again. A resumed session already holds
+                    // a message it read, so the `read_at` exclusion
+                    // below still leaves it out.
+                    && (s.answered_at.is_none() || s.read_unanswered)
                     && !s.text.starts_with(FLEET_CHECK_NUDGE_PREFIX)
                     && !(resume && s.read_at.is_some())
             })
@@ -513,11 +585,51 @@ impl Worker {
     pub fn round_open(&self) -> bool {
         self.current.is_some()
             && (self.working_after_done()
+                || self.read_unanswered_round()
                 || self.steers.iter().any(|s| {
                     s.delivered_to.is_some()
                         && s.answered_at.is_none()
                         && !s.text.starts_with(FLEET_CHECK_NUDGE_PREFIX)
                 }))
+    }
+
+    /// The newest message delivered and read with no closing
+    /// report since. The end of a turn does not close it, and
+    /// the fleet check's own nudge never opens one.
+    pub fn read_unanswered_steer(&self) -> Option<&Steer> {
+        self.steers.iter().rev().find(|s| s.is_read_unanswered())
+    }
+
+    /// Whether a message was delivered and read with no closing
+    /// report since.
+    pub fn read_unanswered_round(&self) -> bool {
+        self.read_unanswered_steer().is_some()
+    }
+
+    /// Whether a fleet-check nudge was already sent about the
+    /// read-unanswered message: a nudge delivered after it was
+    /// read. Recorded in the log, so a restart does not nudge
+    /// about the same message twice.
+    pub fn read_round_nudged(&self) -> bool {
+        let Some(steer) = self.read_unanswered_steer() else {
+            return false;
+        };
+        let Some(read_at) = steer.read_at else {
+            return false;
+        };
+        self.steers.iter().any(|s| {
+            s.text.starts_with(FLEET_CHECK_NUDGE_PREFIX)
+                && s.delivered_at.is_some_and(|d| d > read_at)
+        })
+    }
+
+    /// Whether the worker stopped with a read message unclosed:
+    /// turn ended, live generation, round open by reading.
+    pub fn stopped_read(&self) -> bool {
+        let Some(g) = self.current.as_ref() else {
+            return false;
+        };
+        g.exited.is_none() && !g.in_turn && self.read_unanswered_round()
     }
 
     /// The newest message delivered to the current generation that
@@ -643,6 +755,9 @@ impl Worker {
                 if matches!(cause, Cause::Spawn) {
                     self.last_report = None;
                     self.done_seen = false;
+                    for s in &mut self.steers {
+                        s.read_unanswered = false;
+                    }
                 }
                 // A new launch starts clean: no warnings, no retry count.
                 self.warnings.clear();
@@ -740,6 +855,7 @@ impl Worker {
                             s.answered_at = None;
                             s.answered_by = None;
                         }
+                        s.read_unanswered = false;
                         s.delivered_to = Some(generation);
                         s.delivered_at = Some(at);
                         s.delivered_seq = Some(seq);
@@ -792,8 +908,20 @@ impl Worker {
             SupervisorEvent::Parked {
                 generation,
                 stopped_mid,
+                background_command,
                 ..
             } => {
+                // A generation already parked under the old rule
+                // (not stopped_mid) must not re-open a read round
+                // on upgrade. A told park with stopped_mid keeps
+                // the round open: the message is still unanswered
+                // and the merge hold must stand until a closing
+                // report after the wake.
+                if !stopped_mid && self.current.as_ref().is_some_and(|g| g.id == generation) {
+                    for s in &mut self.steers {
+                        s.read_unanswered = false;
+                    }
+                }
                 if let Some(g) = self.current.as_mut().filter(|g| g.id == generation) {
                     g.in_turn = false;
                 }
@@ -802,6 +930,7 @@ impl Worker {
                         generation,
                         since: at,
                         stopped_mid,
+                        background_command,
                     });
                 }
             }
@@ -1059,6 +1188,24 @@ impl ReadModel for Fleet {
                         // silently on the first wake.
                         if w.record_report(&env.generation, at, &env.message) {
                             w.mid_round_woken = None;
+                        }
+                        if Steer::is_closing_report(&env.message) {
+                            // Only a report that comes after the
+                            // delivery closes the round: a stale
+                            // status-file line, polled late, was
+                            // written before the message was typed
+                            // and closes nothing. A report from a
+                            // later generation still closes an
+                            // earlier delivery: its status file is
+                            // another one, so the mark does not
+                            // apply.
+                            for s in &mut w.steers {
+                                if s.is_read_unanswered()
+                                    && s.comes_after_delivery(event.seq, env.file.as_ref())
+                                {
+                                    s.read_unanswered = false;
+                                }
+                            }
                         }
                     }
                     if let Some(g) = w
@@ -1672,6 +1819,7 @@ mod tests {
                     generation: "g1".into(),
                     idle_secs: 600,
                     stopped_mid: false,
+                    background_command: None,
                 },
             ))
             .await
@@ -2078,6 +2226,803 @@ mod tests {
             .get(&ProjectId::from("p"), &TaskId::from("t1"))
             .unwrap();
         assert!(!w.round_open());
+    }
+
+    #[tokio::test]
+    async fn read_message_keeps_round_open_after_turn_end_until_closing_report() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let get = |fleet: &Fleet| {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+        };
+        fleet
+            .apply(&worker_event(
+                3,
+                "t1",
+                "g1",
+                sys_ts(110),
+                WorkerMessage::Done {
+                    summary: "done".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        for (seq, e) in [
+            (
+                4,
+                SupervisorEvent::Steer {
+                    id: "s1".into(),
+                    text: "fix it".into(),
+                    start_id: None,
+                },
+            ),
+            (
+                5,
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet
+                .apply(&supervisor_event(seq, "t1", sys_ts(120), e))
+                .await
+                .unwrap();
+        }
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g1",
+                sys_ts(130),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                7,
+                "t1",
+                "g1",
+                sys_ts(140),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(
+            get(&fleet).round_open(),
+            "turn end alone does not close a read round"
+        );
+        assert!(get(&fleet).stopped_read());
+        // A second message read also keeps it open; a done closes both.
+        for (seq, e) in [
+            (
+                8,
+                SupervisorEvent::Steer {
+                    id: "s2".into(),
+                    text: "again".into(),
+                    start_id: None,
+                },
+            ),
+            (
+                9,
+                SupervisorEvent::Delivered {
+                    id: "s2".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet
+                .apply(&supervisor_event(seq, "t1", sys_ts(150), e))
+                .await
+                .unwrap();
+        }
+        fleet
+            .apply(&worker_event(
+                10,
+                "t1",
+                "g1",
+                sys_ts(160),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!get(&fleet).read_round_nudged());
+        fleet
+            .apply(&worker_event(
+                11,
+                "t1",
+                "g1",
+                sys_ts(170),
+                WorkerMessage::Done {
+                    summary: "done again".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!get(&fleet).round_open(), "done closes the read round");
+        // A question also closes a read round.
+        for (seq, e) in [
+            (
+                12,
+                SupervisorEvent::Steer {
+                    id: "s3".into(),
+                    text: "q".into(),
+                    start_id: None,
+                },
+            ),
+            (
+                13,
+                SupervisorEvent::Delivered {
+                    id: "s3".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet
+                .apply(&supervisor_event(seq, "t1", sys_ts(180), e))
+                .await
+                .unwrap();
+        }
+        fleet
+            .apply(&worker_event(
+                14,
+                "t1",
+                "g1",
+                sys_ts(190),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(get(&fleet).round_open());
+        fleet
+            .apply(&worker_event(
+                15,
+                "t1",
+                "g1",
+                sys_ts(200),
+                WorkerMessage::Ask {
+                    key: "k".into(),
+                    question: "which?".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!get(&fleet).round_open());
+        // A fleet-check nudge never opens a round.
+        for (seq, e) in [
+            (
+                16,
+                SupervisorEvent::Steer {
+                    id: "n1".into(),
+                    text: format!("{FLEET_CHECK_NUDGE_PREFIX} quiet"),
+                    start_id: None,
+                },
+            ),
+            (
+                17,
+                SupervisorEvent::Delivered {
+                    id: "n1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet
+                .apply(&supervisor_event(seq, "t1", sys_ts(210), e))
+                .await
+                .unwrap();
+        }
+        fleet
+            .apply(&worker_event(
+                18,
+                "t1",
+                "g1",
+                sys_ts(220),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!get(&fleet).round_open());
+    }
+
+    #[tokio::test]
+    async fn turn_end_and_working_report_without_busy_still_open_a_read_round() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let get = |fleet: &Fleet| {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+        };
+        for (seq, e) in [
+            (
+                3,
+                SupervisorEvent::Steer {
+                    id: "s1".into(),
+                    text: "fix".into(),
+                    start_id: None,
+                },
+            ),
+            (
+                4,
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet
+                .apply(&supervisor_event(seq, "t1", sys_ts(110), e))
+                .await
+                .unwrap();
+        }
+        // No busy: the end of the turn alone still read it.
+        fleet
+            .apply(&worker_event(
+                5,
+                "t1",
+                "g1",
+                sys_ts(120),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(get(&fleet).round_open());
+        assert!(get(&fleet).stopped_read());
+        // A working report also reads, without closing.
+        for (seq, e) in [
+            (
+                6,
+                SupervisorEvent::Steer {
+                    id: "s2".into(),
+                    text: "again".into(),
+                    start_id: None,
+                },
+            ),
+            (
+                7,
+                SupervisorEvent::Delivered {
+                    id: "s2".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet
+                .apply(&supervisor_event(seq, "t1", sys_ts(130), e))
+                .await
+                .unwrap();
+        }
+        fleet
+            .apply(&worker_event(
+                8,
+                "t1",
+                "g1",
+                sys_ts(140),
+                WorkerMessage::Report {
+                    pull_requests: Vec::new(),
+                    state: "working".into(),
+                    note: "on it".into(),
+                    key: None,
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(get(&fleet).round_open());
+    }
+
+    #[tokio::test]
+    async fn a_stale_done_line_does_not_close_a_read_round_but_a_fresh_one_does() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let get = |fleet: &Fleet| {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+        };
+        let mark = quark_core::worker::StatusMark {
+            identity: "file-1".into(),
+            len: 10,
+            epoch: 0,
+        };
+        fleet
+            .apply(&supervisor_event(
+                3,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Steer {
+                    id: "s1".into(),
+                    text: "fix it".into(),
+                    start_id: None,
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&supervisor_event(
+                4,
+                "t1",
+                sys_ts(115),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: Some(mark.clone()),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                5,
+                "t1",
+                "g1",
+                sys_ts(120),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g1",
+                sys_ts(130),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(get(&fleet).round_open());
+        // A `done` line at or below the delivery mark, polled
+        // after the turn ended: written before the message was
+        // typed, so it closes nothing.
+        let stale = |seq: u64, len: u64| {
+            let env = WorkerEnvelope {
+                task: TaskId::from("t1"),
+                generation: "g1".into(),
+                via: Transport::File,
+                message: WorkerMessage::Done {
+                    summary: "old done".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+                file: Some(quark_core::worker::StatusMark {
+                    identity: "file-1".into(),
+                    len,
+                    epoch: 0,
+                }),
+            };
+            let mut e = NewEvent::typed(
+                HostId::from("h"),
+                ProjectId::from("p"),
+                Some(TaskId::from("t1")),
+                kinds::WORKER,
+                &env,
+            )
+            .unwrap()
+            .with_seq(Seq(seq));
+            e.ts = sys_ts(140).into();
+            e
+        };
+        fleet.apply(&stale(7, 10)).await.unwrap();
+        assert!(
+            get(&fleet).round_open(),
+            "a stale done line must not close the round"
+        );
+        // A line past the mark does.
+        fleet.apply(&stale(8, 11)).await.unwrap();
+        assert!(!get(&fleet).round_open(), "a fresh done closes the round");
+    }
+
+    #[tokio::test]
+    async fn a_done_from_a_later_generation_closes_an_earlier_read_round() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let get = |fleet: &Fleet| {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+        };
+        for (seq, e) in [
+            (
+                3,
+                SupervisorEvent::Steer {
+                    id: "s1".into(),
+                    text: "fix it".into(),
+                    start_id: None,
+                },
+            ),
+            (
+                4,
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: Some(quark_core::worker::StatusMark {
+                        identity: "file-1".into(),
+                        len: 10,
+                        epoch: 0,
+                    }),
+                },
+            ),
+        ] {
+            fleet
+                .apply(&supervisor_event(seq, "t1", sys_ts(110), e))
+                .await
+                .unwrap();
+        }
+        fleet
+            .apply(&worker_event(
+                5,
+                "t1",
+                "g1",
+                sys_ts(120),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g1",
+                sys_ts(130),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(get(&fleet).round_open());
+        // A new generation resumes; its status file is another
+        // one, so the mark does not apply.
+        fleet
+            .apply(&supervisor_event(
+                7,
+                "t1",
+                sys_ts(140),
+                SupervisorEvent::Launched {
+                    generation: "g2".into(),
+                    session: SessionId("s-g2".into()),
+                    backend: "tmux".into(),
+                    cause: Cause::Recover,
+                    dir: PathBuf::from("/tmp/w2"),
+                    harness: "codex".into(),
+                    model: None,
+                    effort: None,
+                    agent_session: None,
+                    token_hash: None,
+                    start_id: None,
+                },
+            ))
+            .await
+            .unwrap();
+        let env = WorkerEnvelope {
+            task: TaskId::from("t1"),
+            generation: "g2".into(),
+            via: Transport::File,
+            message: WorkerMessage::Done {
+                summary: "done from g2".into(),
+                pull_request: None,
+                more_pull_requests: Vec::new(),
+            },
+            file: Some(quark_core::worker::StatusMark {
+                identity: "file-2".into(),
+                len: 1,
+                epoch: 0,
+            }),
+        };
+        let mut e = NewEvent::typed(
+            HostId::from("h"),
+            ProjectId::from("p"),
+            Some(TaskId::from("t1")),
+            kinds::WORKER,
+            &env,
+        )
+        .unwrap()
+        .with_seq(Seq(8));
+        e.ts = sys_ts(150).into();
+        fleet.apply(&e).await.unwrap();
+        assert!(
+            !get(&fleet).round_open(),
+            "a later generation's done closes it"
+        );
+    }
+
+    #[tokio::test]
+    async fn parked_stopped_mid_keeps_the_round_open_until_a_closing_report() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        for (seq, e) in [
+            (
+                3,
+                SupervisorEvent::Steer {
+                    id: "s1".into(),
+                    text: "fix".into(),
+                    start_id: None,
+                },
+            ),
+            (
+                4,
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet
+                .apply(&supervisor_event(seq, "t1", sys_ts(110), e))
+                .await
+                .unwrap();
+        }
+        fleet
+            .apply(&worker_event(
+                5,
+                "t1",
+                "g1",
+                sys_ts(120),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g1",
+                sys_ts(130),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&supervisor_event(
+                7,
+                "t1",
+                sys_ts(140),
+                SupervisorEvent::Parked {
+                    generation: "g1".into(),
+                    idle_secs: 600,
+                    stopped_mid: true,
+                    background_command: None,
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+                .round_open(),
+            "a told stopped_mid park must not close the round"
+        );
+        fleet
+            .apply(&worker_event(
+                8,
+                "t1",
+                "g1",
+                sys_ts(150),
+                WorkerMessage::Done {
+                    summary: "done".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap()
+            .round_open());
+    }
+
+    #[tokio::test]
+    async fn a_read_unanswered_message_is_handed_to_a_fresh_session_not_a_resume() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let get = |fleet: &Fleet| {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+        };
+        for (seq, e) in [
+            (
+                3,
+                SupervisorEvent::Steer {
+                    id: "s1".into(),
+                    text: "fix it".into(),
+                    start_id: None,
+                },
+            ),
+            (
+                4,
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet
+                .apply(&supervisor_event(seq, "t1", sys_ts(110), e))
+                .await
+                .unwrap();
+        }
+        fleet
+            .apply(&worker_event(
+                5,
+                "t1",
+                "g1",
+                sys_ts(120),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g1",
+                sys_ts(130),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let w = get(&fleet);
+        assert!(w.round_open());
+        assert_eq!(
+            w.handed_over(false)
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1"],
+            "a fresh session gets the unclosed request again"
+        );
+        assert!(
+            w.handed_over(true).is_empty(),
+            "a resumed session already holds it"
+        );
+        // A closing report ends it for both.
+        fleet
+            .apply(&worker_event(
+                7,
+                "t1",
+                "g1",
+                sys_ts(140),
+                WorkerMessage::Done {
+                    summary: "done".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(get(&fleet).handed_over(false).is_empty());
+    }
+
+    #[tokio::test]
+    async fn parked_generation_does_not_reopen_a_read_round_on_upgrade() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        for (seq, e) in [
+            (
+                3,
+                SupervisorEvent::Steer {
+                    id: "s1".into(),
+                    text: "fix".into(),
+                    start_id: None,
+                },
+            ),
+            (
+                4,
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: None,
+                },
+            ),
+        ] {
+            fleet
+                .apply(&supervisor_event(seq, "t1", sys_ts(110), e))
+                .await
+                .unwrap();
+        }
+        fleet
+            .apply(&worker_event(
+                5,
+                "t1",
+                "g1",
+                sys_ts(120),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g1",
+                sys_ts(130),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap()
+            .round_open());
+        fleet
+            .apply(&supervisor_event(
+                7,
+                "t1",
+                sys_ts(140),
+                SupervisorEvent::Parked {
+                    generation: "g1".into(),
+                    idle_secs: 600,
+                    stopped_mid: false,
+                    background_command: None,
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap()
+            .round_open());
     }
 
     #[tokio::test]

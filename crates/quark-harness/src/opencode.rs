@@ -175,6 +175,29 @@ pub fn running_jobs(db: &Path, id: &str, since_ms: i64) -> BackgroundJobs {
     }
 }
 
+/// The first running job's kind and title, when the table can be
+/// read. The title is the only human text the row carries; callers
+/// redact and shorten it before it reaches an event or a message.
+pub fn running_job_detail(db: &Path, id: &str, since_ms: i64) -> Option<(String, Option<String>)> {
+    if !well_formed_session_id(id) || !db.exists() {
+        return None;
+    }
+    read_only(db, |con| {
+        let mut stmt = con.prepare(
+            "SELECT kind, title FROM job WHERE status = 'running' AND time_created >= ?1 \
+             AND (session_id = ?2 OR child_session_id = ?2) LIMIT 1",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![since_ms, id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some((row.get(0)?, row.get(1)?)))
+        } else {
+            Ok(None)
+        }
+    })
+    .ok()
+    .flatten()
+}
+
 /// One process-table row: `(pid, ppid, argv)`.
 pub type ProcRow = (u32, u32, Vec<String>);
 

@@ -2440,22 +2440,61 @@ impl PrCenter {
     /// round whose worker can no longer answer; `TaskGone` is a task the
     /// engine no longer knows, which neither holds nor keeps a task
     /// open; `Unknown` is a check that could not be made.
-    async fn unfinished_round(&self, ws: &WorkspaceRef, task: &str) -> RoundState {
-        match self.engine.worker_working_after_done(ws, task).await {
-            Ok(true) => match self.engine.worker_can_answer(ws, task).await {
-                Ok(true) => RoundState::Still,
-                Ok(false) => RoundState::Gone,
-                Err(crate::engine::EngineError::TaskNotFound(_)) => RoundState::TaskGone,
-                Err(e) => {
-                    tracing::debug!(error = %e, "worker liveness not read");
-                    RoundState::Unknown
-                }
-            },
-            Ok(false) => RoundState::NoRound,
-            Err(crate::engine::EngineError::TaskNotFound(_)) => RoundState::TaskGone,
+    async fn unfinished_round(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+        pr: &PullRequest,
+    ) -> RoundState {
+        self.unfinished_round_detail(ws, task, pr).await.0
+    }
+
+    /// [`Self::unfinished_round`], with the qualifying read
+    /// messages when the round is open by reading, so the hold's
+    /// reason can name each one. One check for `merge_holds` and
+    /// `leftovers_made`. The same automatic-message and
+    /// before-merge exclusions `merge_holds` applies to unanswered
+    /// messages apply here, so an automatic message or one sent
+    /// after the merge neither holds nor keeps the task open.
+    async fn unfinished_round_detail(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+        pr: &PullRequest,
+    ) -> (RoundState, Vec<quark_systems::TaskMessage>) {
+        let working = match self.engine.worker_working_after_done(ws, task).await {
+            Ok(v) => v,
+            Err(crate::engine::EngineError::TaskNotFound(_)) => {
+                return (RoundState::TaskGone, Vec::new());
+            }
             Err(e) => {
                 tracing::debug!(error = %e, "working-after-done not read");
-                RoundState::Unknown
+                return (RoundState::Unknown, Vec::new());
+            }
+        };
+        let read = match self.engine.worker_read_unanswered(ws, task).await {
+            Ok(v) => v
+                .into_iter()
+                .filter(|m| !automatic_message(&m.text, &pr.url) && before_merge(m, pr))
+                .collect::<Vec<_>>(),
+            Err(crate::engine::EngineError::TaskNotFound(_)) => {
+                return (RoundState::TaskGone, Vec::new());
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "read-unanswered not read");
+                return (RoundState::Unknown, Vec::new());
+            }
+        };
+        if !working && read.is_empty() {
+            return (RoundState::NoRound, Vec::new());
+        }
+        match self.engine.worker_can_answer(ws, task).await {
+            Ok(true) => (RoundState::Still, read),
+            Ok(false) => (RoundState::Gone, read),
+            Err(crate::engine::EngineError::TaskNotFound(_)) => (RoundState::TaskGone, read),
+            Err(e) => {
+                tracing::debug!(error = %e, "worker liveness not read");
+                (RoundState::Unknown, read)
             }
         }
     }
@@ -2472,7 +2511,7 @@ impl PrCenter {
         let Ok((ws, task)) = owner_target(owner) else {
             return LeftoversState::Unknown;
         };
-        match self.unfinished_round(&ws, &task).await {
+        match self.unfinished_round(&ws, &task, pr).await {
             RoundState::Still => return LeftoversState::Still,
             RoundState::Unknown => return LeftoversState::Unknown,
             _ => {}
@@ -2600,6 +2639,7 @@ impl PrCenter {
             return MergeHolds::default();
         };
         let mut found = MergeHolds::default();
+        let mut already_named: HashSet<String> = HashSet::new();
         match self.engine.messages(&ws, &task).await {
             Ok(messages) => {
                 let unanswered: Vec<String> = messages
@@ -2610,6 +2650,7 @@ impl PrCenter {
                             && before_merge(m, pr)
                     })
                     .map(|m| {
+                        already_named.insert(m.id.clone());
                         format!(
                             "a message the worker has not answered: {}",
                             first_line(&m.text)
@@ -2671,19 +2712,49 @@ impl PrCenter {
         // that report is newest, as an unanswered message does: only
         // while a worker can answer, so a worker gone for good does
         // not hold a merge for ever.
-        match self.unfinished_round(&ws, &task).await {
-            RoundState::Still => found.blocking.push(
-                "the worker reported working after its last done, and its new round \
-                 has not reported done yet"
-                    .to_string(),
-            ),
-            RoundState::Gone => found.unanswerable.push(
-                "the worker reported working after its last done, and its new round \
-                 has not reported done yet"
-                    .to_string(),
-            ),
-            RoundState::Unknown => found.unknown = true,
-            RoundState::NoRound | RoundState::TaskGone => {}
+        match self.unfinished_round_detail(&ws, &task, pr).await {
+            (RoundState::Still, read) => {
+                let had_read = !read.is_empty();
+                let read: Vec<_> = read
+                    .into_iter()
+                    .filter(|m| !already_named.contains(&m.id))
+                    .collect();
+                for m in &read {
+                    found.blocking.push(format!(
+                        "the worker read a message and has not reported done or asked about it: {}",
+                        first_line(&m.text)
+                    ));
+                }
+                if !had_read {
+                    found.blocking.push(
+                        "the worker reported working after its last done, and its new round \
+                         has not reported done yet"
+                            .to_string(),
+                    );
+                }
+            }
+            (RoundState::Gone, read) => {
+                let had_read = !read.is_empty();
+                let read: Vec<_> = read
+                    .into_iter()
+                    .filter(|m| !already_named.contains(&m.id))
+                    .collect();
+                for m in &read {
+                    found.unanswerable.push(format!(
+                        "the worker read a message and has not reported done or asked about it: {}",
+                        first_line(&m.text)
+                    ));
+                }
+                if !had_read {
+                    found.unanswerable.push(
+                        "the worker reported working after its last done, and its new round \
+                         has not reported done yet"
+                            .to_string(),
+                    );
+                }
+            }
+            (RoundState::Unknown, _) => found.unknown = true,
+            (RoundState::NoRound, _) | (RoundState::TaskGone, _) => {}
         }
         if let Some(head) = pr.head_sha.as_deref() {
             let query = self.local_work_query(owner, head).await;
