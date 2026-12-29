@@ -2058,6 +2058,34 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
         // host_unasked_tells, at version 83 (with 0083_task_warnings
         // present). The first Store::open migrated to the latest, so the
         // newer tables are dropped to make the upgrade run again.
+        // 0097 adds attribution columns to projects/tasks: drop
+        // them (and its tables) so the upgrade runs again too.
+        let mut drop_cols = String::new();
+        for table in ["projects", "tasks"] {
+            for col in [
+                "started_by_kind",
+                "started_by_ref",
+                "started_by_issuer",
+                "started_by_subject",
+                "started_by_name",
+                "started_by_proof",
+                "accountable_source",
+                "accountable_issuer",
+                "accountable_subject",
+                "accountable_name",
+                "accountable_proof",
+                "provenance_device_id",
+                "started_by_id",
+                "accountable_id",
+            ] {
+                drop_cols.push_str(&format!("ALTER TABLE {table} DROP COLUMN {col};\n"));
+            }
+        }
+        drop_cols.push_str(
+            "DROP TABLE IF EXISTS pending_task_attribution;\nDROP TABLE IF EXISTS declared_person;
+DROP TABLE IF EXISTS attribution_key;",
+        );
+        conn.execute_batch(&drop_cols).unwrap();
         conn.execute_batch(
             "DROP TABLE pairing_codes;
              DROP TABLE paired_devices;

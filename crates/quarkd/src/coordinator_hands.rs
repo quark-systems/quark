@@ -1671,6 +1671,41 @@ impl Hands for EngineHands {
                         });
                     }
                 };
+                // The coordinator started this task on its own. The
+                // accountable person is the Project's owner as they
+                // are NOW (a change of owner since the first task
+                // must not keep sending new work to the former
+                // owner); older tasks keep their own copy. Only a
+                // turn surely opened by one verified person's
+                // message would name that person instead — Quark
+                // cannot tell that today, so the owner (else the
+                // declared person on a Quark without sign-in) is
+                // used. A failure to record attribution must not
+                // lose the start itself.
+                {
+                    let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                    let tid = start.task_id.clone();
+                    if let Err(e) = blocking(move || {
+                        let owner = store.project_owner(&pid)?;
+                        let local = store.local_person()?;
+                        let accountable = crate::store::attribution::accountable_for(
+                            None,
+                            owner.as_ref(),
+                            local.as_ref(),
+                        );
+                        store.record_task_start(
+                            &pid,
+                            &tid,
+                            crate::store::attribution::StarterInput::Coordinator,
+                            &accountable,
+                            None,
+                        )
+                    })
+                    .await
+                    {
+                        tracing::warn!(error = %e, "recording task start attribution failed");
+                    }
+                }
                 let mut out = match (&start.outcome, agent) {
                     (StartOutcome::Escalated { reason }, Some(a)) => {
                         named_cannot_run(&start.task_id, a, reason)

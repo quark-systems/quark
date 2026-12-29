@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 
+use crate::{Accountable, StartedBy};
+
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -80,6 +82,14 @@ pub struct Project {
     /// memory, and raises cross-team decisions there. One level only.
     #[serde(default)]
     pub parent_id: Option<String>,
+    /// What started this Project (its coordinator's first generation);
+    /// absent when not known. A creation snapshot, never rewritten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<StartedBy>,
+    /// Who was accountable for this Project at creation; absent when
+    /// not known. A snapshot, not the live owner (see the owner API).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accountable: Option<Accountable>,
     pub created_at: String,
     pub updated_at: String,
 }

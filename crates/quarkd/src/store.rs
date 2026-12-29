@@ -25,6 +25,7 @@ use crate::now_rfc3339;
 mod accounts;
 mod artifact_comments;
 mod artifacts;
+pub mod attribution;
 mod beads;
 mod cloud_accounts;
 mod collections;
@@ -219,6 +220,11 @@ pub struct Store {
     /// control plane is configured; empty stored owner issuers stand
     /// for it (see `crate::person::records_match`).
     own_issuer: Mutex<Option<String>>,
+    /// `(instance_id, local_calls_are_declared)` set at start:
+    /// whether a call without a person is the declared person.
+    /// Unset means no instance id was recorded, so `local_person`
+    /// returns `None` (not known) rather than inventing one.
+    local_calls_are_declared: Mutex<Option<(String, bool)>>,
 }
 
 impl Store {
@@ -248,12 +254,33 @@ impl Store {
             bus,
             activity: Mutex::new(Default::default()),
             own_issuer: Mutex::new(None),
+            local_calls_are_declared: Mutex::new(None),
         })
     }
 
     /// This Quark's own Quark Cloud address, when set at start.
     pub fn own_issuer(&self) -> Option<String> {
         self.own_issuer.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Records this Quark's instance id and whether a call without
+    /// a person is the declared person (see
+    /// `Config::local_calls_are_declared`).
+    pub fn set_local_calls_are_declared(&self, instance_id: &str, local_calls_are_declared: bool) {
+        if let Ok(mut g) = self.local_calls_are_declared.lock() {
+            *g = Some((instance_id.to_owned(), local_calls_are_declared));
+        }
+    }
+
+    /// Whether a call without a person is the declared person;
+    /// unset (in-memory tests, a desktop Quark) means no gate
+    /// verifies a person.
+    pub fn local_calls_are_declared(&self) -> bool {
+        self.local_calls_are_declared
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .is_some_and(|(_, declared)| declared)
     }
 
     pub fn set_own_issuer(&self, issuer: &str) {
@@ -604,6 +631,8 @@ impl Store {
                 icon: None,
                 icon_color: None,
                 parent_id: None,
+                started_by: None,
+                accountable: None,
                 created_at: now.clone(),
                 updated_at: now,
             };
@@ -989,7 +1018,8 @@ impl Store {
                 let parked_at = et.parked_at.map(rfc3339_at);
                 match existing.get(&et.id) {
                     None => {
-                        let task = Task {
+                        let mut task_pending_device: Option<String> = None;
+                        let mut task = Task {
                             id: new_id("tsk"),
                             project_id: project_id.to_string(),
                             title: et.title.clone(),
@@ -1014,15 +1044,35 @@ impl Store {
                             } else {
                                 et.warnings.clone()
                             },
+                            started_by: None,
+                            accountable: None,
                             created_at: now.clone(),
                             updated_at: now,
                         };
+                        // A start recorded before this row existed is
+                        // held in pending_task_attribution.
+                        let pending = Store::take_pending_task_start(tx, project_id, &et.id)?;
+                        let mut pending_started_by_columns = (None, None, None, None, None);
+                        let mut pending_accountable_columns = (None, None, None, None, None);
+                        if let Some(p) = pending {
+                            task.started_by = Some(p.started_by);
+                            task.accountable = Some(p.accountable);
+                            task_pending_device = p.device;
+                            pending_started_by_columns = p.started_by_columns;
+                            pending_accountable_columns = p.accountable_columns;
+                        }
                         tx.execute(
                             "INSERT INTO tasks (id, project_id, engine_id, title, kind, state,
                                  state_note, harness, pull_request_url, created_at, updated_at,
-                                 worktree_path, account_id, worktree_at_ms, parked_at, warnings)
+                                 worktree_path, account_id, worktree_at_ms, parked_at, warnings,
+                                 started_by_kind, started_by_ref, started_by_issuer,
+                                 started_by_subject, started_by_name, started_by_proof,
+                                 accountable_source, accountable_issuer, accountable_subject,
+                                 accountable_name, accountable_proof, provenance_device_id,
+                                 started_by_id, accountable_id)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                                 ?15, ?16)",
+                                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26,
+                                 ?27, ?28, ?29, ?30)",
                             params![
                                 task.id,
                                 task.project_id,
@@ -1040,6 +1090,20 @@ impl Store {
                                 worktree_at,
                                 task.parked_at,
                                 serde_json::to_string(&task.warnings).unwrap_or_default(),
+                                task.started_by.as_ref().map(|s| s.kind.as_str()),
+                                task.started_by.as_ref().and_then(|s| s.r#ref.as_deref()),
+                                pending_started_by_columns.0.as_deref(),
+                                pending_started_by_columns.1.as_deref(),
+                                pending_started_by_columns.2.as_deref(),
+                                pending_started_by_columns.3.as_deref(),
+                                task.accountable.as_ref().map(|a| a.source.as_str()),
+                                pending_accountable_columns.0.as_deref(),
+                                pending_accountable_columns.1.as_deref(),
+                                pending_accountable_columns.2.as_deref(),
+                                pending_accountable_columns.3.as_deref(),
+                                task_pending_device,
+                                pending_started_by_columns.4.as_deref(),
+                                pending_accountable_columns.4.as_deref(),
                             ],
                         )?;
                         record_task_pull_requests(tx, &task.id, et)?;
@@ -2500,6 +2564,11 @@ fn append_subject_event(
     if event_type != EventType::WorkerOutput {
         quark_redact::redact_json(&mut stored);
     }
+    // The event log never carries who started something or who is
+    // accountable: names, issuers and subjects live in the store's
+    // attribution columns and the API, not in stored events. This
+    // is the one place every stored event passes through.
+    strip_attribution(&mut stored);
     tx.execute(
         "INSERT INTO events (project_id, type, ts, payload, subject, size)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -2522,6 +2591,26 @@ fn append_subject_event(
     Ok(())
 }
 
+/// Removes `started_by` and `accountable` keys at every depth of a
+/// stored event payload, so no person snapshot reaches the event log.
+fn strip_attribution(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.remove("started_by");
+            map.remove("accountable");
+            for v in map.values_mut() {
+                strip_attribution(v);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for v in items {
+                strip_attribution(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", uuid::Uuid::now_v7().simple())
 }
@@ -2541,7 +2630,11 @@ pub fn valid_project_id(id: &str) -> bool {
 const PROJECT_SELECT: &str = "SELECT id, name, goal, workspace_path, created_at, updated_at, \
                               status, status_detail, spec, project_repo_path, \
                               standing_approval, archived_at, hidden, icon, icon_color, \
-                              parent_id FROM projects";
+                              parent_id, started_by_kind, started_by_ref, started_by_issuer, \
+                              started_by_subject, started_by_name, started_by_proof, \
+                              accountable_source, accountable_issuer, accountable_subject, \
+                              accountable_name, accountable_proof, provenance_device_id, \
+                              started_by_id, accountable_id FROM projects";
 
 /// The creation inputs kept with a Project row.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -2650,6 +2743,8 @@ fn project_from_row(r: &Row) -> rusqlite::Result<Project> {
         icon: r.get(13)?,
         icon_color: r.get(14)?,
         parent_id: r.get(15)?,
+        started_by: attribution::started_by_from_row_at(r, 16, 28)?,
+        accountable: attribution::accountable_from_row_at(r, 22, 29)?,
     })
 }
 
@@ -2689,10 +2784,18 @@ fn delete_project_tx(
 
 const TASK_COLUMNS: &str = "id, project_id, title, kind, state, state_note, harness, \
                             pull_request_url, created_at, updated_at, account_id, failovers, \
-                            COALESCE(model_seen, model), branch, cleared_at, host, parked_at, warnings";
+                            COALESCE(model_seen, model), branch, cleared_at, host, parked_at, warnings, \
+                            started_by_kind, started_by_ref, started_by_issuer, started_by_subject, \
+                            started_by_name, started_by_proof, accountable_source, \
+                            accountable_issuer, accountable_subject, accountable_name, \
+                            accountable_proof, provenance_device_id, started_by_id, accountable_id";
 const TASK_SELECT: &str = "SELECT id, project_id, title, kind, state, state_note, harness, \
                            pull_request_url, created_at, updated_at, account_id, failovers, \
-                           COALESCE(model_seen, model), branch, cleared_at, host, parked_at, warnings \
+                           COALESCE(model_seen, model), branch, cleared_at, host, parked_at, warnings, \
+                           started_by_kind, started_by_ref, started_by_issuer, started_by_subject, \
+                           started_by_name, started_by_proof, accountable_source, \
+                           accountable_issuer, accountable_subject, accountable_name, \
+                           accountable_proof, provenance_device_id, started_by_id, accountable_id \
                            FROM tasks";
 
 fn task_from_row(r: &Row) -> rusqlite::Result<Task> {
@@ -2726,6 +2829,8 @@ fn task_from_row_at(r: &Row, i: usize) -> rusqlite::Result<Task> {
             &r.get::<_, Option<String>>(i + 17)?.unwrap_or_default(),
         )
         .unwrap_or_default(),
+        started_by: attribution::started_by_from_row_at(r, i + 18, i + 30)?,
+        accountable: attribution::accountable_from_row_at(r, i + 24, i + 31)?,
     })
 }
 

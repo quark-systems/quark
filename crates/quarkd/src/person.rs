@@ -104,6 +104,21 @@ impl Person {
         })
     }
 
+    /// The one declared person for a Quark without sign-in: issuer
+    /// `urn:quark:instance:<instance_id>` (stored whole, never rebuilt
+    /// from the instance id file) and a random subject made once. A
+    /// declared person is not proven, so no permission check accepts
+    /// one. Name and email stay empty.
+    pub fn declared(issuer: String, subject: String) -> Person {
+        Person {
+            issuer,
+            subject,
+            name: None,
+            email: None,
+            proof: Proof::Declared,
+        }
+    }
+
     /// The person a verified OIDC token stands for, or `None` when the
     /// token has no (non-empty) `sub`. The issuer is taken exactly as the
     /// verified token names it: a trailing slash is part of some

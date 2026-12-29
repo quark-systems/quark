@@ -15,6 +15,9 @@ mod accounts;
 #[path = "api.rs"]
 mod api;
 
+#[path = "attribution.rs"]
+mod attribution;
+
 #[path = "artifacts.rs"]
 mod artifacts;
 

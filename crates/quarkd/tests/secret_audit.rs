@@ -1846,10 +1846,37 @@ fn rows_taken_over_from_secret_audit_keep_their_person_and_become_not_recorded()
         // 0094 also adds columns to the owner tables, and 0096
         // adds a column to preferences and a prune table: recreate
         // them in their old shape so the upgrade runs again.
+        // 0097 adds attribution columns to projects/tasks: drop
+        // them (and its tables) so the upgrade runs again too.
+        let mut drop_cols = String::from("DROP TABLE audit_log;\n");
+        for table in ["projects", "tasks"] {
+            for col in [
+                "started_by_kind",
+                "started_by_ref",
+                "started_by_issuer",
+                "started_by_subject",
+                "started_by_name",
+                "started_by_proof",
+                "accountable_source",
+                "accountable_issuer",
+                "accountable_subject",
+                "accountable_name",
+                "accountable_proof",
+                "provenance_device_id",
+                "started_by_id",
+                "accountable_id",
+            ] {
+                drop_cols.push_str(&format!("ALTER TABLE {table} DROP COLUMN {col};\n"));
+            }
+        }
+        drop_cols.push_str(
+            "DROP TABLE IF EXISTS pending_task_attribution;\nDROP TABLE IF EXISTS declared_person;
+DROP TABLE IF EXISTS attribution_key;",
+        );
+        conn.execute_batch(&drop_cols).unwrap();
         conn.execute_batch(
             "ALTER TABLE preferences DROP COLUMN audit_log_retention_days;
              DROP TABLE IF EXISTS audit_log_prune;
-             DROP TABLE audit_log;
              DROP TABLE project_owners;
              CREATE TABLE project_owners (
                  project_id  TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,

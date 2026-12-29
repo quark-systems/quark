@@ -847,6 +847,8 @@ mod tests {
             icon: None,
             icon_color: None,
             parent_id: None,
+            started_by: None,
+            accountable: None,
             created_at: "2026-10-02T00:00:00Z".into(),
             updated_at: "2026-10-02T00:00:00Z".into(),
         }

@@ -115,13 +115,23 @@ impl From<ImportError> for ApiError {
 )]
 pub async fn import(
     State(state): State<AppState>,
+    person: Option<axum::Extension<crate::person::Person>>,
     claims: Option<axum::Extension<Claims>>,
     axum::Extension(rt): axum::Extension<Arc<DaemonRuntime>>,
     Query(q): Query<ImportQuery>,
     body: Body,
 ) -> Result<Response, ApiError> {
     let room = claim_room(&rt, &q, &body)?;
-    run(state, claims.as_deref(), q, None, room, body).await
+    run(
+        state,
+        person.as_deref().cloned(),
+        claims.as_deref(),
+        q,
+        None,
+        room,
+        body,
+    )
+    .await
 }
 
 /// Import a one-target bundle as Project `id`.
@@ -145,6 +155,7 @@ pub async fn import(
 )]
 pub async fn import_into(
     State(state): State<AppState>,
+    person: Option<axum::Extension<crate::person::Person>>,
     claims: Option<axum::Extension<Claims>>,
     axum::Extension(rt): axum::Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
@@ -152,7 +163,16 @@ pub async fn import_into(
     body: Body,
 ) -> Result<Response, ApiError> {
     let room = claim_room(&rt, &q, &body)?;
-    run(state, claims.as_deref(), q, Some(id), room, body).await
+    run(
+        state,
+        person.as_deref().cloned(),
+        claims.as_deref(),
+        q,
+        Some(id),
+        room,
+        body,
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
@@ -209,6 +229,7 @@ fn size_of(body: &Body) -> u64 {
 /// connection, and must not stop half way when the caller leaves.
 async fn run(
     state: AppState,
+    person: Option<crate::person::Person>,
     claims: Option<&Claims>,
     q: ImportQuery,
     want_id: Option<String>,
@@ -224,7 +245,7 @@ async fn run(
     let projects = q.projects.unwrap_or(1);
     let size = receive(body, &bundle, room.as_mut().map(|r| (r, projects))).await?;
     let owner = super::owners::caller_as_owner(claims);
-    let changed_by = claims.and_then(crate::person::Person::from_claims);
+    let changed_by = person;
     Ok(super::long_answer::answer(async move {
         let _one = IMPORTING.lock().await;
         if let Some(room) = &mut room {
@@ -704,6 +725,7 @@ async fn target(
             input,
             owner.clone(),
             changed_by,
+            None,
         )
         .await
         {

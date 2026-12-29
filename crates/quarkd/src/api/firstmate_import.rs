@@ -54,6 +54,7 @@ const DISPATCH_COMMIT: &str = "Import dispatch rules from firstmate";
 )]
 pub async fn import(
     State(state): State<AppState>,
+    person: Option<axum::Extension<crate::person::Person>>,
     Json(req): Json<ImportFirstmate>,
 ) -> Result<Json<FirstmateImportReport>, ApiError> {
     let read_req = req.clone();
@@ -61,7 +62,9 @@ pub async fn import(
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .map_err(ApiError::invalid)?;
-    run(&state, &req, plan).await.map(Json)
+    run(&state, person.as_deref().cloned(), &req, plan)
+        .await
+        .map(Json)
 }
 
 struct Written {
@@ -72,6 +75,7 @@ struct Written {
 
 async fn run(
     state: &AppState,
+    person: Option<crate::person::Person>,
     req: &ImportFirstmate,
     plan: Plan,
 ) -> Result<FirstmateImportReport, ApiError> {
@@ -93,7 +97,7 @@ async fn run(
     let mut projects = Vec::new();
     for p in &plan.projects {
         let tasks = by_project.remove(p.name.as_str()).unwrap_or_default();
-        projects.push(project(state, req, &plan, p, &tasks, &agent, wait).await);
+        projects.push(project(state, person.clone(), req, &plan, p, &tasks, &agent, wait).await);
     }
     if let Some(e) = &plan.dispatch_error {
         notes.push(format!("config/crew-dispatch.json was not imported: {e}"));
@@ -250,8 +254,10 @@ fn write_file(path: &Path, body: &str) -> Result<(), String> {
     std::fs::write(path, body).map_err(|e| format!("writing {}: {e}", path.display()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn project(
     state: &AppState,
+    person: Option<crate::person::Person>,
     req: &ImportFirstmate,
     plan: &Plan,
     p: &firstmate::Project,
@@ -311,7 +317,7 @@ async fn project(
                 delivery: Some(p.delivery),
                 ..Default::default()
             };
-            match super::routes::create_and_provision(state, input, None, None).await {
+            match super::routes::create_and_provision(state, input, None, person).await {
                 Ok(x) => x,
                 Err(e) => return fail(out, e.message()),
             }
