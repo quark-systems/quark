@@ -8,8 +8,6 @@ page lists every merged pull request.
 
 ## Unreleased
 
-- Usage analytics no longer send ids in page addresses at either level, or a person's name in a Copy button's label at `content`; values shown once (secrets, one-time links and sign-in codes) are left out at both levels, and session replay is off.
-
 ### Added
 
 - On Linux, a worker can run in a wrapper that gives it its own process list (its own PID namespace and fresh `/proc`) while files and network stay as they are. Nothing uses it yet; it stops accidents between workers, not a worker that means harm.
@@ -27,6 +25,7 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Usage analytics no longer send ids in page addresses at either level, or a person's name in a Copy button's label at `content`; values shown once (secrets, one-time links and sign-in codes) are left out at both levels, and session replay is off.
 - Deleting a Project now also removes its secrets from the Quark Cluster, so they do not stay behind after the Project is gone. If the Quark Cluster cannot be reached, the Project stays archived and deleting it again finishes the removal.
 - Quark now also cleans up secrets of Projects deleted earlier.
 - A message left unanswered when a worker is replaced no longer blocks its pull request's automatic merge for good: the new worker gets the message again, and the merge waits only until the new worker answers it.

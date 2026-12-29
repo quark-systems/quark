@@ -10,5 +10,5 @@ export function SecretBox({ children, testid, className }: {
   testid?: string;
   className?: string;
 }) {
-  return <div className={["ph-no-capture", className].filter(Boolean).join(" ")} data-testid={testid} ph-no-capture="">{children}</div>;
+  return <div className={["ph-no-capture", className].filter(Boolean).join(" ")} data-testid={testid}>{children}</div>;
 }

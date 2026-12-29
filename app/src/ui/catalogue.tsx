@@ -724,7 +724,7 @@ export const CATALOGUE: CatalogueEntry[] = [
   {
     name: "CopyField",
     when: "Hand over a value to copy, such as an invitation link.",
-    contract: "value (copied whole), label, max characters shown (the middle is cut), onCopied. The button says Copied for two seconds. Protected by default: ph-no-capture, no value in title or aria-label; secret={false} only for a plain value.",
+    contract: "value (copied whole), label, max characters shown (the middle is cut), onCopied. The button says Copied for two seconds. Always ph-no-capture; hoverTitle shows the whole value on hover, only for a plain value.",
     example: () => <div style={{ width: "100%", maxWidth: 360 }}><CopyField label="Invitation link" value="https://quark.example/join/7Hq2mT4vK9pLx2Wc8nRbZ1x9" /></div>,
   },
   {

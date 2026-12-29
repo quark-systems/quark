@@ -104,7 +104,7 @@ export function Settings({ org, changed, people }: {
             {owner && <Button type="submit" kind="primary" disabled={!dirty || saving} className="mb-[22px]" data-testid="org-name-save">{saving ? "Saving…" : "Save"}</Button>}
           </form>
           <Row title="Short name" testid="org-slug"
-            action={<><div className="w-[220px]"><CopyField label="Short name" value={org.slug ?? ""} max={26} /></div>{owner && <Button onClick={() => { setSlug(org.slug ?? ""); setSlugErr(null); setRenaming(true); }} data-testid="org-slug-change">Change…</Button>}</>}>
+            action={<><div className="w-[220px]"><CopyField label="Short name" value={org.slug ?? ""} max={26} hoverTitle /></div>{owner && <Button onClick={() => { setSlug(org.slug ?? ""); setSlugErr(null); setRenaming(true); }} data-testid="org-slug-change">Change…</Button>}</>}>
             A short form of the org's name, for places a full name doesn't fit. No other org can use the same one.
           </Row>
           <Row title="Owners" testid="owners" action={<ButtonLink {...people}>Change on People</ButtonLink>}>

@@ -329,7 +329,7 @@ function ConnectWithSecret({ agent, client, onClose, connected, moving = false, 
       {agent.command && (
         <div className="flex flex-col gap-1.5">
           <span className="font-medium">1. On your computer, run</span>
-          <CopyField label="Command to run" value={agent.command} />
+          <CopyField label="Command to run" value={agent.command} hoverTitle />
         </div>
       )}
       <div className="flex flex-col gap-1.5">

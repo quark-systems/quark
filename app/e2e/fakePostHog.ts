@@ -14,11 +14,15 @@ export async function startFakePostHog(): Promise<FakePostHog> {
   const requests: RecordedRequest[] = [];
   const config = JSON.stringify({
     sessionRecording: { endpoint: "/s/", recorderVersion: "v2", sampleRate: null },
-    autocapture_opt_out: false, heatmaps: true, captureDeadClicks: true,
+    autocapture_opt_out: false, heatmaps: { captureMode: "all", urlAllowlistEnforced: true, urlAllowlist: [] }, captureDeadClicks: true,
     autocaptureExceptions: true, capturePerformance: { web_vitals: true, network_timing: true },
     featureFlags: {}, supportedCompression: ["gzip-js"],
   });
   const server: Server = createServer((req, res) => {
+    res.setHeader("access-control-allow-origin", "*");
+    res.setHeader("access-control-allow-methods", "*");
+    res.setHeader("access-control-allow-headers", "*");
+    if (req.method === "OPTIONS") return res.end();
     if (req.url?.split("?")[0] === "/referrer") {
       res.setHeader("content-type", "text/html");
       return res.end("<!doctype html><title>referrer</title><p>referrer</p>");
@@ -59,7 +63,16 @@ export async function startFakePostHog(): Promise<FakePostHog> {
  *  fail (by aborting) on any request to a real PostHog host. */
 export async function enableTelemetry(page: Page, fake: FakePostHog, level: "usage" | "content") {
   // Present as a real browser, not an automated one: no user-agent filter override in the app.
-  await page.addInitScript(() => { Object.defineProperty(navigator, "webdriver", { get: () => false }); });
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "webdriver", { get: () => false });
+    Object.defineProperty(navigator, "userAgentData", {
+      get: () => ({
+        brands: [{ brand: "Google Chrome", version: "140" }, { brand: "Chromium", version: "140" }, { brand: "Not-A.Brand", version: "24" }],
+        mobile: false, platform: "Linux",
+        getHighEntropyValues: async () => ({ architecture: "", bitness: "", mobile: false, model: "", platform: "Linux", platformVersion: "", uaFullVersion: "140.0.0.0", wow64: false }),
+      }),
+    });
+  });
   await page.route("**/*posthog.com/**", (route) => route.abort());
   await page.route("**/v1/telemetry", (route) => {
     const body = { level, effective: level, limit: null, host: fake.url, install_id: "install-test-1", key: "phc_test_key" };
@@ -67,9 +80,29 @@ export async function enableTelemetry(page: Page, fake: FakePostHog, level: "usa
   });
 }
 
-/** Wait until at least one event reached the fake host: a test that sees nothing proves nothing. */
-export async function expectEvents(fake: FakePostHog, page: Page) {
-  await page.waitForFunction(() => true);
-  for (let i = 0; i < 40 && fake.requests.length === 0; i++) await new Promise((r) => setTimeout(r, 250));
-  if (fake.requests.length === 0) throw new Error("no requests reached the fake PostHog host");
+/** How many unpacked events of a kind the fake host has received. */
+export function eventCount(fake: FakePostHog, event: string): number {
+  return (fake.text().match(new RegExp(`"event":"${event.replace(/\$/g, "\\$")}"`, "g")) ?? []).length;
+}
+
+/** Wait until a real event of a kind reaches the fake host — not merely any request
+ *  (config and flags requests carry no events). Posthog-js batches events, so this
+ *  waits out the batch interval. */
+export async function waitForEvent(fake: FakePostHog, event: string, atLeast = 1) {
+  const start = Date.now();
+  while (eventCount(fake, event) < atLeast) {
+    if (Date.now() - start > 15_000) throw new Error(`no ${event} event reached the fake host`);
+    await new Promise((r) => setTimeout(r, 250));
+  }
+}
+
+/** The first flags request, by path (requests[0] may be the config request). */
+export async function waitForFlagsRequest(fake: FakePostHog): Promise<RecordedRequest> {
+  const start = Date.now();
+  while (true) {
+    const r = fake.requests.find((r) => /flags|decide/.test(r.path));
+    if (r) return r;
+    if (Date.now() - start > 15_000) throw new Error("no flags request reached the fake host");
+    await new Promise((res) => setTimeout(res, 250));
+  }
 }

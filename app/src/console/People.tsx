@@ -245,9 +245,10 @@ export function People({ org, me, left }: { org: CloudOrg; me: string; /** The p
           <>
             <p className="m-0">It works once, for 7 days, and is shown only now. Quark Cloud doesn't send it for you.</p>
             <SecretBox>
-              <Field label={invitee(renewed.invitation)}>
-                <CopyField label="Invitation link" value={invitationLink(location.origin, renewed.fresh.code)} max={52} testid="invite-link" />
-              </Field>
+              <div className="flex min-w-0 flex-col gap-2">
+                <span id="renewed-invitee" className="p-0 font-sans text-control font-medium text-fg">{invitee(renewed.invitation)}</span>
+                <CopyField label="Invitation link" value={invitationLink(location.origin, renewed.fresh.code)} max={52} testid="invite-link" describedBy="renewed-invitee" />
+              </div>
             </SecretBox>
           </>
         )}
@@ -295,9 +296,10 @@ function InviteDialog({ org, open, onOpenChange, onInvited }: { org: CloudOrg; o
         </p>
         {made.map((m) => (
           <SecretBox key={m.id}>
-            <Field label={invitee(m)}>
-              <CopyField label="Invitation link" value={invitationLink(location.origin, m.code)} max={52} testid="invite-link" />
-            </Field>
+            <div className="flex min-w-0 flex-col gap-2">
+              <span id={`invitee-${m.id}`} className="p-0 font-sans text-control font-medium text-fg">{invitee(m)}</span>
+              <CopyField label="Invitation link" value={invitationLink(location.origin, m.code)} max={52} testid="invite-link" describedBy={`invitee-${m.id}`} />
+            </div>
           </SecretBox>
         ))}
       </Dialog>

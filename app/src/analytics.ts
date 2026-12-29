@@ -32,11 +32,21 @@ export function routePattern(hash: string): string {
   return "#/" + ROUTES[r.name];
 }
 
-const URL_TOKEN = /(https?:\/\/[^\s"'<>\])}]+|\/v1\/[^\s"'<>\])}]*|#\/[^\s"'<>\])}]*)/g;
+const SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
+const URL_TOKEN = /[a-z][a-z0-9+.-]*:\/\/[^\s"'<>\])}]+|\/v1\/[^\s"'<>\])}]*|#\/[^\s"'<>\])}]+/g;
 
-/** One address token (a full URL, an API path or a hash route) as its pattern: no ids, no query. */
+/** A key that is itself an address (a heatmap key, for example) is cleaned; any other key is left. */
+const isAddressKey = (k: string) => SCHEME.test(k) || k.startsWith("#/") || k.startsWith("/v1/");
+
+/** One address token (any scheme's URL, an API path or a hash route) as its pattern:
+ *  no ids, no query. A built file (`/assets/<file>.js` or `.css`) keeps its file, line and
+ *  column, so exception reports still point at the code. */
 function addressPattern(token: string): string {
-  if (/^https?:\/\//i.test(token)) return urlPattern(token);
+  if (SCHEME.test(token)) {
+    const asset = /^([a-z][a-z0-9+.-]*:\/\/[^\s"'<>\])}]*?\/assets\/[^/]*\.(?:js|css))(?::(\d+))(?::(\d+))?$/i.exec(token);
+    if (asset) return urlPattern(asset[1]) + (asset[2] ? `:${asset[2]}${asset[3] ? `:${asset[3]}` : ""}` : "");
+    return urlPattern(token);
+  }
   if (token.startsWith("#/")) return routePattern(token);
   return apiPattern(token);
 }
@@ -44,32 +54,28 @@ function addressPattern(token: string): string {
 /** Clean one string: whole addresses become patterns, and addresses inside longer text (an
  *  exception's message or stack, a link address in click data) are cleaned in place. */
 function cleanString(s: string): string {
-  if (typeof s !== "string") return s;
   const trimmed = s.trim();
-  if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith("#/") || trimmed.startsWith("/")) return addressPattern(trimmed);
+  if (SCHEME.test(trimmed) || trimmed.startsWith("#/") || trimmed.startsWith("/")) return addressPattern(trimmed);
   return s.replace(URL_TOKEN, (m) => addressPattern(m));
 }
 
-/** Clean a property key: heatmap data is keyed by address, so keys go through the same cleaning. */
-function cleanKey(k: string, v: unknown): string {
-  if (/(_url|_pathname)$/.test(k) || k === "$referrer" || k === "$initial_referrer" || k === "$el_link" || k === "$el_href") {
-    if (typeof v === "string") return k; // key itself is a name; the value is cleaned below
-    return cleanString(k);
-  }
-  if (/^https?:\/\//i.test(k) || k.startsWith("#/") || k.startsWith("/v1/")) return addressPattern(k);
-  return k;
-}
-
-/** Clean one value in place: strings, arrays and nested objects ($set, $set_once, heatmap data…). */
-function cleanValue(v: unknown): unknown {
+/** The one walk, for events and for stored values alike: every address string and every
+ *  address key, at any depth, becomes its pattern. Keys that collapse to the same pattern
+ *  (two heatmap keys) keep each other's data, joined. */
+function cleanWalk(v: any, dropTitle: boolean): any {
   if (typeof v === "string") return cleanString(v);
-  if (Array.isArray(v)) return v.map(cleanValue);
+  if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) v[i] = cleanWalk(v[i], dropTitle); return v; }
   if (v && typeof v === "object") {
-    for (const k of Object.keys(v as Record<string, unknown>)) {
-      const cleanedKey = cleanKey(k, (v as Record<string, unknown>)[k]);
-      const cleaned = cleanValue((v as Record<string, unknown>)[k]);
-      if (cleanedKey !== k) { delete (v as Record<string, unknown>)[k]; (v as Record<string, unknown>)[cleanedKey] = cleaned; }
-      else (v as Record<string, unknown>)[k] = cleaned;
+    for (const k of Object.keys(v)) {
+      if (k === "$title" && dropTitle) { delete v[k]; continue; }
+      const nk = isAddressKey(k) ? addressPattern(k) : k;
+      const nv = cleanWalk(v[k], dropTitle);
+      if (nk === k) { v[k] = nv; continue; }
+      if (nk in v) {
+        const ex = v[nk];
+        v[nk] = Array.isArray(ex) && Array.isArray(nv) ? [...ex, ...nv] : Array.isArray(ex) ? [...ex, nv] : Array.isArray(nv) ? [ex, ...nv] : [ex, nv];
+      } else v[nk] = nv;
+      delete v[k];
     }
   }
   return v;
@@ -81,17 +87,7 @@ function cleanValue(v: unknown): unknown {
  *  properties never reach before_send; those are replaced at init, below.) */
 export function sanitizeEvent<T extends object>(e: T & Record<string, any>, l: TelemetryLevel = level): T {
   if (!e) return e;
-  const walk = (obj: Record<string, any>) => {
-    for (const k of Object.keys(obj)) {
-      if (k === "$title" && l !== "content") { delete obj[k]; continue; }
-      const cleanedKey = cleanKey(k, obj[k]);
-      const cleaned = cleanValue(obj[k]);
-      if (cleanedKey !== k) { delete obj[k]; obj[cleanedKey] = cleaned; } else obj[k] = cleaned;
-      if (cleaned && typeof cleaned === "object" && !Array.isArray(cleaned)) walk(cleaned as Record<string, any>);
-    }
-  };
-  walk(e as Record<string, any>);
-  return e;
+  return cleanWalk(e, l !== "content") as T;
 }
 
 function config(l: TelemetryLevel) {
@@ -116,7 +112,8 @@ export interface Who { surface: string; user: string; org: string }
 export function urlPattern(u: string): string {
   let url: URL;
   try { url = new URL(u); } catch { return u; }
-  return `${url.protocol}//${url.host}` + apiPattern(url.pathname) + (url.hash ? routePattern(url.hash) : "");
+  const path = /^\/assets\/[^/]*\.(?:js|css)$/i.test(url.pathname) ? url.pathname : apiPattern(url.pathname);
+  return `${url.protocol}//${url.host}` + path + (url.hash ? routePattern(url.hash) : "");
 }
 
 /** Whether telemetry can be sent at all: this build carries a key, or the Quark Cloud it runs on
@@ -126,16 +123,10 @@ export function canSend(status: TelemetryStatus | null): boolean {
 }
 
 /** Clean every address in posthog-js's stored values (first address, session props…),
- *  at any depth, before it starts and again after its first capture. One walk over the
- *  stored JSON: any string that is an address becomes its pattern, no field names. */
+ *  at any depth, before it starts and again after its first capture. The same walk as
+ *  events: any address string or address key becomes its pattern, no field names. */
 function cleanStoredAddresses() {
   try {
-    const clean = (v: any): any => {
-      if (typeof v === "string") return /^https?:\/\//i.test(v) || v.startsWith("#/") || v.startsWith("/v1/") ? urlPattern(v) : v;
-      if (Array.isArray(v)) return v.map(clean);
-      if (v && typeof v === "object") for (const k of Object.keys(v)) v[k] = clean(v[k]);
-      return v;
-    };
     for (const store of [localStorage, sessionStorage]) {
       for (let i = 0; i < store.length; i++) {
         const key = store.key(i);
@@ -143,10 +134,8 @@ function cleanStoredAddresses() {
         const raw = store.getItem(key);
         if (!raw) continue;
         try {
-          const before = raw;
-          const parsed = clean(JSON.parse(raw));
-          const after = JSON.stringify(parsed);
-          if (after !== before) store.setItem(key, after);
+          const after = JSON.stringify(cleanWalk(JSON.parse(raw), false));
+          if (after !== raw) store.setItem(key, after);
         } catch { /* not JSON: leave it */ }
       }
     }
@@ -189,7 +178,6 @@ async function apply(status: TelemetryStatus | null, who?: Who) {
       disable_surveys: false,
       disable_session_recording: true,
       mask_personal_data_properties: true,
-      disable_capture_url_hashes: true,
       before_send: (e) => sanitizeEvent(e),
     });
     // The flags request is built from the initial person properties posthog-js stores at
