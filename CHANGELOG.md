@@ -35,6 +35,9 @@ page lists every merged pull request.
 
 ### Changed
 
+- Desktop sign-in asks Quark Cloud what it supports first, and a refused sign-in shows its reason after one try. Older Quark Clouds still work.
+- Sign-in requests do not follow redirects.
+- The sign-in page must be a web address.
 - Click events sent to PostHog now carry only a short list of harmless element attributes; element ids, addresses, test labels and other attribute values are not sent.
 - Dead clicks, web vitals and surveys are switched off in the app's usage analytics, and the telemetry documentation says so.
 - The Quark Cloud console now shows a runtime that is being deleted as "Deleting", with the time of the last try once one has failed.
