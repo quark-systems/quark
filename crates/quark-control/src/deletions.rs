@@ -6,8 +6,11 @@
 //! Cloud asks again by itself with a growing wait: one minute after a
 //! failed try, doubling up to one hour, and six minutes only when the
 //! first ask left no answer (kept in the database so a restart loses
-//! nothing). One Cluster's
-//! failure never holds up the others.
+//! nothing). One Cluster's failure never holds up the others. A
+//! background round keeps at most four asks running over all the
+//! Clusters it collected, starting the
+//! next one as soon as one ends, and finishes organisations as asks end
+//! instead of waiting for the slowest one.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -159,65 +162,104 @@ pub async fn retry_if_due(app: &App, dp: &DataPlane, now: OffsetDateTime) -> any
     }
 }
 
+/// One ask in a round: a Cluster just marked by an organisation's
+/// deletion, asked at once, or a `deleting` Cluster asked again when
+/// its wait has passed.
+enum RoundAsk {
+    Ask(String),
+    Retry(Box<DataPlane>),
+}
+
 /// One background round: recovers any Cluster an organisation being
-/// deleted still holds live, asks again for every `deleting` Cluster
-/// that is due (a few at a time), then finishes any organisation whose
-/// last Cluster is gone. One Cluster's error never ends the round.
-/// An ask that hangs holds up the next group of four and the finishing
-/// of organisations, by up to the gateway's 300 seconds.
+/// deleted still holds live, then asks again for every `deleting`
+/// Cluster that is due. Both sources share one queue, kept at most
+/// four asks deep: the next ask starts as soon as one ends, so one
+/// ask that never answers holds up only the one place it fills; four
+/// such asks fill all four places until the gateway's 300-second
+/// time limit, and the next round starts only after this one has
+/// ended. A Cluster in both lists is asked once, by its first entry;
+/// the claim in the database guards against two asks at once.
+/// Organisations are finished once both lists are collected and
+/// after each ask that ends, so one that can go does not wait for an
+/// ask that belongs to another.
+/// One Cluster's error or panic never ends the round.
 pub async fn sweep(app: &Arc<App>, now: OffsetDateTime) -> anyhow::Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    let mut queue: Vec<RoundAsk> = Vec::new();
     if let Ok(started) = app.db.begin_deleting_in_deleting_orgs().await {
         // A Cluster deployed by hand has no gateway to ask: finish it
         // without asking, as delete_one does for another region.
-        let mut ask: Vec<String> = Vec::new();
         for id in started {
+            seen.insert(id.clone());
             match app.db.data_plane(&id).await {
                 Ok(Some(dp)) if dp.region != "cluster" => {
                     let _ = app.db.finish_deleting(&id).await;
                 }
-                Ok(Some(_)) => ask.push(id),
+                Ok(Some(_)) => queue.push(RoundAsk::Ask(id)),
                 _ => {}
             }
         }
-        ask_many(app.clone(), ask).await;
     }
-    let dps = match app.db.deleting_clusters().await {
-        Ok(dps) => dps,
-        Err(e) => {
-            tracing::warn!(error = %format!("{e:#}"), "deletion round: listing deleting Clusters");
-            vec![]
-        }
-    };
-    for chunk in dps.chunks(4) {
-        let mut set = tokio::task::JoinSet::new();
-        for dp in chunk {
-            set.spawn(retry_owned(app.clone(), dp.clone(), now));
-        }
-        while let Some(joined) = set.join_next().await {
-            if let Err(e) = joined {
-                tracing::warn!(error = %format!("{e:#}"), "deletion round: a Cluster's ask panicked");
+    match app.db.deleting_clusters().await {
+        Ok(dps) => {
+            for dp in dps {
+                // Just marked above: its first entry already asks it,
+                // unconditionally; do not ask it twice this round.
+                // A Cluster whose wait has not passed is not queued:
+                // retry_if_due would only end at once.
+                if !due(&dp, now) || !seen.insert(dp.id.clone()) {
+                    continue;
+                }
+                queue.push(RoundAsk::Retry(Box::new(dp)));
             }
         }
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "deletion round: listing deleting Clusters");
+        }
     }
-    finish_deleting_orgs(app).await
+    // Hand-deployed Clusters were finished while collecting, so an
+    // organisation whose last Cluster is one of those can go now,
+    // before any ask waits.
+    finish_quietly(app).await;
+    let mut next = queue.into_iter();
+    let mut set: tokio::task::JoinSet<anyhow::Result<()>> = tokio::task::JoinSet::new();
+    while set.len() < 4 {
+        let Some(ask) = next.next() else { break };
+        set.spawn(run_ask(app.clone(), ask, now));
+    }
+    while let Some(joined) = set.join_next().await {
+        if let Err(e) = joined {
+            tracing::warn!(error = %format!("{e:#}"), "deletion round: a Cluster's ask panicked");
+        }
+        // Start the next ask first, so finishing organisations does
+        // not keep a place empty.
+        while set.len() < 4 {
+            let Some(ask) = next.next() else { break };
+            set.spawn(run_ask(app.clone(), ask, now));
+        }
+        finish_quietly(app).await;
+    }
+    Ok(())
 }
 
-/// Asks the Quark Cluster for each of `ids`, four at a time: one that
-/// hangs holds up the next group and the finishing of organisations,
-/// by up to the gateway's 300 seconds.
-async fn ask_many(app: Arc<App>, ids: Vec<String>) {
-    for chunk in ids.chunks(4) {
-        let mut set = tokio::task::JoinSet::new();
-        for id in chunk {
-            let app = app.clone();
-            let id = id.clone();
-            set.spawn(async move {
-                if let Err(e) = ask_gateway(&app, &id, false).await {
-                    tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "deletion round: asking");
-                }
-            });
+async fn run_ask(app: Arc<App>, ask: RoundAsk, now: OffsetDateTime) -> anyhow::Result<()> {
+    match ask {
+        RoundAsk::Ask(id) => {
+            if let Err(e) = ask_gateway(&app, &id, false).await {
+                tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "deletion round: asking");
+            }
         }
-        while set.join_next().await.is_some() {}
+        RoundAsk::Retry(dp) => retry_owned(app, *dp, now).await?,
+    }
+    Ok(())
+}
+
+/// Finishes organisations that can go now, logging a failure instead
+/// of ending the round: finishing is retried at the next ask, or the
+/// next round. Cheap when no organisation is waiting.
+async fn finish_quietly(app: &App) {
+    if let Err(e) = finish_deleting_orgs(app).await {
+        tracing::warn!(error = %format!("{e:#}"), "deletion round: finishing organisations");
     }
 }
 
