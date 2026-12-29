@@ -1,7 +1,9 @@
 // Product analytics in the app, sent to PostHog only at the level the person chose in quarkd
 // (docs/configuration/telemetry.md). Off: posthog-js is never started. Usage: autocapture with
-// element text masked, heatmaps, web vitals, exceptions, surveys and feature flags. Content: the
-// same with element text shown. At both levels only allowlisted element attributes are sent.
+// element text masked, heatmaps and exceptions. Content: the same with element text shown.
+// Dead clicks, web vitals and surveys are off at both levels: the bundle that never loads
+// external scripts (posthog-js/no-external) registers no code for them, so switching them on
+// would send nothing. At both levels only allowlisted element attributes are sent.
 // Session replay is off at both levels. Values shown once (a secret, a one-time link or a
 // sign-in code) carry `ph-no-capture` and are left out of click capture.
 //
@@ -30,9 +32,8 @@ const ALLOWED_ATTRIBUTES = new Set([
 ]);
 
 /** Attributes held back where posthog-js builds the element (its ignorelist,
- *  for autocapture and for dead clicks, which build elements the same way).
- *  This is only the first gate: `data-*` cannot be listed, so the allowlist
- *  in `sanitizeEvent` decides what is actually sent. */
+ *  for autocapture). This is only the first gate: `data-*` cannot be listed,
+ *  so the allowlist in `sanitizeEvent` decides what is actually sent. */
 const ELEMENT_ATTRIBUTE_IGNORELIST = [
   "id", "name", "for", "href", "value", "placeholder", "alt", "src", "title", "class", "lang",
   "aria-label", "aria-labelledby", "aria-describedby", "aria-controls", "aria-valuetext", "aria-activedescendant",
@@ -210,7 +211,10 @@ function parseElementsChain(chain: string): Record<string, any>[] | undefined {
 }
 
 /** Selector-bearing fields in a web-vitals attribution object (a CSS selector
- *  can hold an element's id): the selector itself goes, the numbers stay. */
+ *  can hold an element's id): the selector itself goes, the numbers stay.
+ *  This cleaning and the survey cleaning in `sanitizeEvent` stay as a safety
+ *  net: the current bundle cannot send web-vitals events or surveys, but if
+ *  the bundle changes they would still be cleaned before they went out. */
 function sanitizeWebVitals(properties: Record<string, any>): void {
   for (const k of Object.keys(properties)) {
     if (!k.startsWith("$web_vitals_") || !k.endsWith("_event")) continue;
@@ -229,11 +233,11 @@ function sanitizeWebVitals(properties: Record<string, any>): void {
   }
 }
 
-/** Element data posthog-js builds for clicks, rage clicks and dead clicks:
+/** Element data posthog-js builds for clicks and rage clicks:
  *  `$elements`, `$elements_chain`, `$element_selectors`, `$external_click_url`
  *  and attributes promoted from `data-ph-capture-attribute-*` onto the event.
- *  Surveys carry no element data, and heatmaps carry only coordinates, so
- *  both are covered by the address walk in `sanitizeEvent`. */
+ *  Heatmaps carry only coordinates, so they are covered by the address walk
+ *  in `sanitizeEvent`. */
 function sanitizeElementEvent(e: Record<string, any>, content: boolean): void {
   const p = e.properties;
   if (!p || typeof p !== "object") return;
@@ -413,18 +417,21 @@ export function sanitizeEvent<T extends object>(e: T & Record<string, any>, l: T
 }
 
 /** posthog-js config for a level. Element attributes are allowlisted in
- *  `sanitizeEvent` (the gate every event passes); the ignorelists here keep
+ *  `sanitizeEvent` (the gate every event passes); the ignorelist here keeps
  *  the worst of them out of the elements posthog-js builds in the first
- *  place, at both levels — dead clicks build elements the same way, and
- *  web-vitals attribution (a selector that can hold an id) is switched off
- *  here as well as scrubbed in `sanitizeEvent`. */
+ *  place, at both levels. Dead clicks and web vitals are switched off
+ *  explicitly: left unset, posthog-js would follow the project's server
+ *  setting, so a bundle that has the code would send them anyway. A boolean
+ *  here wins over the server setting in both places (its dead-click check
+ *  returns a boolean config value directly, and its web-vitals `isEnabled`
+ *  returns a boolean `capture_performance` directly). */
 export function analyticsConfig(l: TelemetryLevel, surf: string = surface) {
   return {
     mask_all_text: l !== "content" || surf === "console",
     mask_all_element_attributes: false,
     autocapture: { element_attribute_ignorelist: ELEMENT_ATTRIBUTE_IGNORELIST },
-    capture_dead_clicks: { element_attribute_ignorelist: ELEMENT_ATTRIBUTE_IGNORELIST },
-    capture_performance: { web_vitals: true, web_vitals_attribution: false },
+    capture_dead_clicks: false,
+    capture_performance: false,
   };
 }
 
@@ -505,7 +512,8 @@ async function apply(status: TelemetryStatus | null, who?: Who) {
       capture_pageleave: false,
       capture_exceptions: true,
       enable_heatmaps: true,
-      disable_surveys: false,
+      disable_surveys: true,
+      disable_conversations: true,
       disable_session_recording: true,
       mask_personal_data_properties: true,
       before_send: (e) => sanitizeEvent(e),

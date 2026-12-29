@@ -298,8 +298,8 @@ describe("sanitizeEvent", () => {
       const config = analyticsConfig(level);
       expect(config.autocapture.element_attribute_ignorelist).toContain("id");
       expect(config.autocapture.element_attribute_ignorelist).toContain("data-testid");
-      expect(config.capture_dead_clicks.element_attribute_ignorelist).toContain("href");
-      expect(config.capture_performance).toEqual({ web_vitals: true, web_vitals_attribution: false });
+      expect(config.capture_dead_clicks).toBe(false);
+      expect(config.capture_performance).toBe(false);
     }
   });
   it("leaves ordinary text alone", () => {
