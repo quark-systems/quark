@@ -46,7 +46,9 @@ for (const level of ["usage", "content"] as const) {
     await page.goto(`/?daemon=${DAEMON}#/`);
     await waitForFlagsRequest(fake);
     await page.getByTestId("app-menu").click();
+    await expect(page.getByTestId("nav-about")).toBeVisible(); // menu drawn before Escape
     await page.keyboard.press("Escape");
+    await expect(page.getByTestId("nav-about")).toHaveCount(0); // menu closed before leaving
     await waitForEvent(fake, "$autocapture", 1);
 
     // The audit page: list, details drawer, person chip, Load more, an
@@ -72,8 +74,15 @@ for (const level of ["usage", "content"] as const) {
     await page.getByTestId("audit-entry").filter({ hasText: "Set a secret" }).click();
     await expect(page.getByTestId("audit-details")).toBeVisible();
     await expect(page.getByTestId("audit-details")).toContainText("user-ada");
+    // Wait for the filtered list's answer before counting: the click empties
+    // the list and reloads it, so a count read at once can be 0.
+    const filtered = page.waitForResponse((r) => r.url().includes("/v1/audit-log/search") && r.request().method() === "POST");
     await page.getByTestId("audit-only-person").click();
+    await filtered;
     await expect(page.getByTestId("audit-chip-person")).toBeVisible();
+    // The answer having arrived is not the list being drawn: wait for what
+    // is seen (the mock's first page under the limit of 3) before counting.
+    await expect(page.getByTestId("audit-entry")).toHaveCount(3);
     const beforeMore = await page.getByTestId("audit-entry").count();
     await post({ mode: "fail" });
     await page.getByTestId("audit-load-more").click();
@@ -91,7 +100,9 @@ for (const level of ["usage", "content"] as const) {
     // Positive control, after: leaving the page, then another ordinary click.
     await page.goto(`/?daemon=${DAEMON}#/about`);
     await page.getByTestId("app-menu").click();
+    await expect(page.getByTestId("nav-about")).toBeVisible(); // menu drawn before Escape
     await page.keyboard.press("Escape");
+    await expect(page.getByTestId("nav-about")).toHaveCount(0); // menu closed
     await waitForEvent(fake, "$autocapture", 2);
 
     const everything = fake.allText();
