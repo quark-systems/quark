@@ -32,7 +32,7 @@ struct StoredPerson {
 
 /// A name for display, or `None` when it is empty, equals the
 /// subject, or contains `@` (the subject itself can be an email).
-fn clean_name(name: Option<&str>, subject: &str) -> Option<String> {
+pub(crate) fn clean_name(name: Option<&str>, subject: &str) -> Option<String> {
     let name = name?.trim();
     if name.is_empty() || name == subject || name.contains('@') {
         None
@@ -128,6 +128,16 @@ impl AccountableInput<'_> {
             AccountableInput::NotKnown => None,
         }
     }
+}
+
+/// The accountable person of an earlier start, as a later start
+/// inherits it: the source is kept, so a review or verification of
+/// a task whose accountable was its Project's owner still names the
+/// owner, not an asker.
+pub enum PriorAccountable {
+    Asked(Person),
+    Owner(super::owners::ProjectOwner),
+    Declared(Person),
 }
 
 /// The accountable person for a start: the person who asked, else the
@@ -438,6 +448,112 @@ impl Store {
                 })
                 .optional()?
                 .unwrap_or_default())
+        })
+    }
+
+    /// The Project's owner as the owner API may hand it out. Only a
+    /// Quark Cloud owner (proof `quark_cloud`, or the empty proof,
+    /// which parses to it) goes out as stored. Every other proof —
+    /// OIDC, gateway, declared, or one this version does not know —
+    /// keeps its `user_id` and `issuer` in the store: the subject
+    /// can be an email address, so the public copy carries the
+    /// opaque person id (the same HMAC as a start's
+    /// `PersonSnapshot`) and a name cleaned by the same rule, with
+    /// the issuer left empty. Reads first; only an opaque copy
+    /// needs a write, for the id's key.
+    pub fn public_project_owner(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<super::owners::ProjectOwner>> {
+        let Some(mut owner) = self.project_owner(project_id)? else {
+            return Ok(None);
+        };
+        if matches!(
+            crate::person::Proof::parse(&owner.proof),
+            Some(crate::person::Proof::QuarkCloud)
+        ) {
+            return Ok(Some(owner));
+        }
+        let subject = owner.user_id.clone();
+        let issuer = owner.issuer.clone();
+        self.write(|tx, _events| {
+            owner.user_id = Self::person_id(tx, &issuer, &subject)?;
+            Ok(())
+        })?;
+        owner.issuer.clear();
+        owner.name = clean_name(Some(&owner.name), &subject).unwrap_or_default();
+        Ok(Some(owner))
+    }
+
+    /// The accountable person recorded for a task, in the shape a
+    /// later start can inherit it. `None` when the task has no record
+    /// yet, or its accountable is `not_known`: a review or verification
+    /// then falls back to the Project's owner, as
+    /// [`accountable_for`] does.
+    #[allow(clippy::type_complexity)]
+    pub fn task_accountable(
+        &self,
+        project_id: &str,
+        engine_id: &str,
+    ) -> Result<Option<PriorAccountable>> {
+        self.read(|c| {
+            let row: Option<(
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            )> = c
+                .query_row(
+                    "SELECT accountable_source, accountable_issuer, accountable_subject, \
+                     accountable_name, accountable_proof FROM tasks \
+                     WHERE project_id = ?1 AND engine_id = ?2",
+                    [project_id, engine_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((source, issuer, subject, name, proof)) = row else {
+                return Ok(None);
+            };
+            let (Some(issuer), Some(subject), Some(proof)) = (issuer, subject, proof) else {
+                return Ok(None);
+            };
+            let Some(parsed) = crate::person::Proof::parse(&proof) else {
+                return Ok(None);
+            };
+            let person = Person {
+                issuer,
+                subject,
+                name,
+                email: None,
+                proof: parsed,
+            };
+            match source
+                .as_deref()
+                .and_then(quark_systems::AccountableSource::parse)
+            {
+                Some(quark_systems::AccountableSource::Asked) => {
+                    Ok(Some(PriorAccountable::Asked(person)))
+                }
+                Some(quark_systems::AccountableSource::Declared) => {
+                    Ok(Some(PriorAccountable::Declared(person)))
+                }
+                Some(quark_systems::AccountableSource::Owner) => {
+                    Ok(Some(PriorAccountable::Owner(super::owners::ProjectOwner {
+                        user_id: person.subject.clone(),
+                        name: person.name.clone().unwrap_or_default(),
+                        email: String::new(),
+                        github: String::new(),
+                        issuer: person.issuer.clone(),
+                        proof: person.proof.as_str().into(),
+                        contact_email: String::new(),
+                        runs_work: false,
+                    })))
+                }
+                // An unknown source, or none: fall back to the
+                // Project's owner, as an unknown proof already does.
+                _ => Ok(None),
+            }
         })
     }
 

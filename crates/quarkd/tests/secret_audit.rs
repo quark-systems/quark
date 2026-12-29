@@ -714,7 +714,7 @@ async fn a_known_persons_change_leaks_nowhere_a_viewer_can_read() {
 }
 
 #[tokio::test]
-async fn an_oidc_person_creating_a_project_leaves_no_owner_row() {
+async fn an_oidc_person_creating_a_project_becomes_its_accountable_owner() {
     let dir = tempfile::tempdir().unwrap();
     // A fake claude install and login, so a coordinator agent is set up.
     let bin = dir.path().join("bin");
@@ -784,7 +784,22 @@ async fn an_oidc_person_creating_a_project_leaves_no_owner_row() {
     .await;
     assert_eq!(status, 201, "unexpected status creating project");
     let id = created["id"].as_str().unwrap().to_string();
-    assert!(store.project_owner(&id).unwrap().is_none());
+    let owner = store.project_owner(&id).unwrap().unwrap();
+    assert_eq!(
+        (
+            owner.user_id.as_str(),
+            owner.issuer.as_str(),
+            owner.proof.as_str()
+        ),
+        ("sub_oidc_1", "https://id.example", "oidc")
+    );
+    assert!(!owner.runs_work);
+    let public = store.public_project_owner(&id).unwrap().unwrap();
+    assert!(public.user_id.starts_with("per_"));
+    assert_eq!(public.issuer, "");
+    assert!(!serde_json::to_string(&public)
+        .unwrap()
+        .contains("sub_oidc_1"));
 }
 
 #[tokio::test]

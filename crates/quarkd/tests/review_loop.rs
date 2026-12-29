@@ -116,7 +116,7 @@ fn evidence(head: &str, state: GateState) -> Evidence {
 async fn harness(yaml: &str) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     declare(dir.path(), yaml);
-    let store = Arc::new(Store::open_in_memory().unwrap());
+    let store = Arc::new(Store::open(&dir.path().join("quark.db")).unwrap());
     let engine = Arc::new(StubEngine::new());
     let forge = Arc::new(StubForge::new());
     let project = store
@@ -898,6 +898,277 @@ async fn declared_drivers_run_one_after_the_other_and_a_broken_one_blames_nobody
         .contains("tools/verify-web did not work: it crashed"));
     assert_eq!(h.statuses().last().unwrap().1, StatusState::Error);
     assert!(h.told().is_empty());
+}
+
+fn pending_start(
+    h: &Harness,
+    engine_id: &str,
+) -> (quark_systems::StartedBy, quark_systems::Accountable) {
+    // Let the review task's row land, taking the held start with it.
+    h.tasks(vec![
+        engine_task("ship", TaskState::InReview),
+        engine_task(engine_id, TaskState::Running),
+    ]);
+    let id = h
+        .store
+        .task_id_for_engine(&h.project_id, engine_id)
+        .unwrap()
+        .unwrap_or_else(|| panic!("no task for {engine_id}"));
+    let task = h.store.get_task(&id).unwrap();
+    (
+        task.started_by
+            .unwrap_or_else(|| panic!("no started_by for {engine_id}")),
+        task.accountable
+            .unwrap_or_else(|| panic!("no accountable for {engine_id}")),
+    )
+}
+
+fn oidc_person(subject: &str, name: &str) -> quarkd::person::Person {
+    quarkd::person::Person::from_oidc(
+        "https://id.example".into(),
+        subject.into(),
+        Some(name.into()),
+        None,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_reviewer_is_quark_started_and_the_task_under_review_is_accountable() {
+    let h = harness(ON).await;
+    // The Project's owner is someone else: the task under review's
+    // accountable person must win over the owner.
+    h.store
+        .set_project_owner(
+            &h.project_id,
+            &quarkd::store::ProjectOwner::from_github(
+                "https://cp.example",
+                "usr_owner",
+                Some("Project Owner"),
+                "1",
+                "owner",
+            ),
+        )
+        .unwrap();
+    h.store
+        .record_task_start(
+            &h.project_id,
+            "ship",
+            quarkd::store::attribution::StarterInput::Coordinator,
+            &quarkd::store::attribution::accountable_for(
+                Some(&oidc_person("task_ada", "Task Ada")),
+                None,
+                None,
+            ),
+            None,
+        )
+        .unwrap();
+    h.result(GateState::Passed);
+    h.engine.set_review(vec![found(vec![])]);
+    h.rounds.pass().await;
+
+    let (started, accountable) = pending_start(&h, "review.ship.1");
+    assert_eq!(
+        (
+            started.kind,
+            started.r#ref.as_deref(),
+            started.person.is_none()
+        ),
+        (quark_systems::StarterKind::Quark, Some("review"), true)
+    );
+    assert_eq!(accountable.source, quark_systems::AccountableSource::Asked);
+    let person = accountable.person.unwrap();
+    assert_eq!(
+        (person.name.as_deref(), person.proof.as_str()),
+        (Some("Task Ada"), "oidc")
+    );
+    assert!(person.id.starts_with("per_"));
+}
+
+#[tokio::test]
+async fn a_reviewer_of_a_task_recorded_as_not_known_takes_the_project_owner() {
+    let h = harness(ON).await;
+    h.store
+        .set_project_owner(
+            &h.project_id,
+            &quarkd::store::ProjectOwner::from_github(
+                "https://cp.example",
+                "usr_owner",
+                Some("Project Owner"),
+                "1",
+                "owner",
+            ),
+        )
+        .unwrap();
+    // The task under review has a record, but its accountable is
+    // not known: the Project's owner is accountable instead.
+    h.store
+        .record_task_start(
+            &h.project_id,
+            "ship",
+            quarkd::store::attribution::StarterInput::Coordinator,
+            &quarkd::store::attribution::accountable_for(None, None, None),
+            None,
+        )
+        .unwrap();
+    h.result(GateState::Passed);
+    h.engine.set_review(vec![found(vec![])]);
+    h.rounds.pass().await;
+
+    let (started, accountable) = pending_start(&h, "review.ship.1");
+    assert_eq!(
+        (started.kind, started.r#ref.as_deref()),
+        (quark_systems::StarterKind::Quark, Some("review"))
+    );
+    assert_eq!(accountable.source, quark_systems::AccountableSource::Owner);
+    assert_eq!(
+        accountable.person.unwrap().name.as_deref(),
+        Some("Project Owner")
+    );
+}
+
+#[tokio::test]
+async fn a_reviewer_of_a_task_with_an_unknown_accountable_source_takes_the_project_owner() {
+    let h = harness(ON).await;
+    h.store
+        .set_project_owner(
+            &h.project_id,
+            &quarkd::store::ProjectOwner::from_github(
+                "https://cp.example",
+                "usr_owner",
+                Some("Project Owner"),
+                "1",
+                "owner",
+            ),
+        )
+        .unwrap();
+    // The task under review names a source this version does not
+    // know: fall back to the Project's owner.
+    let raw = rusqlite::Connection::open(h.dir.path().join("quark.db")).unwrap();
+    raw.execute(
+        "UPDATE tasks SET accountable_source = 'future-source', \
+         accountable_issuer = 'https://id.example', \
+         accountable_subject = 'task_ada', accountable_name = 'Task Ada', \
+         accountable_proof = 'oidc' WHERE engine_id = 'ship'",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+    h.result(GateState::Passed);
+    h.engine.set_review(vec![found(vec![])]);
+    h.rounds.pass().await;
+
+    let (started, accountable) = pending_start(&h, "review.ship.1");
+    assert_eq!(
+        (started.kind, started.r#ref.as_deref()),
+        (quark_systems::StarterKind::Quark, Some("review"))
+    );
+    assert_eq!(accountable.source, quark_systems::AccountableSource::Owner);
+    assert_eq!(
+        accountable.person.unwrap().name.as_deref(),
+        Some("Project Owner")
+    );
+}
+
+#[tokio::test]
+async fn a_reviewer_keeps_the_former_owner_after_an_owner_change() {
+    let h = harness(ON).await;
+    let first = quarkd::store::ProjectOwner::from_github(
+        "https://cp.example",
+        "usr_first",
+        Some("First Owner"),
+        "1",
+        "first",
+    );
+    let second = quarkd::store::ProjectOwner::from_github(
+        "https://cp.example",
+        "usr_second",
+        Some("Second Owner"),
+        "2",
+        "second",
+    );
+    h.store.set_project_owner(&h.project_id, &first).unwrap();
+    // The task under review was accountable to the first owner.
+    h.store
+        .record_task_start(
+            &h.project_id,
+            "ship",
+            quarkd::store::attribution::StarterInput::Coordinator,
+            &quarkd::store::attribution::accountable_for(None, Some(&first), None),
+            None,
+        )
+        .unwrap();
+    h.store.set_project_owner(&h.project_id, &second).unwrap();
+    h.result(GateState::Passed);
+    h.engine.set_review(vec![found(vec![])]);
+    h.rounds.pass().await;
+
+    let (_, accountable) = pending_start(&h, "review.ship.1");
+    assert_eq!(accountable.source, quark_systems::AccountableSource::Owner);
+    assert_eq!(
+        accountable.person.unwrap().name.as_deref(),
+        Some("First Owner")
+    );
+}
+
+#[tokio::test]
+async fn a_verifier_is_quark_started_and_the_project_owner_is_accountable() {
+    let h = harness(ON).await;
+    declare(
+        h.dir.path(),
+        "verification: { loop: { enabled: true, review: { enabled: false } } }\n\
+         workspace:\n  sources:\n    - name: quark\n      verification:\n        drivers:\n\
+         \x20         - { surface: web, skill: tools/verify-web, scope: all }\n",
+    );
+    h.store
+        .set_project_owner(
+            &h.project_id,
+            &quarkd::store::ProjectOwner::from_github(
+                "https://cp.example",
+                "usr_owner",
+                Some("Project Owner"),
+                "1",
+                "owner",
+            ),
+        )
+        .unwrap();
+    h.result(GateState::Passed);
+    h.engine.set_review(vec![verified(vec![tried(
+        "home",
+        FeatureOutcome::Passed,
+        "",
+        &[],
+    )])]);
+    h.rounds.pass().await;
+    assert_eq!(h.pr().rounds[0].state, RoundState::Passed);
+
+    let (started, accountable) = pending_start(&h, "review.ship.1");
+    assert_eq!(
+        (started.kind, started.r#ref.as_deref()),
+        (quark_systems::StarterKind::Quark, Some("verification"))
+    );
+    assert_eq!(accountable.source, quark_systems::AccountableSource::Owner);
+    assert_eq!(
+        accountable.person.unwrap().name.as_deref(),
+        Some("Project Owner")
+    );
+}
+
+#[tokio::test]
+async fn a_failed_attribution_record_does_not_stop_the_review() {
+    let h = harness(ON).await;
+    h.result(GateState::Passed);
+    h.engine.set_review(vec![found(vec![])]);
+    // Recording goes to the pending table first (there is no task row
+    // for a reviewer yet); dropping it behind the store's back makes
+    // the record fail, and the review must start all the same.
+    let raw = rusqlite::Connection::open(h.dir.path().join("quark.db")).unwrap();
+    raw.execute("DROP TABLE pending_task_attribution", [])
+        .unwrap();
+    drop(raw);
+    h.rounds.pass().await;
+    assert_eq!(h.engine.reviews().0.len(), 1);
+    assert_eq!(h.pr().rounds[0].state, RoundState::Passed);
 }
 
 #[tokio::test]

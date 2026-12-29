@@ -162,5 +162,7 @@ cargo build --release -p quarkd
 
 Restart quarkd; running workers stay up in the PTY supervisor and reattach.
 
+After going back to 0.5.0-beta.5 or older, that version treats an owner who was signed in through OIDC or a gateway like any other: it shows their stored sign-in id, which with some providers is an email address, to people who can use this Quark, and puts their name on tracker issues, and they gain no rights; make a backup with `quarkd backup` before updating, so who does not want that can restore it.
+
 `~/.quark/format.json` records the home's format. When a new quarkd changes the layout, it upgrades the home on its first start and logs what it did; a quarkd older than the home refuses to start rather than read files it doesn't know. A home from before 0.1 (no `format.json`) is upgraded once: firstmate's files are moved out of its workspaces into `~/.quark/backups/firstmate`, and source clones firstmate made under a workspace's `projects/` are linked from `repos/`.
 If you ran Quark before firstmate was retired, `~/.quark/engine` is no longer used and can be deleted, and any Project that lists the `firstmate` repo can detach it in its settings.

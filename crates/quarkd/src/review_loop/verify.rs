@@ -160,6 +160,8 @@ impl ReviewLoop {
             .start_review(run.ws, run.task, &request)
             .await
             .map_err(|e| format!("the verifier did not start: {e}"))?;
+        self.record_review_start(&run.ws.project_id, run.task, &verifier, "verification")
+            .await;
         let base = RoundVerification {
             skill: driver.skill.clone(),
             surface: driver.surface.clone(),

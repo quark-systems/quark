@@ -273,8 +273,8 @@ impl Store {
     }
 
     /// Whether a call without a person is the declared person;
-    /// unset (in-memory tests, a desktop Quark) means no gate
-    /// verifies a person.
+    /// unset returns `false`, so `local_person` returns `None`
+    /// (not known) rather than inventing a declared person.
     pub fn local_calls_are_declared(&self) -> bool {
         self.local_calls_are_declared
             .lock()

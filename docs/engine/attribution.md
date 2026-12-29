@@ -40,6 +40,26 @@ tasks it starts (`started_by: coordinator`); only a turn surely
 opened by one verified person's message would name that person, and
 Quark cannot tell that today, so the owner is used.
 
+Creating or importing a Project as a person proven by OIDC or by
+the gateway's note makes that person its owner with
+`ProjectOwner::from_person` (`runs_work` false), so the coordinator's
+tasks then name them as accountable. An import that carries an owner
+of its own keeps it: a split takes the source Project's stored owner,
+a move back takes none. Importing into a Project that already
+exists here is refused only for an owner who runs the work, as it
+was before accountable-only owners existed. The owner API hands such an owner out with
+the opaque person id and cleaned name only; its `user_id` and
+`issuer` stay in the store.
+
+The review loop's reviewers and verification drivers start with
+`started_by: quark`, `ref` `review` or `verification`. Accountable
+is first the accountable person of the task under review, in the
+shape it was recorded (asked, owner or declared), else the
+Project's owner, else the declared person on a Quark without
+sign-in, else not known; a task under review recorded as not known
+falls through the same way. A failed record is logged and the
+review still starts.
+
 ## Declared person
 
 A Quark where a call without a person is declared — a plain

@@ -127,7 +127,8 @@ pub async fn save_split(
     Path(id): Path<String>,
     Json(input): Json<SaveProjectSplit>,
 ) -> Result<Json<ProjectSplit>, ApiError> {
-    let by = super::owners::caller_as_owner(claims.as_deref()).map_or("you".into(), |o| o.name);
+    let by =
+        super::owners::caller_as_owner(claims.as_deref(), None).map_or("you".into(), |o| o.name);
     let (project, now) = db(&state, {
         let id = id.clone();
         move |s| Ok((s.get_project(&id)?, s.project_split(&id)?))

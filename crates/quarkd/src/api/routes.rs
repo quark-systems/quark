@@ -102,6 +102,12 @@ pub async fn list_projects(
 /// each step and the final `ready` or `failed` status. The Project's Beads
 /// database is set up beside it; `beads.status` events report that.
 ///
+/// The caller who created it becomes its owner when they were proven:
+/// a Quark Cloud sign-in runs the work as their owner, and a person
+/// proven by OIDC or by the gateway's note becomes an
+/// accountable-only owner (`runs_work` false). A call without a
+/// proven person creates a Project with no owner.
+///
 /// A Project needs at least one agent set up (a harness installed with an
 /// enabled, signed-in account). A Project on the default dispatch preset
 /// gets its own copy of the default rules, each rule's candidates filled
@@ -145,7 +151,7 @@ pub async fn create_project(
         m.room_for(1, 0)?;
     }
     // On a data plane its creator is accountable for its commits.
-    let owner = super::owners::caller_as_owner(claims.as_deref());
+    let owner = super::owners::caller_as_owner(claims.as_deref(), person.as_deref());
     let changed_by = person.as_deref().cloned();
     let device = access.as_deref().map(|a| a.device.clone());
     Ok((

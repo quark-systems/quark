@@ -244,7 +244,7 @@ async fn run(
     let bundle = work.path().join("bundle.tar.gz");
     let projects = q.projects.unwrap_or(1);
     let size = receive(body, &bundle, room.as_mut().map(|r| (r, projects))).await?;
-    let owner = super::owners::caller_as_owner(claims);
+    let owner = super::owners::caller_as_owner(claims, person.as_ref());
     let changed_by = person;
     Ok(super::long_answer::answer(async move {
         let _one = IMPORTING.lock().await;
@@ -629,15 +629,24 @@ async fn target(
         .await?
     };
     if let Some((_, Some(have))) = &existing {
-        // Importing into someone else's Project would add to their work.
-        if owner
-            .as_ref()
-            .is_some_and(|o| !belongs_to(o, have, state.store.own_issuer().as_deref()))
-        {
+        // Importing into someone else's Project would add to their
+        // work. Only an owner who runs the work (a Quark Cloud
+        // owner) is refused: an accountable-only owner changes no
+        // permission, so an OIDC or gateway caller may import into
+        // a Project as before, when this check did not apply to
+        // them at all.
+        if owner.as_ref().is_some_and(|o| {
+            o.runs_work && !belongs_to(o, have, state.store.own_issuer().as_deref())
+        }) {
+            // The stored name may be the subject itself (an email
+            // address): use the cleaned name, or no name.
+            let who = crate::store::attribution::clean_name(Some(&have.name), &have.user_id)
+                .map(|n| format!("belongs to {n}"))
+                .unwrap_or_else(|| "belongs to someone else".into());
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 "project_exists",
-                format!("Project {id} is already here and belongs to {}", have.name),
+                format!("Project {id} is already here and {who}"),
             ));
         }
     }
