@@ -423,7 +423,7 @@ pub async fn add_secret(
     Json(input): Json<SetProjectSecret>,
 ) -> Result<Json<ProjectSecret>, ApiError> {
     ensure_secrets(&rt)?;
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     let pid = id.clone();
     let others = db(&state, move |s| {
         s.get_project(&pid)?;
@@ -462,7 +462,7 @@ pub async fn change_secret(
     Json(input): Json<SetProjectSecret>,
 ) -> Result<Json<ProjectSecret>, ApiError> {
     ensure_secrets(&rt)?;
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     if !ps::id_ok(&secret) {
         return Err(ApiError::not_found());
     }
@@ -496,7 +496,7 @@ pub async fn remove_secret(
     Path((id, secret)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     ensure_secrets(&rt)?;
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     if !ps::id_ok(&secret) {
         return Err(ApiError::not_found());
     }

@@ -16,11 +16,71 @@ use crate::store::{AuditEntry, AuditResult};
 
 /// The person and provenance a handler reads from the request
 /// extensions. Absence of a [`Person`] means Quark does not know who
-/// the change was made by.
+/// the change was made by, unless `declared` names the declared
+/// person of a Quark without sign-in.
+///
+/// `declared` is set only by [`AuditCall::for_request`], for a call
+/// a caller made. Quark's own background work builds with
+/// [`AuditCall::new`] and keeps it `None`, so it is never written
+/// as the declared person.
 #[derive(Clone)]
 pub(crate) struct AuditCall {
     pub person: Option<Person>,
     pub access: Option<crate::pairing::Access>,
+    pub declared: Option<Person>,
+}
+
+impl AuditCall {
+    /// The person behind this call, when Quark names one: the
+    /// verified person from the request, else the declared person.
+    fn actor_person(&self) -> Option<Person> {
+        self.person.clone().or_else(|| self.declared.clone())
+    }
+
+    /// The declared person to fall back to for accountability: the
+    /// declared person, or a person the request carried that was
+    /// not proven. A proven person is `asked`, never this.
+    fn declared_candidate(&self) -> Option<Person> {
+        self.declared
+            .clone()
+            .or_else(|| self.person.clone().filter(|p| !p.is_proven()))
+    }
+
+    /// The accountable person for this call, by the same rule as
+    /// Projects and tasks: a proven person who asked, else the
+    /// Project's owner, else the declared person, else not known.
+    fn accountable_for(
+        &self,
+        owner: Option<&crate::store::ProjectOwner>,
+    ) -> crate::store::Accountable {
+        let asked = self.person.as_ref().filter(|p| p.is_proven());
+        crate::store::attribution::accountable_audit(&crate::store::attribution::accountable_for(
+            asked,
+            owner,
+            self.declared_candidate().as_ref(),
+        ))
+    }
+
+    /// Sets the actor from the person behind the call (verified, or
+    /// declared), keeping a paired device's id beside them; a
+    /// device alone stays a device, and no person at all is
+    /// unknown.
+    fn actor(&self, entry: AuditEntry) -> AuditEntry {
+        match self.actor_person() {
+            Some(person) => {
+                let device = self.access.as_ref().map(|a| a.device.clone());
+                entry.by_person(person, device)
+            }
+            None => match &self.access {
+                Some(a) => entry.by_device(a.device.clone()),
+                None => {
+                    let mut entry = entry;
+                    entry.actor_kind = crate::store::AuditActorKind::Unknown;
+                    entry
+                }
+            },
+        }
+    }
 }
 
 impl AuditCall {
@@ -28,10 +88,11 @@ impl AuditCall {
     /// pair is mapped to the plain verb plus a result: `deleted`
     /// becomes `secret.delete` with result `done`, `delete_failed`
     /// becomes the same action with result `failed`, and
-    /// `delete_requested` with result `requested`. The accountable
-    /// person is the person who asked (including a declared person);
-    /// when no person is present the writer falls back to the
-    /// Project's owner.
+    /// `delete_requested` with result `requested`. The actor is the
+    /// person behind the call, the declared person included. The
+    /// accountable person is a proven person who asked; otherwise
+    /// the writer falls back to the Project's owner, then to the
+    /// declared person carried on the entry, then to not known.
     pub fn record(
         &self,
         kind: &'static str,
@@ -53,20 +114,13 @@ impl AuditCall {
         let mut entry =
             AuditEntry::new(format!("{domain}.{verb}"), kind, secret_name).with_result(result);
         entry.project_id = project_id;
-        match &self.person {
-            Some(person) => {
-                let device = self.access.as_ref().map(|a| a.device.clone());
-                entry = entry.by_person(person.clone(), device);
-                entry = entry.asked_by(person.clone());
-            }
-            None => match &self.access {
-                Some(a) => {
-                    entry = entry.by_device(a.device.clone());
-                }
-                None => {
-                    entry.actor_kind = crate::store::AuditActorKind::Unknown;
-                }
-            },
+        entry = self.actor(entry);
+        if let Some(person) = self.person.as_ref().filter(|p| p.is_proven()) {
+            entry = entry.asked_by(person.clone());
+        } else {
+            // The owner is not known here, so the writer decides
+            // owner, then declared, then not known.
+            entry.declared = self.declared_candidate();
         }
         entry
     }
@@ -74,7 +128,8 @@ impl AuditCall {
     /// [`AuditCall::record`], but with a Project owner captured before
     /// the Project (and its owner row) was deleted: the writer's
     /// fallback would find no owner then, so the snapshot is passed
-    /// explicitly. A person who asked still wins.
+    /// explicitly. A proven person who asked still wins; else the
+    /// owner, then the declared person, then not known.
     pub fn record_with_owner(
         &self,
         kind: &'static str,
@@ -84,27 +139,22 @@ impl AuditCall {
         owner: Option<crate::store::ProjectOwner>,
     ) -> AuditEntry {
         let mut entry = self.record(kind, action, secret_name, project_id);
-        if self.person.is_none() {
-            if let Some(owner) = owner {
-                entry.accountable = Some(crate::store::Accountable {
-                    person: crate::store::AuditPerson::from_owner(&owner),
-                    source: crate::store::AccountableSource::Owner,
-                });
-            }
+        if entry.accountable.is_none() {
+            entry.accountable = Some(self.accountable_for(owner.as_ref()));
         }
         entry
     }
 
     /// The `project.delete` entry for `project_id`, with the given
-    /// result. The actor is whoever deleted it; the accountable
-    /// person is explicit: the proven person who asked, else the
-    /// owner, else nobody known (a declared person is an actor but
-    /// not proven, so does not make themselves accountable). The
-    /// `before_*` columns hold the owner, the `after_*` columns stay
-    /// empty, and only ids are written: never the Project's name or
-    /// a claimed identity. For `done` the owner is the one read
-    /// inside the deletion transaction; for `failed` it may be the
-    /// one read at the start of the request.
+    /// result. The actor is whoever deleted it, the declared person
+    /// included; the accountable person is explicit: the proven
+    /// person who asked, else the owner, else the declared person,
+    /// else nobody known. The `before_*` columns hold the owner,
+    /// the `after_*` columns stay empty, and only ids are written:
+    /// never the Project's name or a claimed identity. For `done`
+    /// the owner is the one read inside the deletion transaction;
+    /// for `failed` it may be the one read at the start of the
+    /// request.
     pub fn project_delete(
         &self,
         project_id: String,
@@ -114,34 +164,11 @@ impl AuditCall {
         let mut entry = AuditEntry::new("project.delete", "project", project_id.clone())
             .with_project(project_id)
             .with_result(result);
-        match &self.person {
-            Some(person) => {
-                let device = self.access.as_ref().map(|a| a.device.clone());
-                entry = entry.by_person(person.clone(), device);
-                if person.is_proven() {
-                    entry = entry.asked_by(person.clone());
-                }
-            }
-            None => match &self.access {
-                Some(a) => {
-                    entry = entry.by_device(a.device.clone());
-                }
-                None => {
-                    entry.actor_kind = crate::store::AuditActorKind::Unknown;
-                }
-            },
-        }
-        if entry.accountable.is_none() {
-            entry.accountable = Some(match &owner {
-                Some(owner) => crate::store::Accountable {
-                    person: crate::store::AuditPerson::from_owner(owner),
-                    source: crate::store::AccountableSource::Owner,
-                },
-                None => crate::store::Accountable {
-                    person: crate::store::AuditPerson::default(),
-                    source: crate::store::AccountableSource::NotKnown,
-                },
-            });
+        entry = self.actor(entry);
+        if let Some(person) = self.person.as_ref().filter(|p| p.is_proven()) {
+            entry = entry.asked_by(person.clone());
+        } else {
+            entry.accountable = Some(self.accountable_for(owner));
         }
         entry.owner_change = Some((owner.map(crate::store::TiePerson::of), None));
         entry
@@ -219,6 +246,8 @@ impl AuditCall {
 }
 
 impl AuditCall {
+    /// For Quark's own background work: no caller, so no declared
+    /// person is ever named.
     pub fn new(
         person: Option<Extension<Person>>,
         access: Option<Extension<crate::pairing::Access>>,
@@ -226,7 +255,32 @@ impl AuditCall {
         Self {
             person: person.map(|Extension(p)| p),
             access: access.map(|Extension(a)| a),
+            declared: None,
         }
+    }
+
+    /// For a call a caller made, through the router. When the
+    /// request carries no person, the declared person is resolved
+    /// from the store — `local_person()` itself returns `None`
+    /// where a gate verifies people (Quark Cloud, OIDC, a signed
+    /// gateway note, `TrustGateway`), so those stay unknown. A
+    /// failed resolution leaves the call unknown rather than
+    /// failing the change itself.
+    pub async fn for_request(
+        state: &AppState,
+        person: Option<Extension<Person>>,
+        access: Option<Extension<crate::pairing::Access>>,
+    ) -> Self {
+        let person = person.map(|Extension(p)| p);
+        let mut call = Self {
+            person,
+            access: access.map(|Extension(a)| a),
+            declared: None,
+        };
+        if call.person.is_none() {
+            call.declared = db(state, |s| s.local_person()).await.unwrap_or(None);
+        }
+        call
     }
 }
 
@@ -312,6 +366,7 @@ mod tests {
         let audit = AuditCall {
             person: Some(proven_person()),
             access: None,
+            declared: None,
         };
         delete_audited(&store, &audit, &id);
         assert!(store.get_project(&id).is_err());
@@ -341,6 +396,7 @@ mod tests {
         let audit = AuditCall {
             person: None,
             access: None,
+            declared: None,
         };
         delete_audited(&store, &audit, &id);
         let rows = project_delete_rows(&store);
@@ -358,6 +414,7 @@ mod tests {
         let audit = AuditCall {
             person: None,
             access: None,
+            declared: None,
         };
         delete_audited(&store, &audit, &id);
         let rows = project_delete_rows(&store);
@@ -383,6 +440,7 @@ mod tests {
         let audit = AuditCall {
             person: Some(declared),
             access: None,
+            declared: None,
         };
         delete_audited(&store, &audit, &id);
         let rows = project_delete_rows(&store);
@@ -405,5 +463,159 @@ mod tests {
         assert!(!format!("{row:?}").contains("ClaimedProjectName"));
         assert_eq!(row.before_subject.as_deref(), Some("usr_owner"));
         assert_eq!(row.after_subject, None);
+    }
+
+    fn declared_person() -> Person {
+        Person::declared("urn:quark:instance:inst_1".into(), "rand_1".into())
+    }
+
+    fn write_record(
+        store: &Store,
+        audit: &AuditCall,
+        project_id: Option<&str>,
+    ) -> crate::store::AuditLogRow {
+        let entry = audit.record(
+            "project_secret",
+            "changed",
+            "sec_1".into(),
+            project_id.map(str::to_owned),
+        );
+        store.record_audit(&entry).unwrap();
+        store.audit_log_rows_for_tests().unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn a_declared_person_is_actor_and_accountable_for_a_secret_change() {
+        let (store, id) = store_with_project("DeclaredSecret");
+        let audit = AuditCall {
+            person: None,
+            access: None,
+            declared: Some(declared_person()),
+        };
+        let row = write_record(&store, &audit, Some(&id));
+        assert_eq!(row.actor_kind, "person");
+        assert_eq!(row.proof.as_deref(), Some("declared"));
+        assert_eq!(row.name, None);
+        assert_eq!(row.email, None);
+        assert_eq!(row.accountable_source, "declared");
+        assert_eq!(
+            row.accountable_issuer.as_deref(),
+            Some("urn:quark:instance:inst_1")
+        );
+        assert_eq!(row.accountable_subject.as_deref(), Some("rand_1"));
+        assert_eq!(row.accountable_proof.as_deref(), Some("declared"));
+    }
+
+    #[test]
+    fn an_owner_beats_the_declared_person_for_a_secret_change() {
+        let (store, id) = store_with_project("OwnedSecret");
+        store.set_project_owner(&id, &owner()).unwrap();
+        let audit = AuditCall {
+            person: None,
+            access: None,
+            declared: Some(declared_person()),
+        };
+        let row = write_record(&store, &audit, Some(&id));
+        assert_eq!(row.actor_kind, "person");
+        assert_eq!(row.proof.as_deref(), Some("declared"));
+        assert_eq!(row.accountable_source, "owner");
+        assert_eq!(row.accountable_subject.as_deref(), Some("usr_owner"));
+    }
+
+    #[test]
+    fn record_with_owner_names_the_owner_else_the_declared_person() {
+        let (store, id) = store_with_project("WithOwner");
+        let audit = AuditCall {
+            person: None,
+            access: None,
+            declared: Some(declared_person()),
+        };
+        // No owner: the declared person is accountable.
+        let entry = audit.record_with_owner(
+            "project_secret",
+            "changed",
+            "sec_1".into(),
+            Some(id.clone()),
+            None,
+        );
+        store.record_audit(&entry).unwrap();
+        let row = store.audit_log_rows_for_tests().unwrap().pop().unwrap();
+        assert_eq!(row.accountable_source, "declared");
+        // An owner wins over the declared person.
+        let entry = audit.record_with_owner(
+            "project_secret",
+            "changed",
+            "sec_2".into(),
+            Some(id.clone()),
+            Some(owner()),
+        );
+        store.record_audit(&entry).unwrap();
+        let row = store.audit_log_rows_for_tests().unwrap().pop().unwrap();
+        assert_eq!(row.accountable_source, "owner");
+        assert_eq!(row.accountable_subject.as_deref(), Some("usr_owner"));
+    }
+
+    #[test]
+    fn deleting_a_project_names_the_declared_person_when_there_is_no_owner() {
+        let (store, id) = store_with_project("UnownedDelete");
+        let audit = AuditCall {
+            person: None,
+            access: None,
+            declared: Some(declared_person()),
+        };
+        delete_audited(&store, &audit, &id);
+        let rows = project_delete_rows(&store);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].actor_kind, "person");
+        assert_eq!(rows[0].proof.as_deref(), Some("declared"));
+        assert_eq!(rows[0].accountable_source, "declared");
+        assert_eq!(rows[0].accountable_subject.as_deref(), Some("rand_1"));
+    }
+
+    #[test]
+    fn deleting_a_project_names_the_owner_not_the_declared_person() {
+        let (store, id) = store_with_project("OwnedDelete");
+        store.set_project_owner(&id, &owner()).unwrap();
+        let audit = AuditCall {
+            person: None,
+            access: None,
+            declared: Some(declared_person()),
+        };
+        delete_audited(&store, &audit, &id);
+        let rows = project_delete_rows(&store);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].actor_kind, "person");
+        assert_eq!(rows[0].proof.as_deref(), Some("declared"));
+        assert_eq!(rows[0].accountable_source, "owner");
+        assert_eq!(rows[0].accountable_subject.as_deref(), Some("usr_owner"));
+    }
+
+    #[test]
+    fn background_work_is_not_written_as_the_declared_person() {
+        // A Quark without sign-in, but the entry is Quark's own
+        // background work (`AuditCall::new`), not a call a caller
+        // made: unknown actor, not known accountable.
+        let (store, id) = store_with_project("Background");
+        store.set_local_calls_are_declared("inst_1", true);
+        let audit = AuditCall::new(None, None);
+        let row = write_record(&store, &audit, Some(&id));
+        assert_eq!(row.actor_kind, "unknown");
+        assert!(!row.actor_known);
+        assert_eq!(row.accountable_source, "not_known");
+        assert_eq!(row.accountable_subject, None);
+    }
+
+    #[test]
+    fn a_proven_asker_is_still_asked_not_the_declared_person() {
+        let (store, id) = store_with_project("ProvenAsker");
+        let audit = AuditCall {
+            person: Some(proven_person()),
+            access: None,
+            declared: Some(declared_person()),
+        };
+        let row = write_record(&store, &audit, Some(&id));
+        assert_eq!(row.subject.as_deref(), Some("sub_deleter"));
+        assert_eq!(row.accountable_source, "asked");
+        assert_eq!(row.accountable_subject.as_deref(), Some("sub_deleter"));
     }
 }

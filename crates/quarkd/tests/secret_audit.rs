@@ -1970,3 +1970,205 @@ async fn deleting_an_owned_project_without_a_person_names_the_owner() {
         );
     }
 }
+
+fn gateway_person() -> Person {
+    Person::from_gateway(
+        &serde_json::from_value(serde_json::json!({
+            "iss": "https://id.example", "sub": "sub_gateway", "aud": "dp",
+            "iat": 0, "nbf": 0, "exp": 1, "jti": "j", "kind": "gateway",
+            "org": "org_1", "role": "admin", "name": "Gina",
+            "email": "gina@example.com",
+        }))
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+/// One secret change through the router, for the way in named by
+/// `declared` (a Quark without sign-in) or by a person extension.
+/// Returns the single audit row.
+async fn secret_change_row(
+    declared: bool,
+    person: Option<Person>,
+) -> (quarkd::store::AuditLogRow, Arc<Store>) {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = setup(dir.path());
+    store.set_local_calls_are_declared("inst_1", declared);
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "WaysIn".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let app = match person {
+        Some(p) => app.layer(axum::Extension(p)),
+        None => app,
+    };
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/v1/projects/{}/secrets", project.id),
+            Some(project_secret_body("FAKE-VALUE-9f3"))
+        )
+        .await,
+        200
+    );
+    let rows = store.audit_log_rows_for_tests().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    (rows.into_iter().next().unwrap(), store)
+}
+
+#[tokio::test]
+async fn a_secret_change_on_a_quark_without_sign_in_names_the_declared_person() {
+    // Desktop, paired and open all set the same flag: a call
+    // without a person is the declared person. (A paired device's
+    // id stays beside them; see the store test for a device.)
+    for way in ["desktop", "paired", "open"] {
+        let (row, _store) = secret_change_row(true, None).await;
+        assert_eq!(row.actor_kind, "person", "{way}");
+        assert_eq!(row.proof.as_deref(), Some("declared"), "{way}");
+        assert_eq!(row.name, None, "{way}");
+        assert_eq!(row.email, None, "{way}");
+        assert_eq!(row.accountable_source, "declared", "{way}");
+        assert_eq!(
+            row.accountable_issuer.as_deref(),
+            Some("urn:quark:instance:inst_1"),
+            "{way}"
+        );
+        assert_eq!(row.accountable_proof.as_deref(), Some("declared"), "{way}");
+        assert!(row.accountable_subject.is_some(), "{way}");
+        assert_eq!(row.subject, row.accountable_subject, "{way}");
+    }
+}
+
+#[tokio::test]
+async fn a_secret_change_with_a_proven_person_names_them_as_asked() {
+    for (way, person) in [
+        ("oidc", oidc_person()),
+        ("quark_cloud", cloud_person()),
+        ("signed_note", gateway_person()),
+    ] {
+        let (row, _store) = secret_change_row(false, Some(person)).await;
+        assert_eq!(row.actor_kind, "person", "{way}");
+        assert_eq!(row.accountable_source, "asked", "{way}");
+        assert_eq!(row.subject, row.accountable_subject, "{way}");
+        assert_eq!(row.issuer, row.accountable_issuer, "{way}");
+    }
+}
+
+#[tokio::test]
+async fn a_secret_change_without_a_person_behind_a_gateway_stays_unknown() {
+    // TrustGateway: the gateway checks people, but Quark does not
+    // learn who, so a call without a person is unknown, never the
+    // declared person.
+    let (row, _store) = secret_change_row(false, None).await;
+    assert_eq!(row.actor_kind, "unknown");
+    assert!(!row.actor_known);
+    assert_eq!(row.accountable_source, "not_known");
+    assert_eq!(row.accountable_subject, None);
+}
+
+#[tokio::test]
+async fn a_project_and_its_secret_change_name_the_same_declared_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = setup(dir.path());
+    store.set_local_calls_are_declared("inst_1", true);
+    let (status, body) = call_body(
+        &app,
+        "POST",
+        "/v1/projects",
+        Some(json!({"name": "SamePerson", "workspace_path": dir.path().to_string_lossy()})),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let id = body["id"].as_str().unwrap().to_string();
+    assert_eq!(body["accountable"]["source"], "declared");
+    assert_eq!(body["accountable"]["person"]["proof"], "declared");
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/v1/projects/{id}/secrets"),
+            Some(project_secret_body("FAKE-VALUE-9f3"))
+        )
+        .await,
+        200
+    );
+    let rows = store.audit_log_rows_for_tests().unwrap();
+    let row = rows.iter().find(|r| r.action == "secret.create").unwrap();
+    // The stored declared person is the one the entry names: the
+    // Project's snapshot hides issuer and subject from the API, so
+    // the comparison goes through `local_person()`, the single
+    // declared person both paths read.
+    let declared = store.local_person().unwrap().unwrap();
+    assert_eq!(
+        row.accountable_issuer.as_deref(),
+        Some(declared.issuer.as_str())
+    );
+    assert_eq!(
+        row.accountable_subject.as_deref(),
+        Some(declared.subject.as_str())
+    );
+    assert_eq!(row.subject.as_deref(), Some(declared.subject.as_str()));
+    assert_eq!(row.accountable_source, "declared");
+}
+
+#[tokio::test]
+async fn an_owner_is_accountable_and_the_declared_person_only_the_actor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, app) = setup(dir.path());
+    store.set_local_calls_are_declared("inst_1", true);
+    let project = store
+        .create_project(quark_systems::CreateProject {
+            name: "OwnedDeclared".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .set_project_owner(
+            &project.id,
+            &quarkd::store::ProjectOwner::from_github(
+                "https://cp.example",
+                "usr_owner",
+                Some("Owner Ada"),
+                "42",
+                "ownerada",
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &format!("/v1/projects/{}/secrets", project.id),
+            Some(project_secret_body("FAKE-VALUE-9f3"))
+        )
+        .await,
+        200
+    );
+    let rows = store.audit_log_rows_for_tests().unwrap();
+    let row = rows.iter().find(|r| r.action == "secret.create").unwrap();
+    assert_eq!(row.actor_kind, "person");
+    assert_eq!(row.proof.as_deref(), Some("declared"));
+    assert_eq!(row.accountable_source, "owner");
+    assert_eq!(row.accountable_subject.as_deref(), Some("usr_owner"));
+    // Deleting the Project keeps the owner accountable, with the
+    // declared person only as actor.
+    assert_eq!(
+        call(
+            &app,
+            "DELETE",
+            &format!("/v1/projects/{}", project.id),
+            Some(json!({"confirm_name": "OwnedDeclared"}))
+        )
+        .await,
+        204
+    );
+    let rows = store.audit_log_rows_for_tests().unwrap();
+    let row = rows.iter().find(|r| r.action == "project.delete").unwrap();
+    assert_eq!(row.actor_kind, "person");
+    assert_eq!(row.proof.as_deref(), Some("declared"));
+    assert_eq!(row.accountable_source, "owner");
+    assert_eq!(row.accountable_subject.as_deref(), Some("usr_owner"));
+}

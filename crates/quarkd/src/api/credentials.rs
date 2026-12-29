@@ -163,7 +163,7 @@ pub async fn set_github_token(
     Json(input): Json<SetCredential>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     set_token(
         &state,
         &audit,
@@ -194,7 +194,7 @@ pub async fn clear_github_token(
     access: Option<Extension<crate::pairing::Access>>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     clear_token(&state, &audit, &id, GITHUB_TOKEN).await
 }
 
@@ -222,7 +222,7 @@ pub async fn set_jira_token(
     Json(input): Json<SetCredential>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     set_token(&state, &audit, &id, JIRA_TOKEN, "Jira token", &input.token).await
 }
 
@@ -245,7 +245,7 @@ pub async fn clear_jira_token(
     access: Option<Extension<crate::pairing::Access>>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     clear_token(&state, &audit, &id, JIRA_TOKEN).await
 }
 
@@ -272,7 +272,7 @@ pub async fn set_linear_token(
     Json(input): Json<SetCredential>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     set_token(
         &state,
         &audit,
@@ -303,7 +303,7 @@ pub async fn clear_linear_token(
     access: Option<Extension<crate::pairing::Access>>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
     ensure_secrets(&rt)?;
-    let audit = super::audit::AuditCall::new(person, access);
+    let audit = super::audit::AuditCall::for_request(&state, person, access).await;
     clear_token(&state, &audit, &id, LINEAR_TOKEN).await
 }
 

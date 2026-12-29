@@ -423,6 +423,15 @@ pub async fn put_settings(
     };
     let person = person.map(|Extension(p)| p);
     let access = access.map(|Extension(a)| a);
+    // The declared person, when this Quark has one and the request
+    // carried no person: resolved before the transaction, which
+    // cannot call back into the store. `local_person()` returns
+    // `None` where a gate verifies people.
+    let declared = if person.is_none() {
+        db(&state, |s| s.local_person()).await.unwrap_or(None)
+    } else {
+        None
+    };
     let retention = db(&state, move |s| {
         s.change_audit_retention(new, |old, new| {
             let fmt = |d: Option<i64>| d.map_or_else(|| "keep_all".to_string(), |d| d.to_string());
@@ -432,10 +441,18 @@ pub async fn put_settings(
                 format!("retention:{}->{}", fmt(old), fmt(new)),
             )
             .with_result(crate::store::AuditResult::Done);
-            match person {
+            let actor = person.clone().or_else(|| declared.clone());
+            match actor {
                 Some(person) => {
                     let device = access.as_ref().map(|a| a.device.clone());
-                    entry = entry.by_person(person.clone(), device).asked_by(person);
+                    entry = entry.by_person(person.clone(), device);
+                    if person.is_proven() {
+                        entry = entry.asked_by(person);
+                    } else {
+                        // No project, so the writer's fallback is
+                        // the declared person on the entry.
+                        entry.declared = Some(person);
+                    }
                 }
                 None => match &access {
                     Some(a) => {

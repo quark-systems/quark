@@ -1019,6 +1019,7 @@ mod tests {
         let audit = crate::api::audit::AuditCall {
             person: None,
             access: None,
+            declared: None,
         };
         let owner = s.project_owner(&p.id).unwrap();
         s.record_audit(&audit.project_delete(

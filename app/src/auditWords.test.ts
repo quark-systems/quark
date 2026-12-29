@@ -37,9 +37,13 @@ describe("proof and people", () => {
     expect(actorWords({ kind: "quark", proven: false })).toBe("Quark");
     expect(actorWords({ kind: "person", ...person({ proven: false }) })).toContain("not confirmed by a sign-in");
   });
-  it("accountable: asked, owner, not known", () => {
+  it("accountable: asked, owner, declared, not known", () => {
     expect(accountableWords({ source: "asked", ...person() })).toContain("asked for this");
     expect(accountableWords({ source: "owner", ...person() })).toContain("the Project's owner");
+    // A declared person reads as this computer, not confirmed, and
+    // why they are accountable says so without claiming a sign-in.
+    expect(accountableWords({ source: "declared", ...person({ name: null, email: null, proof: "declared", proven: false }) }))
+      .toBe("This computer · not confirmed by a sign-in · the declared person on this Quark");
     expect(accountableWords({ source: "not_known", proven: false })).toBe("Not known");
     expect(accountableWords({ source: "not_recorded", proven: false })).toBe("Not known");
   });

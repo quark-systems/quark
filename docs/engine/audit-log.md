@@ -46,17 +46,38 @@ carries, without any token. A person with `proof = declared` is written
 as such and is never shown as proven. A Project owner's `issuer` and
 `proof` are carried from the owner record and are null when it has
 none; they are never guessed. `accountable_source` is `asked` (the person
-who asked), `owner` (the Project's owner, the fallback), `not_known`,
+who asked), `owner` (the Project's owner, the fallback), `declared`
+(the declared person of a Quark without sign-in, when no proven asker
+and no owner were given), `not_known`,
 or `not_recorded` (rows taken over from `secret_audit`, whose
-accountable person was never recorded).
+accountable person was never recorded). The accountable person is
+chosen by the same rule as Projects and tasks
+([attribution.md](attribution.md)): a proven person who asked, else
+the Project's owner, else the declared person, else not known — so a
+declared person never takes the place of an owner.
+`accountable_source` is plain text with no list of values to check
+against, so an older quarkd opens the database and reads rows with
+`declared` as stored, without failing; no migration is needed.
 
 The actor also has a `kind` (`AuditActorKind`): `person`, `device`,
 `coordinator`, `worker`, `automatic_rule`, `issue_tracker`, `quark`, or
 `unknown`.
 A person and a device can both be present — a paired device acting as
 the person it was tied to keeps its device id beside the person. When
-Quark proves neither, the actor is `unknown` and every identity field
-is null; a claimed identity from a header is never written as a person.
+a caller made the change, no person came with it, and
+`Store::local_person()` returns the declared person (a plain desktop,
+`Paired` or `Open` Quark), the actor is that person: kind `person`,
+proof `declared`, never proven, with no name and no email, and a
+paired device's id stays beside them. The declared person is made by
+Quark itself from the stored instance identity, never claimed by a
+caller, and `declared` means nobody checked — an agent's local call
+included. Where a gate checks people (Quark Cloud, OIDC, a trusted
+gateway with or without the signed note) there is no declared
+person, so a call without a person stays `unknown`. When Quark proves
+neither, the actor is `unknown` and every identity field is null; a
+claimed identity from a header is never written as a person. Quark's
+own background work is not a call a caller made and never names the
+declared person.
 
 `action` is a plain verb for what was tried (§ Names). `result` carries
 how it went: `done`, `failed`, `refused` (the gate said no before the
@@ -114,9 +135,8 @@ failed write keeps the Project. `target_kind` is `project`;
 its name. The `before_*` columns hold the owner it had; the
 `after_*` columns stay empty, because a deleted Project has no
 owner after. The accountable person is passed explicitly as above:
-the proven person who asked, else the owner, else `not_known` (a
-declared person is an actor but not proven, so does not make
-themselves accountable). When deleting stops part way — Quark
+the proven person who asked, else the owner, else the declared
+person, else `not_known`. When deleting stops part way — Quark
 Cloud does not remove a secret, the files cannot be removed, or
 the row deletion itself fails — the handler records
 `project.delete` with result `failed` through

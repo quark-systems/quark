@@ -480,6 +480,7 @@ function AuditDetails({ e, nameFor }: { e: AuditEntry; nameFor: (kind: string, i
   if (e.after) rows.push(["Owner after", <span>Sign-in service: {e.after.issuer ?? "Not known"} · Person id: {e.after.subject ?? "Not known"} · Proof: {e.after.proof ?? "Not known"}</span>]);
   const accountableWhy = e.accountable.source === "asked" ? "asked for this"
     : e.accountable.source === "owner" ? "the Project's owner"
+    : e.accountable.source === "declared" ? "the declared person on this Quark"
     : e.accountable.source === "not_known" ? "Not known"
     : e.accountable.source === "not_recorded" ? "Not recorded" : e.accountable.source;
   return (

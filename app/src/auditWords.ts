@@ -100,6 +100,7 @@ export function actorWords(a: AuditActor | null | undefined): string {
 const ACCOUNTABLE_SOURCE_WORDS: Record<string, string> = {
   asked: "asked for this",
   owner: "the Project's owner",
+  declared: "the declared person on this Quark",
   not_known: "Not known",
   not_recorded: "Not recorded",
 };
