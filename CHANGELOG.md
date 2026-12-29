@@ -26,6 +26,7 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Usage analytics no longer send ids in page addresses at either level, or a person's name in a Copy button's label at `content`; values shown once (secrets, one-time links and sign-in codes) are left out at both levels, and session replay is off. Host names other than local ones are no longer sent either.
 - Deleting a Project now also removes its secrets from the Quark Cluster, so they do not stay behind after the Project is gone. If the Quark Cluster cannot be reached, the Project stays archived and deleting it again finishes the removal.
 - Quark now also cleans up secrets of Projects deleted earlier.
 - Deleting a Quark Cluster now finishes completely, its Projects' secrets included, also when it is interrupted half-way.

@@ -16,6 +16,6 @@ export default defineConfig({
   },
   webServer: [
     { command: "node mock/daemon.mjs --port 7392 --quiet", url: "http://127.0.0.1:7392/v1/health", reuseExistingServer },
-    { command: "npx vite --port 1421", url: "http://127.0.0.1:1421/", reuseExistingServer },
+    { command: "npx vite --port 1421", url: "http://127.0.0.1:1421/", reuseExistingServer, env: { ...process.env, VITE_ALLOWED_HOSTS: "zzhost.test,zzref.test" } },
   ],
 });

@@ -176,7 +176,7 @@ export function Usage({ org, user, runtime, show }: {
               ["Version", <span key="v">{sel.r.version}{sel.r.outdated && <span className="text-dim"> · a newer one is ready</span>}</span>],
               ["Created", new Date(sel.c.created_at).toLocaleDateString(undefined, { dateStyle: "medium" })],
               ["Last awake", sel.r.stateLabel === "Running" ? "Now" : lastActive(sel.last)],
-              ["Runtime ID", <CopyField key="id" label="Runtime ID" value={sel.c.id} max={20} />],
+              ["Runtime ID", <CopyField key="id" label="Runtime ID" value={sel.c.id} max={20} hoverTitle />],
             ]} />
             <div className="flex flex-col gap-2">
               <div className="flex items-baseline justify-between gap-2"><b className="font-semibold">Awake, last 14 days</b><span className="text-s text-dim">{hours(sel.hours)} this month</span></div>

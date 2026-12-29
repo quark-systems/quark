@@ -2,7 +2,7 @@
 // remove people; owners also make and unmake owners. Members never see this page. A role change
 // saves at once and says so in a toast with Undo; anything that takes access away asks first.
 import React, { useCallback, useEffect, useState } from "react";
-import { Badge, Banner, Button, CopyField, Dialog, EmptyState, Field, Icon, IconButton, Menu, PersonMark, QuarkLoader, RolePicker, ROLES, StatePill, TokenInput, buttonClass, inviteeKind, useToast, type MenuGroup, type OrgRole as PickedRole } from "../ui";
+import { Badge, Banner, Button, CopyField, Dialog, EmptyState, Field, Icon, IconButton, Menu, PersonMark, QuarkLoader, RolePicker, ROLES, SecretBox, StatePill, TokenInput, buttonClass, inviteeKind, useToast, type MenuGroup, type OrgRole as PickedRole } from "../ui";
 import { HarnessLogo } from "../components/WorkerCard/HarnessLogo";
 import { harnessMark } from "../components/WorkerCard/harnessMarks";
 import { api, ownerId, type CloudOrg, type NewInvitation, type OrgInvitation, type OrgMember, type OrgProject, type OrgRole } from "./api";
@@ -244,9 +244,12 @@ export function People({ org, me, left }: { org: CloudOrg; me: string; /** The p
         {renewed && (
           <>
             <p className="m-0">It works once, for 7 days, and is shown only now. Quark Cloud doesn't send it for you.</p>
-            <Field label={invitee(renewed.invitation)}>
-              <CopyField label={`Invitation link for ${invitee(renewed.invitation)}`} value={invitationLink(location.origin, renewed.fresh.code)} max={52} testid="invite-link" />
-            </Field>
+            <SecretBox>
+              <div className="flex min-w-0 flex-col gap-2">
+                <span id="renewed-invitee" className="p-0 font-sans text-control font-medium text-fg">{invitee(renewed.invitation)}</span>
+                <CopyField label="Invitation link" value={invitationLink(location.origin, renewed.fresh.code)} max={52} testid="invite-link" describedBy="renewed-invitee" />
+              </div>
+            </SecretBox>
           </>
         )}
       </Dialog>
@@ -292,9 +295,12 @@ function InviteDialog({ org, open, onOpenChange, onInvited }: { org: CloudOrg; o
           {named && " A link for a GitHub username works only for that account."}{mailed && " A link for an email works for whoever opens it."}{!named && !mailed && " Anyone with this link can join."}
         </p>
         {made.map((m) => (
-          <Field key={m.id} label={invitee(m)}>
-            <CopyField label={`Invitation link for ${invitee(m)}`} value={invitationLink(location.origin, m.code)} max={52} testid="invite-link" />
-          </Field>
+          <SecretBox key={m.id}>
+            <div className="flex min-w-0 flex-col gap-2">
+              <span id={`invitee-${m.id}`} className="p-0 font-sans text-control font-medium text-fg">{invitee(m)}</span>
+              <CopyField label="Invitation link" value={invitationLink(location.origin, m.code)} max={52} testid="invite-link" describedBy={`invitee-${m.id}`} />
+            </div>
+          </SecretBox>
         ))}
       </Dialog>
     );

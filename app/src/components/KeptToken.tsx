@@ -38,7 +38,7 @@ export function KeptToken({ kept, what, placeholder, onSave, onForget, testId }:
   return (
     <div className="kept-token" data-testid={testId}>
       {editing ? (
-        <form className="kept-token-row" onSubmit={(e) => { e.preventDefault(); if (token.trim() && !bad) void run(() => onSave(token.trim())); }}>
+        <form className="kept-token-row ph-no-capture" onSubmit={(e) => { e.preventDefault(); if (token.trim() && !bad) void run(() => onSave(token.trim())); }}>
           <TextInput mono autoFocus type="password" value={token} onChange={(e) => setToken(e.target.value)}
             placeholder={placeholder} aria-label={what} autoComplete="off" invalid={bad} style={{ minWidth: 240 }}
             data-testid={`${testId}-input`} />

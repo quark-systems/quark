@@ -46,7 +46,7 @@ describe("apiPattern", () => {
 
 describe("urlPattern", () => {
   it("hides ids in the console's paths and the app's hash routes", () => {
-    expect(urlPattern("https://cloud.example/console/org_01ab/projects")).toBe("https://cloud.example/console/:id/projects");
+    expect(urlPattern("https://cloud.example/console/org_01ab/projects")).toBe("https://self-hosted/console/:id/projects");
     expect(urlPattern("tauri://localhost/index.html#/p/prj_1/work")).toBe("tauri://localhost/index.html#/p/:project/work");
   });
 });

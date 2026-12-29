@@ -35,7 +35,7 @@ export function SecretField({ value, onChange, label, state = "idle", error, pla
     input.current?.focus();
   };
   return (
-    <div className="flex min-w-0 flex-col gap-2">
+    <div className="ph-no-capture flex min-w-0 flex-col gap-2">
       <div data-state={state} data-testid={testid}
         className={cx("box-border flex h-control min-w-0 items-center gap-2 rounded-m border bg-surface-1 pr-1 pl-2.5 transition-[border-color,box-shadow]",
           "focus-within:border-accent focus-within:ring-3 focus-within:ring-accent-soft",

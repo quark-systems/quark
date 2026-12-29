@@ -65,10 +65,12 @@ level in effect in quarkd. Off, the analytics library isn't even loaded.
 | PostHog feature | `usage` | `content` |
 | --- | --- | --- |
 | Autocapture (clicks, rage and dead clicks) | On; element text masked, and `aria-label`, `title`, `href`, `value`, `placeholder` left out | On, with text |
-| Session replay | On; all text and inputs masked, terminals, transcripts and diffs blocked | On, with text; password fields masked |
+| Session replay | Off | Off |
 | Screens viewed | By route pattern (`#/p/:project/work`), never ids or names | Same |
 | Changes made (`app_action`) | Every call the app makes to quarkd other than a read: `method`, `route` (the API path with ids, names and the query replaced, `/v1/projects/:id/tasks/:id/messages`), `ok`. Never the body. | Same |
 | Heatmaps, web vitals, exceptions, surveys, feature flags | On | On |
+
+Secrets, one-time links and sign-in codes are left out at every level. Page addresses sent with events keep only their pattern: ids and query values are dropped, at both levels. A host name other than a local one (`localhost`, `127.0.0.1`, `[::1]`, `tauri.localhost`) is replaced, port included, so no machine or service name is sent. Error messages are sent only at `content`: at `usage` an automatic error event keeps its type and stack, not its message. A short lowercase word in a path is left as it is, except after `/repos/`, `/memories/` and `/memory/archive/`, where the name is always replaced.
 
 The first time a release build starts with telemetry off, the app asks once. **Settings**: the
 app menu's **Privacy** shows the level, why it differs when quarkd's environment decides, and
