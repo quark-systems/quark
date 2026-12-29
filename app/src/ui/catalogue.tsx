@@ -427,7 +427,7 @@ export const CATALOGUE: CatalogueEntry[] = [
   {
     name: "Select",
     when: "Pick one of a list, or of more than four choices. Same height and border as TextInput.",
-    contract: "value and onValueChange (an option may have value \"\"); children are plain <option>s; disabled; invalid; aria-label when the Field's label is not enough. A Radix Select underneath: its list is drawn in our colours and keyboard and screen readers work as a native one.",
+    contract: "value and onValueChange (an option may have value \"\"); children are plain <option>s; disabled; invalid; aria-label when the Field's label is not enough. A Radix Select underneath: its list is drawn in our colours and keyboard and screen readers work as a native one. person marks the trigger and the option list when either names a person, so clicks send no element text.",
     example: () => <SelectExample />,
   },
   {
@@ -653,7 +653,7 @@ export const CATALOGUE: CatalogueEntry[] = [
   {
     name: "Dialog",
     when: "Ask a question that must be answered before anything else: removing a person, deleting an org, a short form such as Create an org. Use it instead of window.confirm and window.prompt, always.",
-    contract: "open, onOpenChange; title is the question and names the thing; children is one sentence (or the fields, with form); consequences lists what follows; keep and action are the two buttons in words (Keep Leo, Remove Leo), never OK, Yes or No; danger for removal; typeToConfirm makes the name be typed first; onAction may return a promise: the dialog shows running, closes when it resolves and stays open with the reason when it throws.",
+    contract: "open, onOpenChange; title is the question and names the thing; children is one sentence (or the fields, with form); consequences lists what follows; keep and action are the two buttons in words (Keep Leo, Remove Leo), never OK, Yes or No; danger for removal; typeToConfirm makes the name be typed first; onAction may return a promise: the dialog shows running, closes when it resolves and stays open with the reason when it throws. person marks the form when the title or body names a person, so clicks send no element text.",
     example: () => <DialogExample />,
   },
   {

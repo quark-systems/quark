@@ -12,7 +12,7 @@ import { TextInput } from "./form";
 import { Icon } from "./Icon";
 import { typedMatches } from "./text";
 
-export function Dialog({ open, onOpenChange, title, children, consequences, keep, action, running, danger, form, typeToConfirm, canAct = true, onAction, testid, noCapture }: {
+export function Dialog({ open, onOpenChange, title, children, consequences, keep, action, running, danger, form, typeToConfirm, canAct = true, onAction, testid, noCapture, person }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** The question, naming the thing: "Remove Leo Marsh from Acme Robotics?". Never "Are you sure?". */
@@ -40,6 +40,8 @@ export function Dialog({ open, onOpenChange, title, children, consequences, keep
   testid?: string;
   /** Keep this subtree out of usage analytics (ph-no-capture). Portals render outside the page, so each needs its own mark. */
   noCapture?: boolean;
+  /** The title or body names a person, so clicks send no element text. */
+  person?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -91,7 +93,7 @@ export function Dialog({ open, onOpenChange, title, children, consequences, keep
             }}
             className={cx("box-border flex max-w-full flex-col rounded-l border border-line-2 bg-popover font-sans text-control text-fg outline-none",
               form ? "w-[560px]" : "w-[480px]", noCapture && "ph-no-capture")}>
-            <form onSubmit={act} className="m-0 flex min-w-0 flex-col">
+            <form onSubmit={act} className="m-0 flex min-w-0 flex-col" {...(person ? { "data-person-text": "1" } : undefined)}>
               <div className="flex items-start gap-3 px-5 pt-5">
                 <RDialog.Title className="m-0 min-w-0 flex-1 font-sans text-[15px] leading-[1.4] font-semibold wrap-anywhere">{title}</RDialog.Title>
                 <RDialog.Close asChild>

@@ -92,6 +92,23 @@ function allowedAttributeValue(name: string, value: string): boolean {
   }
 }
 
+/** The mark on a clickable element (an `a`, `button`, `form`, `input`, `select`,
+ *  `textarea` or `label`, or anything with `cursor: pointer`, and any element
+ *  under one of those) whose text names a person: a name, email or login.
+ *  Put it on the clickable element itself, never on the name inside it: a
+ *  click anywhere in the element sends the element's whole text, so a mark
+ *  on a child would miss clicks beside the name. posthog-js has no text-only
+ *  mask for autocapture (`ph-no-capture` drops the whole click), so a click
+ *  whose elements carry this mark keeps its attributes but sends no element
+ *  text. Text inside a form, or under `cursor: pointer`, is sent the same
+ *  way, so dialogs and dropdowns mark their form or trigger instead. */
+const PERSON_TEXT = "attr__data-person-text";
+
+/** Whether any element carries the person mark. */
+function hasPersonText(elements: Record<string, any>[]): boolean {
+  return elements.some((el) => PERSON_TEXT in el);
+}
+
 /** One element from posthog-js's `$elements`, reduced to what may be sent:
  *  its tag and position, its text only at `content`, and allowlisted
  *  attributes only. */
@@ -220,20 +237,25 @@ function sanitizeWebVitals(properties: Record<string, any>): void {
 function sanitizeElementEvent(e: Record<string, any>, content: boolean): void {
   const p = e.properties;
   if (!p || typeof p !== "object") return;
+  // Text may be sent only when the elements were read and none carries the
+  // mark: with no element data, or a chain that does not parse, nobody knows
+  // whether the element was marked, so $el_text goes too.
+  let showText = false;
   if (Array.isArray(p.$elements)) {
-    const reduced = p.$elements
-      .filter((el: any) => el && typeof el === "object")
-      .map((el: Record<string, any>) => sanitizeElement(el, content));
+    const raw = p.$elements.filter((el: any) => el && typeof el === "object") as Record<string, any>[];
+    showText = content && !hasPersonText(raw);
+    const reduced = raw.map((el) => sanitizeElement(el, showText));
     p.$elements = reduced;
-    p.$elements_chain = buildElementsChain(reduced, content);
+    p.$elements_chain = buildElementsChain(reduced, showText);
   } else if (typeof p.$elements_chain === "string") {
     // The server config can ask posthog-js for the chain only, with no
     // `$elements`: the chain is then the only copy of the element data, so
     // read it, pass it through the same reduction and build it again.
     const parsed = parseElementsChain(p.$elements_chain);
-    p.$elements_chain = parsed ? buildElementsChain(parsed.map((el) => sanitizeElement(el, content)), content) : "";
+    showText = content && !!parsed && !hasPersonText(parsed);
+    p.$elements_chain = parsed ? buildElementsChain(parsed.map((el) => sanitizeElement(el, showText)), showText) : "";
   }
-  if (!content) delete p.$el_text;
+  if (!showText) delete p.$el_text;
   delete p.$element_selectors;
   delete p.$external_click_url;
   if ("$elements" in p || "$elements_chain" in p || "$event_type" in p) {
@@ -254,6 +276,7 @@ export const HAS_KEY = !!KEY;
 let posthog: PostHog | null = null;
 let started = false;
 let level: TelemetryLevel = "off";
+let surface = "app";
 // Applied in order: loading the library is async, and a later status must not overtake an earlier one.
 let chain: Promise<void> = Promise.resolve();
 
@@ -379,10 +402,13 @@ function stripText(v: any): void {
  *  and heatmap data alike. This runs in `before_send` over the whole event, so a new
  *  address-bearing field is covered by default. (The flags request's initial person
  *  properties never reach before_send; those are replaced at init, below.) */
-export function sanitizeEvent<T extends object>(e: T & Record<string, any>, l: TelemetryLevel = level): T {
+export function sanitizeEvent<T extends object>(e: T & Record<string, any>, l: TelemetryLevel = level, surf: string = surface): T {
   if (!e) return e;
   const cleaned = cleanWalk(e, l !== "content");
-  sanitizeElementEvent(cleaned, l === "content");
+  // The console is full of other people's names, emails and logins, so it
+  // sends no element text at either level. The decision rests on the
+  // surface analytics was started with, never on the page address.
+  sanitizeElementEvent(cleaned, l === "content" && surf !== "console");
   return (l !== "content" ? scrubExceptionText(cleaned, false) : cleaned) as T;
 }
 
@@ -392,9 +418,9 @@ export function sanitizeEvent<T extends object>(e: T & Record<string, any>, l: T
  *  place, at both levels — dead clicks build elements the same way, and
  *  web-vitals attribution (a selector that can hold an id) is switched off
  *  here as well as scrubbed in `sanitizeEvent`. */
-export function analyticsConfig(l: TelemetryLevel) {
+export function analyticsConfig(l: TelemetryLevel, surf: string = surface) {
   return {
-    mask_all_text: l !== "content",
+    mask_all_text: l !== "content" || surf === "console",
     mask_all_element_attributes: false,
     autocapture: { element_attribute_ignorelist: ELEMENT_ATTRIBUTE_IGNORELIST },
     capture_dead_clicks: { element_attribute_ignorelist: ELEMENT_ATTRIBUTE_IGNORELIST },
@@ -448,6 +474,7 @@ function cleanStoredAddresses() {
 }
 
 async function apply(status: TelemetryStatus | null, who?: Who) {
+  surface = who?.surface ?? "app";
   const key = KEY || status?.key || undefined;
   const next: TelemetryLevel = key && status ? status.effective : "off";
   if (next !== "off" && who && posthog && started) {

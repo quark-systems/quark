@@ -346,7 +346,7 @@ function AccountRow({ account: a, onError, keyEnv, harness, keychainEnabled, clo
           <span>{a.host_token ? `Kept in this runtime, ends in ${a.host_token.hint}.` : "Kept in this runtime."}
             {a.host_token && <> <Button disabled={!!a.removing} onClick={() => setForgetting(true)} data-testid={`runtime-token-forget-${a.id}`}>Forget</Button></>}</span>
           <span className="faint">An earlier Quark kept sign-ins inside a runtime. They are now kept with your Quark Cloud account, and this one moves there by itself within five minutes.</span>
-          <Dialog open={forgetting} onOpenChange={setForgetting} danger testid="runtime-token-forget"
+          <Dialog open={forgetting} onOpenChange={setForgetting} danger testid="runtime-token-forget" person
             title="Forget the token kept in this runtime?" keep="Keep it" action="Forget token" running="Forgetting…"
             consequences={["Agents in this runtime stop signing in with it.", "They carry on only if your account has a sign-in for this agent under Your agents.", "The token itself is deleted here and can't be recovered."]}
             onAction={async () => { await api.clearHostToken(a.id); setAccounts(await api.accounts()); }} />
@@ -449,7 +449,7 @@ function AccountChange({ account: a, action, onDone, onCancel, onError }: {
                     <b>{r.project_name}</b> · {placeText(r)}
                     <span className="text-dim"> · {[r.harness, r.model, r.effort].filter(Boolean).join(" ")}{r.pool ? `, pool ${r.pool}` : ", default account"}</span>
                   </span>
-                  <Select value={choices[r.id] ? dispositionKey(choices[r.id]) : ""} aria-label={`What to do with ${placeText(r)} in ${r.project_name}`}
+                  <Select value={choices[r.id] ? dispositionKey(choices[r.id]) : ""} aria-label={`What to do with ${placeText(r)} in ${r.project_name}`} person
                     onValueChange={(k) => {
                       const o = r.options.find((x) => dispositionKey(x) === k);
                       if (o) setChoices((c) => ({ ...c, [r.id]: o }));

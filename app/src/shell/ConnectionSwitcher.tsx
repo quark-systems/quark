@@ -38,6 +38,7 @@ export function switcherGroups(list: ShownConnection[], actions: {
       label: "Show in this window",
       actions: list.map(({ c, status, current }, i) => ({
         label: c.name,
+        person: true,
         icon: <Icon name={connectionIcon(c)} />,
         description: <Line c={c} status={status} />,
         current,
@@ -112,7 +113,7 @@ export function ConnectionSwitcher({ mod }: { mod: string }) {
           manage: () => go({ name: "connections" }),
         }, keys ? mod : undefined)}
         trigger={
-          <button type="button" data-testid="connection-switcher" aria-label={`Connection: ${c.name}, ${status.word}`}
+          <button type="button" data-testid="connection-switcher" data-person-text="1" aria-label={`Connection: ${c.name}, ${status.word}`}
             className="flex min-h-12 w-full cursor-pointer items-center gap-2.5 rounded-m border border-line-2 bg-surface-2 px-2.5 py-1.5 text-left font-sans text-control text-fg hover:bg-selection focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent data-[state=open]:bg-selection">
             <span className="text-dim"><Icon name={connectionIcon(c)} /></span>
             <span className="flex min-w-0 flex-1 flex-col gap-0.5">
