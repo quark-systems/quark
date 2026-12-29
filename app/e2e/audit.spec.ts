@@ -13,6 +13,28 @@ const reset = async (_page: Page) => {
   const r = await fetch(`${DAEMON}/mock/audit-reset`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
   expect(r.ok).toBe(true);
 };
+// About is always in the app menu: its presence proves the menu is drawn
+// (so an item's absence is real), its absence proves the menu is closed.
+const openAppMenu = async (page: Page) => {
+  await page.getByTestId("app-menu").click();
+  await expect(page.getByTestId("nav-about")).toBeVisible();
+};
+const closeAppMenu = async (page: Page) => {
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("nav-about")).toHaveCount(0);
+};
+// Count 7392 audit requests still in flight; a delayed one aborted by page
+// close crashes the mock daemon (its readJson rejects). Wait for quiescence
+// instead of a fixed time or a single named response.
+function trackInFlight(page: Page) {
+  let pending = 0;
+  const isAudit = (url: string) => url.includes("7392/v1/audit-log/");
+  page.on("request", (r) => { if (isAudit(r.url())) pending++; });
+  const done = () => { pending = Math.max(0, pending - 1); };
+  page.on("response", (r) => { if (isAudit(r.url())) done(); });
+  page.on("requestfailed", (r) => { if (isAudit(r.url())) done(); });
+  return () => pending;
+}
 
 test.beforeEach(async ({ page }) => { await reset(page); });
 test.afterEach(async ({ page }) => { await reset(page); });
@@ -82,9 +104,9 @@ test("403, 501, 404 and failed load have plain pages", async ({ page }) => {
   await open(page);
   await expect(page.getByTestId("audit-no-access")).toContainText("Only admins of this Quark can see the audit log");
   await expect(page.getByTestId("app-menu")).toBeVisible();
-  await page.getByTestId("app-menu").click();
+  await openAppMenu(page);
   await expect(page.getByTestId("nav-audit-log")).toHaveCount(0);
-  await page.keyboard.press("Escape");
+  await closeAppMenu(page);
 
   await setMode(page, { mode: "disabled" });
   await page.reload();
@@ -270,6 +292,8 @@ test("a filter change while Load more is running resets the button and drops the
   await setMode(page, { audit_limit_cap: 3, audit_delay_ms: 1200 });
   await open(page);
   await expect(page.getByTestId("audit-entry")).toHaveCount(3);
+  // Only the Load more request carries a cursor; a filter change must not satisfy this.
+  const latePage = page.waitForResponse((r) => r.url().includes("/v1/audit-log/search") && r.request().method() === "POST" && r.request().postDataJSON()?.before !== undefined);
   await page.getByTestId("audit-load-more").click();
   await expect(page.getByTestId("audit-load-more")).toBeDisabled();
   // Change the filter while the second page is still in flight.
@@ -277,8 +301,9 @@ test("a filter change while Load more is running resets the button and drops the
   await page.getByRole("option", { name: "Oldest first" }).click();
   await expect(page.getByTestId("audit-entry").first()).toHaveAttribute("data-seq", "41");
   await expect(page.getByTestId("audit-entry")).toHaveCount(3);
-  // The late newest-first page must not add rows, and Load more must work.
-  await page.waitForTimeout(1500);
+  // The late newest-first page must not add rows, and Load more must work:
+  // wait for that answer to arrive and be dropped, not for a fixed time.
+  await latePage;
   await expect(page.getByTestId("audit-entry")).toHaveCount(3);
   await expect(page.getByTestId("audit-load-more")).toBeEnabled();
   await page.getByTestId("audit-load-more").click();
@@ -341,11 +366,11 @@ test("no audit settings request until the menu opens, then one per opening", asy
   await page.waitForLoadState("networkidle");
   await page.waitForTimeout(500);
   expect(hits).toEqual([]);
-  await page.getByTestId("app-menu").click();
+  await openAppMenu(page);
   await expect.poll(() => hits.length).toBe(1);
   expect(hits[0]).toContain("/v1/audit-log/settings");
-  await page.keyboard.press("Escape");
-  await page.getByTestId("app-menu").click();
+  await closeAppMenu(page);
+  await openAppMenu(page);
   await expect.poll(() => hits.length).toBe(2);
   expect(hits[1]).toContain("/v1/audit-log/settings");
 });
@@ -417,30 +442,69 @@ test("a 403 while saving the period shows the no-access page and closes the dial
   await expect(page.getByTestId("audit-entry")).toHaveCount(0);
 });
 
+test("a reopening while a 403 probe is still under way shares it; the next opening asks again", async ({ page }) => {
+  // The documented sharing in auditAccess: a probe still under way is shared
+  // by the next opening, so that opening keeps the refusal. The opening after
+  // it, once the probe has settled, asks again and shows the entry.
+  let calls = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((res) => { release = res; });
+  await page.route("**/v1/audit-log/settings", async (route) => {
+    calls++;
+    if (calls === 2) await gate; // hold the 403 while the role comes back
+    if (calls === 2) await route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ error: { code: "forbidden", message: "only admins may read the audit log" } }) });
+    else await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ retention_days: 365 }) });
+  });
+  await page.goto(`/?daemon=${DAEMON}#/`); // keep the mock healthy for the app start
+  await expect(page.getByTestId("connection-switcher")).toBeVisible();
+  await openAppMenu(page);
+  await expect(page.getByTestId("nav-audit-log")).toBeVisible();
+  await closeAppMenu(page);
+  await openAppMenu(page); // second opening: the 403 probe, held under way
+  await expect.poll(() => calls).toBe(2);
+  await closeAppMenu(page);
+  // The role is given back while the 403 is still under way, and the menu is
+  // opened again: this opening shares the held probe, asking nothing new.
+  await openAppMenu(page);
+  expect(calls).toBe(2);
+  release();
+  await expect(page.getByTestId("nav-audit-log")).toHaveCount(0);
+  await closeAppMenu(page);
+  // The next opening, after the probe has settled, asks again and shows it.
+  await openAppMenu(page);
+  await expect(page.getByTestId("nav-audit-log")).toBeVisible();
+  await expect.poll(() => calls).toBe(3);
+});
+
 test("the admin role removed then given back between menu openings is asked again", async ({ page }) => {
   const hits: string[] = [];
   page.on("request", (r) => { if (r.url().includes("/v1/audit-log/settings")) hits.push(r.url()); });
   await page.goto(`/?daemon=${DAEMON}#/`); // keep the mock healthy for the app start
   await expect(page.getByTestId("connection-switcher")).toBeVisible();
-  await page.getByTestId("app-menu").click();
+  await openAppMenu(page);
   await expect(page.getByTestId("nav-audit-log")).toBeVisible();
-  await page.keyboard.press("Escape");
+  await closeAppMenu(page);
   await setMode(page, { mode: "forbidden" });
-  await page.getByTestId("app-menu").click();
+  await openAppMenu(page);
   await expect.poll(() => hits.length).toBe(2);
+  // The menu is drawn and still shows the former (yes) answer until the 403
+  // arrives: absence here proves the answer has landed, so the next opening
+  // asks again instead of sharing the in-flight probe.
   await expect(page.getByTestId("nav-audit-log")).toHaveCount(0);
-  await page.keyboard.press("Escape");
+  await closeAppMenu(page);
   await setMode(page, { mode: "ok" });
-  await page.getByTestId("app-menu").click();
+  await openAppMenu(page);
   await expect(page.getByTestId("nav-audit-log")).toBeVisible();
   await expect.poll(() => hits.length).toBe(3);
 });
 
 test("a late settings answer from a former sign-in changes nothing", async ({ page }) => {
   let settingsCalls = 0;
+  let settingsCompleted = 0;
   await page.route("**/v1/audit-log/settings", async (route) => {
     settingsCalls++;
     await new Promise((r) => setTimeout(r, 1200));
+    settingsCompleted++;
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ retention_days: 365 }) });
   });
   let search401 = true;
@@ -450,15 +514,16 @@ test("a late settings answer from a former sign-in changes nothing", async ({ pa
   });
   await page.goto(`/?daemon=${DAEMON}#/`); // keep the mock healthy for the app start
   await expect(page.getByTestId("connection-switcher")).toBeVisible();
-  await page.getByTestId("app-menu").click();
+  await openAppMenu(page);
   await expect.poll(() => settingsCalls).toBe(1);
-  await page.keyboard.press("Escape");
+  await closeAppMenu(page);
   // The sign-in ends while the settings answer is still under way.
   await page.evaluate(() => { location.hash = "#/audit-log"; });
   await expect(page.getByTestId("auth-expired-banner")).toBeVisible();
-  // The late answer arrives; it belongs to the former sign-in.
-  await page.waitForTimeout(1500);
-  await page.getByTestId("app-menu").click();
+  // The late answer arrives; it belongs to the former sign-in. Wait until
+  // it has landed (completed), or the next opening would share the probe.
+  await expect.poll(() => settingsCompleted).toBe(1);
+  await openAppMenu(page);
   await expect(page.getByTestId("nav-audit-log")).toHaveCount(0);
   await expect.poll(() => settingsCalls).toBe(2);
   await expect(page.getByTestId("nav-audit-log")).toBeVisible();
@@ -469,6 +534,8 @@ test("a late page of entries from a former sign-in does not land", async ({ page
   await setMode(page, { audit_limit_cap: 3, audit_delay_ms: 1500 });
   await open(page);
   await expect(page.getByTestId("audit-entry")).toHaveCount(3);
+  // Only the Load more request carries a cursor; a filter change must not satisfy this.
+  const latePage = page.waitForResponse((r) => r.url().includes("/v1/audit-log/search") && r.request().method() === "POST" && r.request().postDataJSON()?.before !== undefined);
   await page.getByTestId("audit-load-more").click();
   await expect(page.getByTestId("audit-load-more")).toBeDisabled();
   // The sign-in ends before the second page arrives.
@@ -476,7 +543,7 @@ test("a late page of entries from a former sign-in does not land", async ({ page
   await page.getByTestId("audit-order").click();
   await page.getByRole("option", { name: "Oldest first" }).click();
   await expect(page.getByTestId("auth-expired-banner")).toBeVisible();
-  await page.waitForTimeout(2000);
+  await latePage; // the delayed page arrives and must be dropped
   await expect(page.getByTestId("audit-entry")).toHaveCount(0);
   // Sign in again: only the new sign-in's rows appear, nothing carried over.
   await setMode(page, { mode: "ok", audit_limit_cap: 3, audit_delay_ms: 0 });
@@ -534,12 +601,15 @@ test("a retention save answered after a connection switch sends no old filter to
     await page.getByTestId("audit-retention-days").fill("90");
     await page.getByTestId("audit-retention-dialog").getByRole("button", { name: "Save" }).click();
     await expect(page.getByTestId("audit-retention-confirm")).toBeVisible();
+    const inFlight = trackInFlight(page);
     await page.getByTestId("audit-retention-confirm").getByRole("button", { name: "Shorten and delete older entries" }).click();
     // Switch before the delayed save answer arrives.
     await page.getByTestId("connection-switcher").click();
     await page.getByTestId("ui-menu").getByTestId("connection-daemon:http://127.0.0.1:7521").click();
     await expect(page.getByTestId("audit-entry")).toHaveCount(3);
-    await page.waitForTimeout(2000);
+    // The delayed save (and any reload it triggers on the old connection)
+    // must land before the page closes, or the mock daemon crashes.
+    await expect.poll(inFlight).toBe(0);
     expect(leaked).toEqual([]);
   } finally { child.kill("SIGTERM"); }
 });
@@ -570,11 +640,14 @@ test("a retention save answered after a connection switch sends no old target fi
     await page.getByTestId("audit-retention-days").fill("90");
     await page.getByTestId("audit-retention-dialog").getByRole("button", { name: "Save" }).click();
     await expect(page.getByTestId("audit-retention-confirm")).toBeVisible();
+    const inFlight = trackInFlight(page);
     await page.getByTestId("audit-retention-confirm").getByRole("button", { name: "Shorten and delete older entries" }).click();
     await page.getByTestId("connection-switcher").click();
     await page.getByTestId("ui-menu").getByTestId("connection-daemon:http://127.0.0.1:7521").click();
     await expect(page.getByTestId("audit-entry")).toHaveCount(3);
-    await page.waitForTimeout(2000);
+    // The delayed save (and any reload it triggers on the old connection)
+    // must land before the page closes, or the mock daemon crashes.
+    await expect.poll(inFlight).toBe(0);
     expect(leaked).toEqual([]);
   } finally { child.kill("SIGTERM"); }
 });
