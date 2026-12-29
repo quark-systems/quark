@@ -59,6 +59,9 @@ pub enum Need {
     /// An automatic merge waited on an unanswered message or unpushed
     /// commits, or landed with some left.
     MergeHeld,
+    /// A finished OpenCode worker's session ran again in a server
+    /// Quark did not start.
+    OpencodeWoken,
     /// An occasion a Project's away policy routes to the coordinator
     /// although the default does not (progress, paused, stale, a rule that
     /// fired).
@@ -98,6 +101,7 @@ impl Need {
             Need::Stranded => "not landed",
             Need::BaseClosed => "base closed",
             Need::MergeHeld => "merge held",
+            Need::OpencodeWoken => "session woke again",
             Need::Policy => "policy",
         }
     }
@@ -340,6 +344,45 @@ pub fn judgment(e: &Event, away: &AwayState) -> Option<WakeItem> {
             format!("form_refused:{form_id}"),
         ));
     }
+    // `supervisor.opencode_woken`: a finished worker's session ran
+    // again in a server Quark did not start. Facts only; nothing was
+    // stopped.
+    if kind == "supervisor.opencode_woken" {
+        let field = |name: &str| {
+            e.payload
+                .get(name)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let worktree = field("worktree");
+        let worktree = if worktree.is_empty() {
+            "unknown".to_string()
+        } else {
+            worktree
+        };
+        let since = time::OffsetDateTime::from_unix_timestamp_nanos(
+            (e.payload
+                .get("since_ms")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0) as i128)
+                * 1_000_000,
+        )
+        .ok()
+        .and_then(|t| {
+            t.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_else(|| "an unknown time".to_string());
+        return Some(item(
+            Need::OpencodeWoken,
+            format!(
+                "{}a finished worker's OpenCode session ({}) ran again after the task ended, in worktree {} (row moved at {}). Another task may have that worktree now; this may be the person opening it on purpose. Nothing was stopped.",
+                task_prefix, field("session"), worktree, since
+            ),
+            by_event(),
+        ));
+    }
     if e.kind.prefix() == PREFIX {
         return match e.decode::<CoordinatorEvent>() {
             Ok(CoordinatorEvent::Requested { note, by }) => Some(item(
@@ -431,6 +474,25 @@ mod tests {
             kinds::WORKER,
             serde_json::to_value(env).unwrap(),
         )
+    }
+
+    #[test]
+    fn an_opencode_wake_up_wakes_once_with_facts() {
+        let away = AwayState::default();
+        let m = judgment(
+            &ev(
+                1,
+                Some("t1"),
+                "supervisor.opencode_woken",
+                json!({"generation": "g1", "session": "ses_parent", "worktree": "/w/wt-1", "since_ms": 42}),
+            ),
+            &away,
+        )
+        .unwrap();
+        assert_eq!(m.need, Need::OpencodeWoken);
+        assert!(m.summary.contains("ses_parent"));
+        assert!(m.summary.contains("/w/wt-1"));
+        assert!(m.summary.contains("Nothing was stopped"));
     }
 
     #[test]

@@ -434,6 +434,11 @@ pub struct Config {
     /// Times a stalled worker is asked to carry on before it is marked
     /// unhealthy and its task blocked, which wakes the coordinator.
     pub stall_retries: u32,
+    /// How often the wake-up watch looks at ended OpenCode sessions.
+    pub wake_check_every: Duration,
+    /// How long an ended OpenCode session tree must show no row
+    /// movement before its worktree may go back.
+    pub tree_quiet: Duration,
     /// Times in a row the supervisor relaunches a worker whose session
     /// ended unexpectedly before failing the task.
     pub max_recoveries: u32,
@@ -518,6 +523,8 @@ impl Config {
             prompt_after: Duration::from_secs(10),
             stall_settle: Duration::from_secs(60),
             stall_retries: 4,
+            wake_check_every: Duration::from_secs(60),
+            tree_quiet: TREE_QUIET,
             max_recoveries: 2,
             max_host_losses: 10,
             fast_exit_after: Duration::from_secs(10),
@@ -703,6 +710,9 @@ struct SettleInner {
     deadline_updates: std::collections::HashMap<String, SystemTime>,
     /// Resume settle-cancel jobs, by (host, session).
     jobs: std::collections::HashMap<ResumeJobKey, ResumeJob>,
+    /// Sessions whose last settle ended as `Live`: another server
+    /// was running them, which is evidence in its own right.
+    live_seen: std::collections::HashSet<String>,
 }
 
 /// Most attempts at settling one session before it is left marked.
@@ -1179,6 +1189,16 @@ pub struct Supervisor {
     /// When a done task's worktree was last offered back to the pool, so
     /// one kept for its work is retried every [`RETRY_KEPT`], not every tick.
     give_backs: Arc<Mutex<HashMap<Key, std::time::Instant>>>,
+    /// Last look at an ended OpenCode session tree before giving its
+    /// worktree back: newest row time seen, when, and whether the hold
+    /// was already said once.
+    tree_gate: Arc<Mutex<HashMap<Key, TreeGateState>>>,
+    wake_watch: Arc<Mutex<Option<std::time::Instant>>>,
+    /// Baseline newest row time per ended generation, taken once
+    /// its settle has ended; a row newer than it is a wake-up.
+    /// In memory only: a wake-up during a restart can be missed.
+    #[allow(clippy::type_complexity)]
+    wake_baselines: Arc<Mutex<HashMap<(ProjectId, TaskId, String), i64>>>,
     /// Generations already asked once to push and open a pull request
     /// before reporting done with unpushed commits.
     unpushed_nudged: Arc<Mutex<HashSet<(ProjectId, TaskId, String)>>>,
@@ -1224,6 +1244,96 @@ pub struct Supervisor {
 /// landed) offers it back again: the work may have landed since, or the
 /// file that kept it gone.
 pub const RETRY_KEPT: Duration = Duration::from_secs(30 * 60);
+
+/// How long an ended OpenCode session tree must show no row movement
+/// before its worktree may go back: a mark or a `running` job row can
+/// stay for ever without anything running.
+pub const TREE_QUIET: Duration = Duration::from_secs(10 * 60);
+
+/// Last look at an ended OpenCode session tree (see `tree_gate`).
+#[derive(Clone, Copy)]
+struct TreeGateState {
+    newest_ms: Option<i64>,
+    seen_at: std::time::Instant,
+    warned: bool,
+}
+
+/// Decide the worktree gate from the previous look and the tree's
+/// current activity. Holds while rows move (an unmoved mark or a
+/// stale job row is not movement), or while activity cannot be told;
+/// frees once [`TREE_QUIET`] passes with no movement. A first look
+/// with nothing moved since the end and no open turn frees at once.
+/// An explicit discard refuses only real movement. Returns
+/// `(hold, next state)`.
+fn tree_gate_decision(
+    previous: Option<TreeGateState>,
+    activity: Option<quark_harness::opencode::TreeActivity>,
+    now: std::time::Instant,
+    end_ms: Option<i64>,
+    discard: bool,
+    tree_quiet: Duration,
+) -> (bool, Option<TreeGateState>) {
+    let moved_since_end = activity.is_some_and(|a| {
+        a.any_open_turn && end_ms.is_none_or(|end| a.newest_ms.is_some_and(|n| n > end))
+    });
+    let Some(previous) = previous else {
+        if discard {
+            return (moved_since_end, None);
+        }
+        if activity.is_some() && !moved_since_end {
+            return (false, None);
+        }
+        return (
+            true,
+            Some(TreeGateState {
+                newest_ms: activity.and_then(|a| a.newest_ms),
+                seen_at: now,
+                warned: false,
+            }),
+        );
+    };
+    let moved = activity.is_some_and(|a| {
+        a.newest_ms
+            .is_some_and(|n| previous.newest_ms.is_none_or(|old| n > old))
+    });
+    if discard {
+        return (moved, None);
+    }
+    if moved {
+        return (
+            true,
+            Some(TreeGateState {
+                newest_ms: activity.and_then(|a| a.newest_ms),
+                seen_at: now,
+                warned: previous.warned,
+            }),
+        );
+    }
+    if now.duration_since(previous.seen_at) >= tree_quiet {
+        return (false, None);
+    }
+    (true, Some(previous))
+}
+
+/// Whether a report from an ended generation falls beyond the
+/// status file as it stood at its end: status-file lines past it,
+/// and any tool/hook report after it. A file line counts as
+/// pre-end only when it is in the same file, from no later cut
+/// epoch, and at or below the length recorded then — a short
+/// line in a truncated or replaced file is new, however short.
+fn past_watermark(
+    via: quark_core::worker::Transport,
+    file: Option<&quark_core::worker::StatusMark>,
+    watermark: Option<&quark_core::worker::StatusMark>,
+) -> bool {
+    match (via, file, watermark) {
+        (quark_core::worker::Transport::File, Some(mark), Some(wm)) => {
+            !(mark.identity == wm.identity && mark.epoch <= wm.epoch && mark.len <= wm.len)
+        }
+        (quark_core::worker::Transport::File, _, _) => false,
+        _ => true,
+    }
+}
 
 /// Notified once a launch's session has started, with the launch's
 /// pre-resolution environment (secret references, not values). Callers
@@ -1327,6 +1437,9 @@ impl Supervisor {
             server_probe: None,
             clock: Arc::default(),
             give_backs: Arc::default(),
+            tree_gate: Arc::default(),
+            wake_watch: Arc::default(),
+            wake_baselines: Arc::default(),
             unpushed_nudged: Arc::default(),
             unpushed_check_missed: Arc::default(),
             host_local_work: Arc::default(),
@@ -2280,10 +2393,118 @@ impl Supervisor {
     }
 
     async fn transition(&self, project: &ProjectId, task: &TaskId, e: TaskEvent) -> Result<()> {
+        // An end is recorded only after the status file has been read
+        // to its present length: that length, kept with the end, is
+        // the line between a late report that still counts and one
+        // that does not.
+        if matches!(
+            e,
+            TaskEvent::Completed | TaskEvent::Failed { .. } | TaskEvent::Cancelled
+        ) {
+            self.record_end_watermark(project, task).await;
+        }
+        if matches!(e, TaskEvent::Started { .. } | TaskEvent::Resumed) {
+            // The same generation may go on after a finished state
+            // (a failed task whose worker still runs): its reports
+            // count again, so its end watermark goes with it.
+            if let Some(w) = self.fleet.get(project, task) {
+                if let Some(g) = &w.current {
+                    if w.end_watermarks.contains_key(&g.id) {
+                        let _ = self
+                            .record(
+                                project,
+                                task,
+                                SupervisorEvent::EndWatermarkCleared {
+                                    generation: g.id.clone(),
+                                },
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
         self.ledger
             .record(project.clone(), task.clone(), e)
             .await
             .map(drop)
+    }
+
+    /// Whether the generation's round is over at an exit: the task
+    /// is in review AND this generation's last report is a `done`
+    /// or `review`, it is not stopped mid-round, and every steer
+    /// delivered to this generation is answered. Only then does an
+    /// exit draw the end line; a crashed or lost worker whose task
+    /// is still running must keep counting what it writes after the
+    /// exit. Decided before `Exited` is recorded, while
+    /// `stopped_mid()` still says "yes" for a mid-round stop.
+    fn round_is_over(&self, project: &ProjectId, task: &TaskId, w: &Worker) -> bool {
+        let Some(g) = w.current.as_ref() else {
+            return false;
+        };
+        if w.stopped_mid() || w.has_unanswered() {
+            return false;
+        }
+        // `last_report` is kept across a wake or recovery, so it
+        // only counts when it is this generation's own report: a
+        // woken generation that has reported nothing itself has no
+        // round over, however its predecessor ended.
+        self.state(project, task) == TaskState::InReview
+            && w.last_report().is_some_and(|r| {
+                r.generation == g.id && matches!(r.state.as_str(), "done" | "review")
+            })
+    }
+
+    /// Read the current generation's status file to its present
+    /// length and keep that length with its end. First read after a
+    /// restart takes the same place when the end was recorded while
+    /// quarkd was down (see `poll_status_file`).
+    async fn record_end_watermark(&self, project: &ProjectId, task: &TaskId) {
+        let Some(w) = self.fleet.get(project, task) else {
+            return;
+        };
+        let Some(g) = w.current.clone() else {
+            return;
+        };
+        if w.end_watermarks.contains_key(&g.id) {
+            return;
+        }
+        let repo = w.worktree.as_ref().map(|t| t.repo.clone());
+        // Bounded: a worker host's read is remote, and the pass must
+        // not wait on it. On timeout or failure no watermark is kept,
+        // so reports are judged as before and a real `done` written
+        // before the end is not lost.
+        let polled = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.poll_status_file(
+                &(project.clone(), task.clone()),
+                &g,
+                w.assignment.host.clone(),
+                repo,
+            ),
+        )
+        .await;
+        // No read (timeout, host away, read failed): draw no line,
+        // so a real done written before the end is not refused.
+        if polled != Ok(true) {
+            return;
+        }
+        let mark = self
+            .status_mark(
+                &(project.clone(), task.clone()),
+                &g,
+                w.assignment.host.clone(),
+            )
+            .await;
+        let _ = self
+            .record(
+                project,
+                task,
+                SupervisorEvent::EndWatermark {
+                    generation: g.id,
+                    mark,
+                },
+            )
+            .await;
     }
 
     async fn lock(&self, key: &Key) -> OwnedMutexGuard<()> {
@@ -2469,6 +2690,45 @@ impl Supervisor {
         self.worker(&project, &task)
     }
 
+    /// Refuse to start in a recorded worktree while a session from
+    /// an earlier task still runs in it, as long as this task has
+    /// never launched a generation. A relaunch of a worker in its
+    /// own folder has a current generation, so its own session
+    /// does not block it.
+    async fn refuse_live_session(&self, w: &Worker) -> Result<()> {
+        if w.current.is_some() {
+            return Ok(());
+        }
+        let Some(wt) = &w.worktree else {
+            return Ok(());
+        };
+        if w.assignment.host.is_some()
+            || !self
+                .manifests
+                .resolve(&w.assignment.harness)
+                .is_some_and(|m| quark_harness::opencode::is_opencode(m))
+        {
+            return Ok(());
+        }
+        let Some(db) = &self.config.opencode_db else {
+            return Ok(());
+        };
+        let since = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+            - 5 * 60 * 1000;
+        if let Some(session) =
+            quark_harness::opencode::live_session_for_directory(db, &wt.path, since)
+        {
+            return Err(CoreError::Backend(format!(
+                "worktree {} still has a live OpenCode session ({session}) from an earlier task; not starting in it",
+                wt.path.display()
+            )));
+        }
+        Ok(())
+    }
+
     /// Take the worktree if the task has none yet, then launch its first
     /// worker. Also finishes a spawn a crash interrupted.
     async fn start(&self, project: &ProjectId, task: &TaskId) -> Result<()> {
@@ -2480,19 +2740,98 @@ impl Supervisor {
                 if let Some(h) = &a.host {
                     self.host_ready(h).await?;
                 }
-                let wt = self
-                    .worktrees
-                    .get(&WorktreeRequest {
-                        project: project.clone(),
-                        task: task.clone(),
-                        repo: a.repo.clone(),
-                        branch: a.branch.clone(),
-                        base: a.base.clone(),
-                        host: a.host.clone(),
-                    })
-                    .await?;
+                let is_opencode = self
+                    .manifests
+                    .resolve(&a.harness)
+                    .is_some_and(|m| quark_harness::opencode::is_opencode(m));
+                // A worktree may be handed to a new task while a
+                // session of an earlier task in that folder still
+                // runs (given back, then resumed by another server).
+                // Look again, right before the take: if a session
+                // for this folder moved in the last five minutes,
+                // give the worktree straight back and wait, bounded.
+                let mut attempts = 0;
+                let wt = loop {
+                    let wt = self
+                        .worktrees
+                        .get(&WorktreeRequest {
+                            project: project.clone(),
+                            task: task.clone(),
+                            repo: a.repo.clone(),
+                            branch: a.branch.clone(),
+                            base: a.base.clone(),
+                            host: a.host.clone(),
+                        })
+                        .await?;
+                    let live = if is_opencode && a.host.is_none() {
+                        if let Some(db) = &self.config.opencode_db {
+                            let since = SystemTime::now()
+                                .duration_since(SystemTime::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0)
+                                - 5 * 60 * 1000;
+                            quark_harness::opencode::live_session_for_directory(
+                                db,
+                                &wt.path,
+                                since,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    match live {
+                        Some(session) => {
+                            // Only a worktree returned to the pool may
+                            // lead to another try. A `Kept` answer or
+                            // an error leaves the lease with this
+                            // task, so record the worktree: without
+                            // the record nobody can find it again,
+                            // and a later start would take another.
+                            match self.worktrees.return_worktree(&wt).await {
+                                Ok(quark_core::worktree::ReturnOutcome::Returned)
+                                    if attempts < 3 =>
+                                {
+                                    attempts += 1;
+                                    tokio::time::sleep(Duration::from_secs(5)).await;
+                                    continue;
+                                }
+                                Ok(quark_core::worktree::ReturnOutcome::Returned) => {
+                                    return Err(CoreError::Backend(format!(
+                                        "worktree {} still has a live OpenCode session ({session}) from an earlier task; not starting in it",
+                                        wt.path.display()
+                                    )));
+                                }
+                                Ok(quark_core::worktree::ReturnOutcome::Kept { .. })
+                                | Err(_) => {
+                                    self.record(
+                                        project,
+                                        task,
+                                        SupervisorEvent::Worktree {
+                                            worktree: wt.clone(),
+                                        },
+                                    )
+                                    .await?;
+                                    return Err(CoreError::Backend(format!(
+                                        "worktree {} still has a live OpenCode session ({session}) from an earlier task; not starting in it",
+                                        wt.path.display()
+                                    )));
+                                }
+                            }
+                        }
+                        None => break wt,
+                    }
+                };
                 self.record(project, task, SupervisorEvent::Worktree { worktree: wt })
                     .await?;
+            } else {
+                // A recorded worktree for a task that has never
+                // launched: the session from an earlier task may
+                // still run in it. A relaunch of a worker in its
+                // own folder has a current generation and is not
+                // checked here.
+                self.refuse_live_session(&w).await?;
             }
             self.launch(
                 project,
@@ -4187,6 +4526,11 @@ impl Supervisor {
             }
             None => None,
         };
+        // Decide before `Exited` is recorded: the round tests
+        // both look at a generation that has not exited yet.
+        let draw_line = self
+            .worker(project, task)
+            .is_ok_and(|w| self.round_is_over(project, task, &w));
         self.record(
             project,
             task,
@@ -4203,6 +4547,12 @@ impl Supervisor {
         // inherit an open form decision, and a waiting message must
         // reach the new worker instead of waiting on a dead form.
         let _ = self.close_forms(project, task).await;
+        // The generation has ended: keep the status file's length
+        // with the end, so lines written after it do not count,
+        // when its round is over.
+        if draw_line {
+            self.record_end_watermark(project, task).await;
+        }
         // The exit above may have left an OpenCode session marked
         // suspended. Queue it for settling in the background (the
         // settle decides by the mark itself, so an unmarked session
@@ -4343,6 +4693,9 @@ impl Supervisor {
                 .await
                 .and_then(|()| self.live(project, task));
         }
+        // A task that has never launched may hold a recorded
+        // worktree another task's session still runs in.
+        self.refuse_live_session(&w).await?;
         // Its host may have lost the worktree since, as it may have what the
         // task failed on: it comes back from its last checkpoint.
         self.retake_host_worktree(project, task, &w).await?;
@@ -4525,9 +4878,16 @@ impl Supervisor {
     /// first time, unless `later`, then once every [`RETRY_KEPT`].
     fn give_back_due(&self, key: &Key, first: bool, later: bool) -> bool {
         let now = std::time::Instant::now();
+        // A worktree held for a still-active session tree is looked
+        // at again after TREE_QUIET, not after RETRY_KEPT.
+        let interval = if self.tree_gate.lock().unwrap().contains_key(key) {
+            TREE_QUIET
+        } else {
+            RETRY_KEPT
+        };
         let mut tried = self.give_backs.lock().unwrap();
         match tried.get(key) {
-            Some(at) if (!first || later) && now.duration_since(*at) < RETRY_KEPT => false,
+            Some(at) if (!first || later) && now.duration_since(*at) < interval => false,
             None if later => {
                 tried.insert(key.clone(), now);
                 false
@@ -4537,6 +4897,113 @@ impl Supervisor {
                 true
             }
         }
+    }
+
+    /// Whether an ended OpenCode worker's worktree may go back yet:
+    /// `Hold` while any session of its tree (parent and subagents)
+    /// really runs - rows moving, or a turn open newer than the last
+    /// look - or while that cannot be told (a worker host, an
+    /// unreadable database). A mark or a stale `running` job row
+    /// alone is not activity: once [`TREE_QUIET`] passes with no row
+    /// movement it is `Free` again. Said once, in the task's log,
+    /// when a hold starts.
+    async fn tree_gate(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        w: &Worker,
+        discard: bool,
+    ) -> Result<bool> {
+        let key = (project.clone(), task.clone());
+        let Some(g) = w.current.as_ref() else {
+            return Ok(false);
+        };
+        let Some(session) = g.agent_session.as_deref() else {
+            return Ok(false);
+        };
+        let is_opencode = self
+            .manifests
+            .resolve(&g.harness)
+            .is_some_and(|m| quark_harness::opencode::is_opencode(m));
+        if !is_opencode {
+            return Ok(false);
+        }
+        // A worker host (or a machine with no database configured)
+        // cannot be told: do as before, no hold and no warning.
+        // A database that is there but cannot be read just now
+        // holds until it can be read, at most TREE_QUIET.
+        let Some(db) = &self.config.opencode_db else {
+            return Ok(false);
+        };
+        if w.assignment.host.is_some() {
+            return Ok(false);
+        }
+        let activity = quark_harness::opencode::tree_activity(db, session);
+        let now = std::time::Instant::now();
+        let (hold, warn) = {
+            let mut gate = self.tree_gate.lock().unwrap();
+            let previous = gate.get(&key).copied();
+            // The end line is the session's exit, not the cancel:
+            // Quark's own stop and settle move rows after it.
+            let end_ms = g.exited_at.and_then(|at| {
+                at.duration_since(SystemTime::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_millis() as i64)
+            });
+            let (hold, next) = tree_gate_decision(
+                previous,
+                activity,
+                now,
+                end_ms,
+                discard,
+                self.config.tree_quiet,
+            );
+            match next {
+                Some(state) => {
+                    gate.insert(key.clone(), state);
+                }
+                None if hold => {
+                    // A refused discard keeps no state of its own:
+                    // keep an existing entry, so the quiet time of
+                    // the normal path does not start again from
+                    // nothing, and warn nothing here — the caller
+                    // gets the refusal. Without an entry there is
+                    // nothing to warn about either.
+                }
+                None => {
+                    gate.remove(&key);
+                }
+            }
+            if !hold {
+                (false, false)
+            } else if let Some(entry) = gate.get_mut(&key) {
+                if entry.warned {
+                    (true, false)
+                } else {
+                    entry.warned = true;
+                    (true, true)
+                }
+            } else {
+                (true, false)
+            }
+        };
+        if !hold {
+            return Ok(false);
+        }
+        if warn {
+            self.record(
+                project,
+                task,
+                SupervisorEvent::Warning {
+                    generation: g.id.clone(),
+                    reason: "an OpenCode session of this worker may still be running in its worktree; the worktree is kept until it is quiet".to_string(),
+                    attempt: None,
+                    kind: WarningKind::Launch,
+                },
+            )
+            .await?;
+        }
+        Ok(true)
     }
 
     /// [`Self::give_back`] with the task's lock already held.
@@ -4562,6 +5029,21 @@ impl Supervisor {
         }
         if w.is_released() {
             return Ok(ReturnOutcome::Returned);
+        }
+        // Look again, right before handing the worktree to another
+        // task: a session of this worker's tree may still run in it.
+        if self.tree_gate(project, task, &w, discard).await? {
+            if discard {
+                return Err(CoreError::Refused(
+                    "an OpenCode session is still running in its worktree".into(),
+                ));
+            }
+            return Ok(ReturnOutcome::Kept {
+                work: quark_core::worktree::LandedWork {
+                    uncommitted: false,
+                    unpushed_commits: 0,
+                },
+            });
         }
         let Some(wt) = w.worktree else {
             return Ok(ReturnOutcome::Returned);
@@ -4806,6 +5288,182 @@ impl Supervisor {
         Ok(killed)
     }
 
+    /// Watch ended generations' OpenCode sessions for a wake-up:
+    /// one read-only query per database, at most once a minute.
+    /// A row newer than the baseline taken once the settle has
+    /// ended means the session ran again in a server Quark did
+    /// not start, and is reported once through `opencode_woken`.
+    async fn watch_ended_sessions(&self) {
+        {
+            let mut watch = self.wake_watch.lock().unwrap();
+            if watch.is_some_and(|last| last.elapsed() < self.config.wake_check_every) {
+                return;
+            }
+            *watch = Some(std::time::Instant::now());
+        }
+        let Some(db) = &self.config.opencode_db else {
+            return;
+        };
+        let mut roots: Vec<(ProjectId, TaskId, String, String, Option<String>)> = Vec::new();
+        for w in self.fleet.all() {
+            let Some(g) = &w.current else { continue };
+            if !self
+                .manifests
+                .resolve(&g.harness)
+                .is_some_and(|m| quark_harness::opencode::is_opencode(m))
+                || w.assignment.host.is_some()
+                || g.exited.is_none()
+            {
+                continue;
+            }
+            let Some(session) = &g.agent_session else {
+                continue;
+            };
+            if !w.end_watermarks.contains_key(&g.id) || w.woken_generations.contains(&g.id) {
+                continue;
+            }
+            // Proven live in another server: PR 882 already told
+            // the coordinator (`LIVE_REASON`). Do not report the
+            // same case again here, and forget any baseline taken
+            // before the hold, so the next one is taken only after
+            // the mark has cleared and the settle has ended.
+            if w.health().is_some_and(|u| u.reason == Self::LIVE_REASON) {
+                self.wake_baselines.lock().unwrap().remove(&(
+                    w.project.clone(),
+                    w.task.clone(),
+                    g.id.clone(),
+                ));
+                continue;
+            }
+            // A settle that ended as `Live` is evidence in its
+            // own right: report at once, baseline or not. Only
+            // the folded `woken_generations` (checked above)
+            // dedupes: a failed record is tried again.
+            if self.settle_live(session) {
+                let _ = self
+                    .record(
+                        &w.project,
+                        &w.task,
+                        SupervisorEvent::OpencodeWoken {
+                            generation: g.id.clone(),
+                            session: session.clone(),
+                            worktree: w
+                                .worktree
+                                .as_ref()
+                                .map(|t| t.path.to_string_lossy().into_owned()),
+                            since_ms: SystemTime::now()
+                                .duration_since(SystemTime::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0),
+                        },
+                    )
+                    .await;
+                continue;
+            }
+            // Quark's own settle moves rows itself: baseline only
+            // once no settle of this session is pending, active or
+            // held. Forget a baseline taken earlier, so the next
+            // one is taken after the settle has ended, whichever
+            // way a settle comes back into the queue.
+            if !self.settle_idle(session) {
+                self.wake_baselines.lock().unwrap().remove(&(
+                    w.project.clone(),
+                    w.task.clone(),
+                    g.id.clone(),
+                ));
+                continue;
+            }
+            roots.push((
+                w.project.clone(),
+                w.task.clone(),
+                g.id.clone(),
+                session.clone(),
+                w.worktree
+                    .as_ref()
+                    .map(|t| t.path.to_string_lossy().into_owned()),
+            ));
+        }
+        if roots.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = roots.iter().map(|r| r.3.clone()).collect();
+        let db = db.clone();
+        let Some(activities) = tokio::task::spawn_blocking(move || {
+            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            quark_harness::opencode::tree_activity_many(&db, &refs)
+        })
+        .await
+        .ok()
+        .flatten() else {
+            return;
+        };
+        for (root, activity) in activities {
+            let Some((project, task, generation, _session, worktree)) =
+                roots.iter().find(|r| r.3 == root).cloned()
+            else {
+                continue;
+            };
+            let Some(newest) = activity.newest_ms else {
+                continue;
+            };
+            let key = (project.clone(), task.clone(), generation.clone());
+            let over_baseline = {
+                let baselines = self.wake_baselines.lock().unwrap();
+                match baselines.get(&key).copied() {
+                    None => false,
+                    Some(base) => newest > base,
+                }
+            };
+            if over_baseline {
+                if self
+                    .record(
+                        &project,
+                        &task,
+                        SupervisorEvent::OpencodeWoken {
+                            generation: generation.clone(),
+                            session: root.clone(),
+                            worktree,
+                            since_ms: newest,
+                        },
+                    )
+                    .await
+                    .is_ok()
+                {
+                    self.wake_baselines.lock().unwrap().insert(key, newest);
+                }
+            } else {
+                // No baseline yet: take one, report nothing.
+                let mut baselines = self.wake_baselines.lock().unwrap();
+                baselines.entry(key).or_insert(newest);
+            }
+        }
+    }
+
+    /// Whether a settle of `session` ended as `Live`.
+    fn settle_live(&self, session: &str) -> bool {
+        self.settle_state
+            .inner
+            .lock()
+            .is_ok_and(|inner| inner.live_seen.contains(session))
+    }
+
+    /// Whether no settle of `session` is pending, active or held.
+    /// A held session (`held` or `live_held`) is not settled yet:
+    /// its settle is refused or dropped until the hold is
+    /// released, and the settle queued then moves its rows.
+    fn settle_idle(&self, session: &str) -> bool {
+        let Ok(inner) = self.settle_state.inner.lock() else {
+            return false;
+        };
+        !inner.pending.iter().any(|e| e.session == session)
+            && inner
+                .active
+                .as_ref()
+                .is_none_or(|(active, _)| active != session)
+            && !inner.held.contains(session)
+            && !inner.live_held.contains_key(session)
+    }
+
     /// One supervision pass. Safe to call at any time and after a crash.
     ///
     /// 1. Read each live worker's status file into the log.
@@ -4820,6 +5478,14 @@ impl Supervisor {
     /// 6. Ask stalled workers to carry on ([`crate::stall`]).
     /// 7. Report workers that have shown no activity for
     ///    [`Config::stale_after`].
+    /// 8. Watch ended generations' OpenCode sessions once a minute,
+    ///    with one read-only query per database. A row newer than the
+    ///    baseline taken once the settle has ended or given up means
+    ///    the session ran again in a server Quark did not start. It is
+    ///    reported once per generation through the `opencode_woken`
+    ///    event, which wakes the coordinator; nothing is stopped.
+    ///    Host generations are not watched here (their relay has no
+    ///    such query yet); the worktree gate keeps theirs.
     pub async fn tick(&self) -> Result<Tick> {
         let mut t = Tick::default();
         self.note_clock();
@@ -4860,6 +5526,7 @@ impl Supervisor {
         t.recovered += recovered.len();
         t.recovered_tasks.extend(recovered);
         t.woken += woken;
+        self.watch_ended_sessions().await;
         Ok(t)
     }
 
@@ -5313,13 +5980,16 @@ impl Supervisor {
 
     /// Poll one worker's status file, recording every complete line past
     /// its cursor and remembering the new offset.
+    /// Whether the status file was actually read: a host that is
+    /// not connected or a read that failed returns `false`, so no
+    /// end line is drawn from an old offset.
     async fn poll_status_file(
         &self,
         key: &Key,
         g: &Generation,
         host: Option<HostId>,
         repo: Option<PathBuf>,
-    ) {
+    ) -> bool {
         let mut status = {
             let mut watches = self.watches.lock().unwrap();
             let watch = watches
@@ -5334,11 +6004,11 @@ impl Supervisor {
         };
         let before = status.offset();
         // A worker on a worker host writes its status file there.
-        let polled = match host {
+        let polled = match &host {
             None => status.poll(&self.recorder).await,
             Some(h) => {
-                let Some(place) = self.hosts.as_ref().and_then(|w| w.connected(&h)) else {
-                    return;
+                let Some(place) = self.hosts.as_ref().and_then(|w| w.connected(h)) else {
+                    return false;
                 };
                 match place.read_from_marked(status.path(), before).await {
                     Ok(read) => status.poll_read(read, &self.recorder).await,
@@ -5346,9 +6016,11 @@ impl Supervisor {
                 }
             }
         };
-        match polled {
-            Ok(_) => {}
-            Err(e) => tracing::warn!(task = %key.1, error = %e, "reading status file"),
+        let read = polled.is_ok();
+        if !read {
+            if let Err(e) = polled {
+                tracing::warn!(task = %key.1, error = %e, "reading status file");
+            }
         }
         if let Some(w) = self.watches.lock().unwrap().get_mut(key) {
             if w.generation == g.id {
@@ -5359,6 +6031,30 @@ impl Supervisor {
                 w.status = status;
             }
         }
+        // The end was recorded while quarkd was down: this first read
+        // after its start is the read, and its length is the line.
+        if read
+            && self.state(&key.0, &key.1).is_finished()
+            && self
+                .fleet
+                .get(&key.0, &key.1)
+                .is_none_or(|w| !w.end_watermarks.contains_key(&g.id))
+        {
+            {
+                let mark = self.status_mark(key, g, host).await;
+                let _ = self
+                    .record(
+                        &key.0,
+                        &key.1,
+                        SupervisorEvent::EndWatermark {
+                            generation: g.id.clone(),
+                            mark,
+                        },
+                    )
+                    .await;
+            }
+        }
+        read
     }
 
     /// Turn worker messages logged since the last pass into task
@@ -6181,6 +6877,21 @@ impl Supervisor {
         self.keep_artifact(&w, &env.message).await;
         if w.current.as_ref().map(|g| g.id.as_str()) != Some(env.generation.as_str()) {
             return 0;
+        }
+        // A report from a generation that has ended does not count:
+        // status-file lines past the length recorded with its end,
+        // and tool/hook reports after it, are refused. A line written
+        // just before the exit and read just after it is at or below
+        // that length and still counts.
+        // A generation whose worker still runs may go on after a
+        // finished state; its reports count again.
+        let still_running = w.current.as_ref().is_some_and(|g| g.exited.is_none());
+        if !still_running {
+            if let Some(watermark) = w.end_watermarks.get(&env.generation) {
+                if past_watermark(env.via, env.file.as_ref(), watermark.as_ref()) {
+                    return 0;
+                }
+            }
         }
         if let Some(watch) = self.watches.lock().unwrap().get_mut(&key) {
             watch.active_at = Instant::now();
@@ -7215,6 +7926,10 @@ impl Supervisor {
                         }
                     }
                 }
+                // Decide before `Exited` is recorded: `w` is the
+                // pre-exit worker, and the round tests both look
+                // at a generation that has not exited yet.
+                let draw_line = self.round_is_over(project, task, &w);
                 self.record(
                     project,
                     task,
@@ -7225,6 +7940,12 @@ impl Supervisor {
                     },
                 )
                 .await?;
+                // The generation has ended: keep the status file's
+                // length with the end, so lines written after it
+                // do not count, when its round is over.
+                if draw_line {
+                    self.record_end_watermark(project, task).await;
+                }
                 // Queue the session wherever the end is recorded, not
                 // only in `stop`: a worker that crashed and was then
                 // relaunched fresh or given up never goes through it.
@@ -8806,7 +9527,20 @@ impl Supervisor {
         else {
             return;
         };
-        let _ = generation;
+        // The settle queued below moves the session's rows: any
+        // wake-up baseline taken before the hold is stale, so the
+        // next one is taken only after the settle has ended.
+        if let Some(w) = self.fleet.all().into_iter().find(|w| {
+            w.current
+                .as_ref()
+                .is_some_and(|g| g.agent_session.as_deref() == Some(session))
+        }) {
+            self.wake_baselines.lock().unwrap().remove(&(
+                w.project.clone(),
+                w.task.clone(),
+                generation.to_string(),
+            ));
+        }
         match hold.host {
             Some(host) => self.queue_host_settle(&host, session, deadline),
             None => self.queue_settle(session, deadline),
@@ -8947,6 +9681,7 @@ pub(crate) fn queue_settle_state(
         }
         return;
     }
+    inner.live_seen.remove(session);
     inner.pending.push(SettleEntry {
         session: session.to_string(),
         host,
@@ -9354,6 +10089,11 @@ async fn settle_loop(
             continue;
         }
         tracing::info!(session = %entry.session, ?outcome, "OpenCode session settle finished");
+        if outcome == crate::opencode_settle::SettleOutcome::Live {
+            inner.live_seen.insert(entry.session.clone());
+        } else {
+            inner.live_seen.remove(&entry.session);
+        }
         if outcome == crate::opencode_settle::SettleOutcome::Settled {
             continue;
         }
@@ -9772,6 +10512,164 @@ mod tests {
             restart_retry_wait(Duration::from_secs(30), 10),
             Duration::from_secs(120)
         );
+    }
+
+    #[test]
+    fn tree_gate_holds_on_movement_and_frees_after_quiet() {
+        let now = std::time::Instant::now();
+        let act = |newest: Option<i64>, open: bool| quark_harness::opencode::TreeActivity {
+            newest_ms: newest,
+            any_open_turn: open,
+        };
+        // First look, nothing moved since the end and no open turn:
+        // free at once, no entry.
+        let (hold, state) = tree_gate_decision(
+            None,
+            Some(act(Some(10), false)),
+            now,
+            Some(10),
+            false,
+            TREE_QUIET,
+        );
+        assert!(!hold);
+        assert!(state.is_none());
+        // First look with an open turn newer than the end: hold.
+        let (hold, state) = tree_gate_decision(
+            None,
+            Some(act(Some(11), true)),
+            now,
+            Some(10),
+            false,
+            TREE_QUIET,
+        );
+        assert!(hold);
+        let state = state.unwrap();
+        // An unmoved mark alone frees after TREE_QUIET.
+        let (hold, state) = tree_gate_decision(
+            Some(state),
+            Some(act(Some(11), true)),
+            now + TREE_QUIET,
+            Some(10),
+            false,
+            TREE_QUIET,
+        );
+        assert!(!hold);
+        assert!(state.is_none());
+        // A moved row re-holds and moves the baseline.
+        let (hold, state) = tree_gate_decision(
+            None,
+            Some(act(Some(11), true)),
+            now,
+            Some(10),
+            false,
+            TREE_QUIET,
+        );
+        assert!(hold);
+        let (hold, state) = tree_gate_decision(
+            Some(state.unwrap()),
+            Some(act(Some(12), false)),
+            now + Duration::from_secs(60),
+            Some(10),
+            false,
+            TREE_QUIET,
+        );
+        assert!(hold);
+        assert_eq!(state.unwrap().newest_ms, Some(12));
+        // Discard refuses only real movement.
+        let (hold, _) = tree_gate_decision(
+            Some(TreeGateState {
+                newest_ms: Some(12),
+                seen_at: now,
+                warned: true,
+            }),
+            Some(act(Some(12), true)),
+            now + Duration::from_secs(1),
+            Some(10),
+            true,
+            TREE_QUIET,
+        );
+        assert!(!hold);
+        let (hold, _) = tree_gate_decision(
+            Some(TreeGateState {
+                newest_ms: Some(12),
+                seen_at: now,
+                warned: true,
+            }),
+            Some(act(Some(13), false)),
+            now + Duration::from_secs(1),
+            Some(10),
+            true,
+            TREE_QUIET,
+        );
+        assert!(hold);
+        // Cannot tell holds until quiet.
+        let (hold, _) = tree_gate_decision(
+            Some(TreeGateState {
+                newest_ms: Some(12),
+                seen_at: now,
+                warned: true,
+            }),
+            None,
+            now + TREE_QUIET,
+            Some(10),
+            false,
+            TREE_QUIET,
+        );
+        assert!(!hold);
+    }
+
+    #[test]
+    fn past_watermark_keeps_pre_end_file_lines_only() {
+        use quark_core::worker::{StatusMark, Transport};
+        let mark = |identity: &str, len: u64, epoch: u64| StatusMark {
+            identity: identity.into(),
+            len,
+            epoch,
+        };
+        let wm = mark("f1", 10, 0);
+        assert!(!past_watermark(
+            Transport::File,
+            Some(&mark("f1", 10, 0)),
+            Some(&wm)
+        ));
+        assert!(!past_watermark(
+            Transport::File,
+            Some(&mark("f1", 9, 0)),
+            Some(&wm)
+        ));
+        assert!(past_watermark(
+            Transport::File,
+            Some(&mark("f1", 11, 0)),
+            Some(&wm)
+        ));
+        // A short line in a truncated file (new epoch) or a
+        // replaced file (new identity) is new, however short.
+        assert!(past_watermark(
+            Transport::File,
+            Some(&mark("f1", 5, 1)),
+            Some(&wm)
+        ));
+        assert!(past_watermark(
+            Transport::File,
+            Some(&mark("f2", 5, 0)),
+            Some(&wm)
+        ));
+        // A line from before a cut that happened before the end
+        // is still pre-end.
+        assert!(!past_watermark(
+            Transport::File,
+            Some(&mark("f1", 5, 0)),
+            Some(&mark("f1", 10, 1))
+        ));
+        assert!(past_watermark(Transport::Mcp, None, Some(&wm)));
+        assert!(past_watermark(Transport::Hook, None, Some(&wm)));
+        // No file mark: a file line cannot be placed, so it counts.
+        assert!(!past_watermark(Transport::File, None, Some(&wm)));
+        assert!(!past_watermark(
+            Transport::File,
+            Some(&mark("f1", 11, 0)),
+            None
+        ));
     }
 
     #[test]

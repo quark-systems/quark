@@ -316,6 +316,15 @@ pub struct Worker {
     /// were recorded; a launch can carry more than one.
     #[serde(default)]
     pub warnings: Vec<WorkerWarning>,
+    /// Status-file position recorded when each generation ended,
+    /// by generation id. When the end happened is the generation's
+    /// `exited_at`, not kept twice here.
+    #[serde(default)]
+    pub end_watermarks: std::collections::HashMap<String, Option<quark_core::worker::StatusMark>>,
+    /// Generations already reported as having run again after their
+    /// end, so a restart never reports one twice.
+    #[serde(default)]
+    pub woken_generations: std::collections::HashSet<String>,
     /// Transient prepare failures since the last successful launch. The
     /// launch gives up after a bound, so a passing error that never
     /// passes fails the task instead of retrying for ever.
@@ -408,6 +417,21 @@ impl Worker {
             s.delivered_to.as_deref() == Some(current.id.as_str())
                 && s.read_at.is_some()
                 && s.answered_at.is_none()
+        })
+    }
+
+    /// Whether any steer delivered to the current generation is
+    /// unanswered, not only the newest delivered one: an older
+    /// message can stay open while a newer one is answered. Unlike
+    /// [`Worker::unanswered`], which reports only the newest
+    /// delivered steer, this checks every steer for the current
+    /// generation, so a round is not over while any of them is open.
+    pub fn has_unanswered(&self) -> bool {
+        let Some(current) = self.current.as_ref() else {
+            return false;
+        };
+        self.steers.iter().any(|s| {
+            s.delivered_to.as_deref() == Some(current.id.as_str()) && s.answered_at.is_none()
         })
     }
 
@@ -760,6 +784,15 @@ impl Worker {
             SupervisorEvent::Stale { .. }
             | SupervisorEvent::Stalled { .. }
             | SupervisorEvent::Handled { .. } => {}
+            SupervisorEvent::EndWatermark { generation, mark } => {
+                self.end_watermarks.insert(generation, mark);
+            }
+            SupervisorEvent::EndWatermarkCleared { generation } => {
+                self.end_watermarks.remove(&generation);
+            }
+            SupervisorEvent::OpencodeWoken { generation, .. } => {
+                self.woken_generations.insert(generation);
+            }
             SupervisorEvent::Warning {
                 generation,
                 reason,
@@ -1018,6 +1051,8 @@ impl ReadModel for Fleet {
                         parked: None,
                         resume_pending: None,
                         warnings: Vec::new(),
+                        end_watermarks: Default::default(),
+                        woken_generations: Default::default(),
                         prepare_retries: 0,
                         released: None,
                         last_report: None,
@@ -1119,6 +1154,55 @@ mod tests {
         .with_seq(Seq(seq));
         e.ts = at.into();
         e
+    }
+
+    #[tokio::test]
+    async fn end_watermark_and_woken_fold_into_the_worker() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        let [assigned, _launched] = assign_and_launch("t1", "g1", 1, sys_ts(100));
+        fleet.apply(&assigned).await.unwrap();
+        fleet
+            .apply(&supervisor_event(
+                3,
+                "t1",
+                sys_ts(200),
+                SupervisorEvent::EndWatermark {
+                    generation: "g1".into(),
+                    mark: Some(quark_core::worker::StatusMark {
+                        identity: "file-1".into(),
+                        len: 42,
+                        epoch: 0,
+                    }),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&supervisor_event(
+                4,
+                "t1",
+                sys_ts(300),
+                SupervisorEvent::OpencodeWoken {
+                    generation: "g1".into(),
+                    session: "ses_1".into(),
+                    worktree: Some("/w/wt".into()),
+                    since_ms: 300_000,
+                },
+            ))
+            .await
+            .unwrap();
+        let worker = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        assert_eq!(
+            worker.end_watermarks.get("g1"),
+            Some(&Some(quark_core::worker::StatusMark {
+                identity: "file-1".into(),
+                len: 42,
+                epoch: 0,
+            }))
+        );
+        assert!(worker.woken_generations.contains("g1"));
     }
 
     fn assign_and_launch(
@@ -2082,6 +2166,105 @@ mod tests {
             None,
             "a delivery closes the gate"
         );
+    }
+
+    #[tokio::test]
+    async fn an_older_unanswered_steer_keeps_the_round_open_when_the_newer_is_answered() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        // Two steers delivered to the same generation. The older
+        // one's delivery mark covers the report below, the newer
+        // one's does not, so the report answers only the newer.
+        let mark = |len: u64| quark_core::worker::StatusMark {
+            identity: "file-1".into(),
+            len,
+            epoch: 0,
+        };
+        for ev in [
+            supervisor_event(
+                3,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Steer {
+                    id: "s1".into(),
+                    text: "older".into(),
+                },
+            ),
+            supervisor_event(
+                4,
+                "t1",
+                sys_ts(110),
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                    mark: Some(mark(10)),
+                },
+            ),
+            supervisor_event(
+                5,
+                "t1",
+                sys_ts(111),
+                SupervisorEvent::Steer {
+                    id: "s2".into(),
+                    text: "newer".into(),
+                },
+            ),
+            supervisor_event(
+                6,
+                "t1",
+                sys_ts(111),
+                SupervisorEvent::Delivered {
+                    id: "s2".into(),
+                    generation: "g1".into(),
+                    mark: Some(mark(5)),
+                },
+            ),
+        ] {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let env = WorkerEnvelope {
+            task: TaskId::from("t1"),
+            generation: "g1".into(),
+            via: Transport::File,
+            message: WorkerMessage::Report {
+                pull_requests: Vec::new(),
+                state: "working".into(),
+                note: "on it".into(),
+                key: None,
+            },
+            file: Some(mark(7)),
+        };
+        let mut e = NewEvent::typed(
+            HostId::from("h"),
+            ProjectId::from("p"),
+            Some(TaskId::from("t1")),
+            kinds::WORKER,
+            &env,
+        )
+        .unwrap()
+        .with_seq(Seq(7));
+        e.ts = sys_ts(112).into();
+        fleet.apply(&e).await.unwrap();
+        let w = fleet
+            .get(&ProjectId::from("p"), &TaskId::from("t1"))
+            .unwrap();
+        // The newest delivered steer is answered, so `unanswered()`
+        // alone would call the round over; the older steer is open.
+        assert_eq!(w.unanswered(), None);
+        assert!(w.has_unanswered());
+        assert_eq!(
+            w.steers.iter().find(|s| s.id == "s1").unwrap().answered_at,
+            None
+        );
+        assert!(w
+            .steers
+            .iter()
+            .find(|s| s.id == "s2")
+            .unwrap()
+            .answered_at
+            .is_some());
     }
 
     #[tokio::test]

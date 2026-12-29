@@ -317,6 +317,43 @@ fn scan_procs() -> Option<Vec<ProcRow>> {
     Some(out)
 }
 
+/// All descendant session ids of `root` in `session_v2` (children,
+/// grandchildren, ...), breadth-first, depth-bounded. `None` when the
+/// database cannot be told. Read-only, like [`session_state`].
+pub fn session_descendants(db: &Path, root: &str) -> Option<Vec<String>> {
+    if !well_formed_session_id(root) || !db.exists() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut frontier = vec![root.to_string()];
+    for _depth in 0..8 {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next = Vec::new();
+        for parent in &frontier {
+            let kids = read_only(db, |con| {
+                let mut stmt = con.prepare(
+                    "SELECT id FROM session_v2 WHERE parent_id = ?1 ORDER BY time_created",
+                )?;
+                let rows = stmt
+                    .query_map(rusqlite::params![parent], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .ok()?;
+            for kid in kids {
+                if !out.iter().any(|seen| seen == &kid) && kid != root {
+                    next.push(kid.clone());
+                    out.push(kid);
+                }
+            }
+        }
+        frontier = next;
+    }
+    Some(out)
+}
+
 #[cfg(target_os = "macos")]
 fn scan_procs() -> Option<Vec<ProcRow>> {
     let out = std::process::Command::new("ps")
@@ -457,6 +494,149 @@ pub fn claim_and_suspended(db: &Path, id: &str) -> Option<(i64, SuspendedMark)> 
     })
     .ok()
     .flatten()
+}
+
+/// How active a session tree (root plus descendants) is: the newest
+/// `time_updated`/`time_busy` in the tree, and whether any session in
+/// it has an open turn (`time_suspended` set). `None` when the
+/// database cannot be told. A stale `running` job row or a mark that
+/// never moves is not, by itself, activity: callers compare the
+/// returned times with when they last looked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeActivity {
+    pub newest_ms: Option<i64>,
+    pub any_open_turn: bool,
+}
+
+pub fn tree_activity(db: &Path, root: &str) -> Option<TreeActivity> {
+    if !well_formed_session_id(root) || !db.exists() {
+        return None;
+    }
+    let mut ids = vec![root.to_string()];
+    // An unreadable children list is "cannot tell", not "no children".
+    ids.extend(session_descendants(db, root)?);
+    let mut newest: Option<i64> = None;
+    let mut any_open_turn = false;
+    for id in &ids {
+        let (updated, busy, suspended) = read_only(db, |con| {
+            let mut stmt = con.prepare(
+                "SELECT time_updated, time_busy, time_suspended FROM session_v2 WHERE id = ?1",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![id])?;
+            match rows.next()? {
+                Some(row) => Ok((
+                    row.get::<_, Option<i64>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                )),
+                None => Ok((None, None, None)),
+            }
+        })
+        .ok()?;
+        for t in [updated, busy].into_iter().flatten() {
+            newest = Some(newest.map_or(t, |n: i64| n.max(t)));
+        }
+        any_open_turn |= suspended.is_some();
+    }
+    Some(TreeActivity {
+        newest_ms: newest,
+        any_open_turn,
+    })
+}
+
+/// [`TreeActivity`] for each of `roots` from one recursive query
+/// limited to those trees. `None` when the database cannot be told.
+pub fn tree_activity_many(db: &Path, roots: &[&str]) -> Option<Vec<(String, TreeActivity)>> {
+    if !db.exists() || roots.iter().any(|r| !well_formed_session_id(r)) {
+        return None;
+    }
+    if roots.is_empty() {
+        return Some(Vec::new());
+    }
+    let placeholders: Vec<String> = (0..roots.len()).map(|i| format!("?{}", i + 1)).collect();
+    let sql = format!(
+        "WITH RECURSIVE tree(root_id, id, time_updated, time_busy, time_suspended) AS (\
+         SELECT id, id, time_updated, time_busy, time_suspended FROM session_v2 \
+         WHERE id IN ({}) \
+         UNION \
+         SELECT t.root_id, s.id, s.time_updated, s.time_busy, s.time_suspended \
+         FROM session_v2 s JOIN tree t ON s.parent_id = t.id) \
+         SELECT root_id, time_updated, time_busy, time_suspended FROM tree",
+        placeholders.join(", ")
+    );
+    let values: Vec<rusqlite::types::Value> = roots
+        .iter()
+        .map(|r| rusqlite::types::Value::Text(r.to_string()))
+        .collect();
+    let rows = read_only(db, |con| {
+        let mut stmt = con.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ));
+        }
+        Ok(out)
+    })
+    .ok()?;
+    Some(
+        roots
+            .iter()
+            .map(|root| {
+                let mut newest: Option<i64> = None;
+                let mut any_open_turn = false;
+                for (root_id, updated, busy, suspended) in &rows {
+                    if root_id != root {
+                        continue;
+                    }
+                    for t in [*updated, *busy].into_iter().flatten() {
+                        newest = Some(newest.map_or(t, |n| n.max(t)));
+                    }
+                    any_open_turn |= suspended.is_some();
+                }
+                (
+                    root.to_string(),
+                    TreeActivity {
+                        newest_ms: newest,
+                        any_open_turn,
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
+/// The id of a session started in `directory` with an open turn
+/// (`time_suspended` set) whose rows moved after `since_ms` (a
+/// live session from an earlier task in a worktree about to be
+/// handed to another one), or `None` when no such session exists
+/// or the database cannot be told. A session that has just ended
+/// and Quark's own settle move rows too: neither is live.
+pub fn live_session_for_directory(db: &Path, directory: &Path, since_ms: i64) -> Option<String> {
+    if !db.exists() {
+        return None;
+    }
+    read_only(db, |con| {
+        let mut stmt = con.prepare(
+            "SELECT id FROM session_v2 WHERE directory = ?1 AND time_suspended IS NOT NULL \
+             AND MAX(COALESCE(time_updated, 0), COALESCE(time_busy, 0)) > ?2 \
+             ORDER BY time_updated DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![
+            directory.to_string_lossy().as_ref(),
+            since_ms
+        ])?;
+        match rows.next()? {
+            Some(row) => Ok(row.get::<_, String>(0)?),
+            None => Ok(String::new()),
+        }
+    })
+    .ok()
+    .filter(|id| !id.is_empty())
 }
 
 /// Whether `id` is the shape of an OpenCode session id Quark gives a
@@ -1318,7 +1498,111 @@ mod tests {
     }
 
     #[test]
+    fn descendants_and_tree_activity_walk_parent_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL, \
+             parent_id TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, \
+             time_busy INTEGER, model TEXT, time_suspended INTEGER); \
+             INSERT INTO session_v2 VALUES ('ses_root', '/w', NULL, 1, 10, 10, NULL, NULL); \
+             INSERT INTO session_v2 VALUES ('ses_child', '/w', 'ses_root', 2, 20, 20, NULL, 20); \
+             INSERT INTO session_v2 VALUES ('ses_grand', '/w', 'ses_child', 3, 30, NULL, NULL, NULL); \
+             INSERT INTO session_v2 VALUES ('ses_other', '/w', NULL, 4, 99, 99, NULL, 99);",
+        )
+        .unwrap();
+        drop(con);
+        assert_eq!(
+            session_descendants(&db, "ses_root").unwrap(),
+            vec!["ses_child", "ses_grand"]
+        );
+        assert_eq!(
+            tree_activity(&db, "ses_root").unwrap(),
+            TreeActivity {
+                newest_ms: Some(30),
+                any_open_turn: true
+            }
+        );
+        assert_eq!(
+            tree_activity(&db, "ses_grand").unwrap(),
+            TreeActivity {
+                newest_ms: Some(30),
+                any_open_turn: false
+            }
+        );
+        assert_eq!(tree_activity(&db, "ses_absent").unwrap().newest_ms, None);
+        assert_eq!(session_descendants(&db, "not-an-id"), None);
+    }
 
+    #[test]
+    fn tree_activity_many_reads_each_tree_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL, \
+             parent_id TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, \
+             time_busy INTEGER, model TEXT, time_suspended INTEGER); \
+             INSERT INTO session_v2 VALUES ('ses_root', '/w', NULL, 1, 10, 10, NULL, NULL); \
+             INSERT INTO session_v2 VALUES ('ses_child', '/w', 'ses_root', 2, 20, 20, NULL, 20); \
+             INSERT INTO session_v2 VALUES ('ses_other', '/w', NULL, 3, 5, 5, NULL, NULL);",
+        )
+        .unwrap();
+        drop(con);
+        let got = tree_activity_many(&db, &["ses_root", "ses_other"]).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "ses_root".to_string(),
+                    TreeActivity {
+                        newest_ms: Some(20),
+                        any_open_turn: true
+                    }
+                ),
+                (
+                    "ses_other".to_string(),
+                    TreeActivity {
+                        newest_ms: Some(5),
+                        any_open_turn: false
+                    }
+                ),
+            ]
+        );
+        assert_eq!(tree_activity_many(&db, &["bad id"]), None);
+    }
+
+    #[test]
+    fn live_session_for_directory_only_counts_recent_movement() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT NOT NULL, \
+             time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, \
+             time_busy INTEGER, model TEXT, time_suspended INTEGER); \
+             INSERT INTO session_v2 VALUES ('ses_old', '/w/wt', 1, 10, 10, NULL, NULL); \
+             INSERT INTO session_v2 VALUES ('ses_new', '/w/wt', 1, 90, 95, NULL, 95); \
+             INSERT INTO session_v2 VALUES ('ses_else', '/w/other', 1, 99, 99, NULL, NULL);",
+        )
+        .unwrap();
+        drop(con);
+        assert_eq!(
+            live_session_for_directory(&db, Path::new("/w/wt"), 50).as_deref(),
+            Some("ses_new")
+        );
+        assert_eq!(
+            live_session_for_directory(&db, Path::new("/w/wt"), 96),
+            None
+        );
+        assert_eq!(
+            live_session_for_directory(&db, Path::new("/w/nope"), 0),
+            None
+        );
+    }
+
+    #[test]
     fn suspended_mark_and_activity_read_the_session_row() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("opencode.db");
