@@ -337,7 +337,7 @@ pub fn alarms(seen: &Seen) -> Vec<Alarm> {
                         id: format!("runtime-deleting:{}", r.id),
                         state: "needs".into(),
                         title: "A runtime can't be deleted".into(),
-                        note: deleting_alarm_note(r.delete_attempts),
+                        note: deleting_alarm_note(r.delete_attempts, elapsed.whole_hours()),
                         since: Some(rfc(since)),
                         told: None,
                         ..base()
@@ -418,16 +418,16 @@ pub fn alarms(seen: &Seen) -> Vec<Alarm> {
 }
 
 /// The deleting alarm's note, in one place: with failed tries the
-/// count is named, without any the gateway has only been busy. Never
-/// carries a gateway reason, address or error text.
-fn deleting_alarm_note(attempts: i32) -> String {
+/// count is named, without any how long the gateway has been busy.
+/// Never carries a gateway reason, address or error text.
+fn deleting_alarm_note(attempts: i32, busy_hours: i64) -> String {
     if attempts >= 1 {
         format!(
-            "Quark has tried {attempts} {} and keeps trying. Check the gateway in the cluster. If that Quark Cluster is gone for good, you can remove the runtime from Quark Cloud.",
+            "Quark has tried {attempts} {} and keeps trying. Check the gateway in the cluster. If that Quark Cluster is gone for good, choose \"Remove from Quark Cloud anyway\" on the Fleet page.",
             if attempts == 1 { "time" } else { "times" }
         )
     } else {
-        "The Quark Cluster has been busy with it since then, and Quark keeps asking. Check the gateway in the cluster.".into()
+        format!("The Quark Cluster has been busy deleting it for {busy_hours} hours. Quark keeps asking. Check the gateway in the cluster.")
     }
 }
 
@@ -1061,8 +1061,9 @@ mod tests {
         assert_eq!(a.told, None);
         assert_eq!(
             a.note,
-            "Quark has tried 5 times and keeps trying. Check the gateway in the cluster. If that Quark Cluster is gone for good, you can remove the runtime from Quark Cloud."
+            "Quark has tried 5 times and keeps trying. Check the gateway in the cluster. If that Quark Cluster is gone for good, choose \"Remove from Quark Cloud anyway\" on the Fleet page."
         );
+        assert!(a.link.is_none());
     }
 
     #[test]
@@ -1084,7 +1085,14 @@ mod tests {
         assert_eq!(a.state, "needs");
         assert_eq!(
             a.note,
-            "The Quark Cluster has been busy with it since then, and Quark keeps asking. Check the gateway in the cluster."
+            "The Quark Cluster has been busy deleting it for 6 hours. Quark keeps asking. Check the gateway in the cluster."
+        );
+        // The whole hours grow with it: 27 hours here.
+        s.runtimes = vec![deleting("dp_1", "2026-12-17T07:00:00Z", 0)];
+        let a = &deleting_alarms(&s)[0];
+        assert_eq!(
+            a.note,
+            "The Quark Cluster has been busy deleting it for 27 hours. Quark keeps asking. Check the gateway in the cluster."
         );
         // The singular (one try can only alarm via the six-hour rule),
         // and no other alarm for the same runtime.
@@ -1094,7 +1102,7 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert!(all[0]
             .note
-            .contains("Quark has tried 1 time and keeps trying."));
+            .contains("Quark has tried 1 time and keeps trying. Check the gateway in the cluster. If that Quark Cluster is gone for good, choose \"Remove from Quark Cloud anyway\" on the Fleet page."));
     }
 
     #[test]

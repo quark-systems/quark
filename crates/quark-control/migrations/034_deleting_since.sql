@@ -1,6 +1,7 @@
 -- When a Cluster first became `deleting`: the instance alarm for a
 -- deletion that keeps failing is timed from this, not from the last try
--- (which a retry moves). Nullable: only `deleting` rows carry it.
+-- (which a retry moves). Set on becoming `deleting` and never cleared,
+-- so it can be read only for rows still listed (never `deleted`).
 ALTER TABLE data_planes ADD COLUMN IF NOT EXISTS deleting_since TIMESTAMPTZ;
 
 -- Rows that are already `deleting` when this migration runs have no such

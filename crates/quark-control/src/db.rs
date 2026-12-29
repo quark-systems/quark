@@ -3049,7 +3049,8 @@ impl Db {
             .await?
             .execute(
                 "UPDATE data_planes SET delete_attempts = delete_attempts + 1,
-                        last_delete_attempt_at = now(), delete_claimed_until = NULL
+                        last_delete_attempt_at = now(), delete_claimed_until = NULL,
+                        deleting_since = COALESCE(deleting_since, now())
                   WHERE id = $1 AND status = 'deleting'",
                 &[&id],
             )
@@ -3066,7 +3067,8 @@ impl Db {
             .await?
             .execute(
                 "UPDATE data_planes SET last_delete_attempt_at = now(),
-                        delete_claimed_until = NULL
+                        delete_claimed_until = NULL,
+                        deleting_since = COALESCE(deleting_since, now())
                   WHERE id = $1 AND status = 'deleting'",
                 &[&id],
             )
@@ -3730,7 +3732,7 @@ impl Db {
 
 const DP_SELECT: &str = "SELECT id, org_id, name, region, status, jwks, address, version, epoch, \
      nodes, last_seen, created_at, created_by, delete_attempts, last_delete_attempt_at,
-     delete_claimed_until, deleting_since, (SELECT deleting_since IS NOT NULL FROM orgs WHERE id = data_planes.org_id) \
+     delete_claimed_until, (SELECT deleting_since IS NOT NULL FROM orgs WHERE id = data_planes.org_id) \
      FROM data_planes";
 
 fn data_plane_of(r: &Row) -> anyhow::Result<DataPlane> {
@@ -3752,8 +3754,7 @@ fn data_plane_of(r: &Row) -> anyhow::Result<DataPlane> {
         delete_attempts: r.get(13),
         last_delete_attempt_at: r.get(14),
         delete_claimed_until: r.get(15),
-        deleting_since: r.get(16),
-        org_deleting: r.get(17),
+        org_deleting: r.get(16),
     })
 }
 
@@ -4092,8 +4093,9 @@ pub struct InstanceRuntime {
     pub delete_attempts: i32,
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_delete_attempt_at: Option<OffsetDateTime>,
-    /// When it first became `deleting`, for the deleting alarm; none
-    /// unless it is `deleting`.
+    /// When it first became `deleting`, for the deleting alarm. Set on
+    /// becoming `deleting` and never cleared, so this is only read for
+    /// rows the fleet still lists (never `deleted`).
     #[serde(with = "time::serde::rfc3339::option")]
     pub deleting_since: Option<OffsetDateTime>,
     pub version: Option<String>,
@@ -4140,9 +4142,6 @@ pub struct DataPlane {
     pub delete_attempts: i32,
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_delete_attempt_at: Option<OffsetDateTime>,
-    /// When it first became `deleting`; none unless it is `deleting`.
-    #[serde(with = "time::serde::rfc3339::option")]
-    pub deleting_since: Option<OffsetDateTime>,
     /// Until when an ask of the Quark Cluster is claimed by someone.
     #[serde(skip)]
     pub delete_claimed_until: Option<OffsetDateTime>,
