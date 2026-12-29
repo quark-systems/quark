@@ -23,7 +23,7 @@
 //! When that leaves a quarter of a file free, it compacts the file.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -61,6 +61,14 @@ const TELEMETRY_KINDS: &[&str] = &[quark_hosts::recorder::SAMPLE, crate::hosts::
 const LEGACY_PREFIXES: &[&str] = &["firstmate.", "shadow."];
 /// Rows deleted per store lock, so a backlog never stalls other writers.
 const BATCH: u32 = 5_000;
+/// Audit entries deleted per transaction: small enough that other
+/// writes are not held up, even on a first run with a backlog.
+pub const AUDIT_BATCH: usize = 500;
+/// The first audit prune waits this long after a start, so a big
+/// backlog does not slow startup.
+pub const AUDIT_FIRST_RUN: Duration = Duration::from_secs(5 * 60);
+/// Audit retention is pruned about once a day.
+pub const AUDIT_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// The store is compacted once at least this much of it is free.
 const VACUUM_MIN_FREE: u64 = 32 * 1024 * 1024;
 
@@ -98,8 +106,26 @@ impl Housekeeping {
     pub async fn run(self, interval: Duration) {
         tokio::time::sleep(FIRST_RUN).await;
         let mut ticker = tokio::time::interval(interval);
+        let started = Instant::now();
+        let mut audit_due = started + AUDIT_FIRST_RUN;
         loop {
             ticker.tick().await;
+            // Audit retention runs daily, never in the first
+            // minutes after a start. A failure changes nothing
+            // (each batch is one transaction) and stops no request.
+            if Instant::now() >= audit_due {
+                audit_due = Instant::now() + AUDIT_INTERVAL;
+                let store = self.store.clone();
+                let now = OffsetDateTime::now_utc();
+                match tokio::task::spawn_blocking(move || audit_prune(&store, now)).await {
+                    Ok(Ok(n)) if n > 0 => {
+                        tracing::info!(deleted = n, "audit log pruned by age")
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => tracing::warn!(error = %e, "audit log pruning failed"),
+                    Err(e) => tracing::error!(error = %e, "audit log pruning panicked"),
+                }
+            }
             let store = self.store.clone();
             let now = OffsetDateTime::now_utc();
             let mut p = match tokio::task::spawn_blocking(move || pass(&store, now)).await {
@@ -168,6 +194,21 @@ pub fn pass(store: &Store, now: OffsetDateTime) -> crate::store::Result<Pass> {
     }
     out.vacuumed_bytes = store.vacuum_if_mostly_free(VACUUM_MIN_FREE)?;
     Ok(out)
+}
+
+/// One audit-log pruning pass as of `now`: deletes by age in
+/// batches until nothing older than the period remains. Each batch
+/// is one transaction over `audit_log` and `secret_audit`.
+pub fn audit_prune(store: &Store, now: OffsetDateTime) -> crate::store::Result<usize> {
+    let mut total = 0;
+    loop {
+        let n = store.prune_audit_log_batch(now, AUDIT_BATCH)?;
+        total += n;
+        if n < AUDIT_BATCH {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 /// One event-log pass as of `now`: returns the events deleted and the bytes

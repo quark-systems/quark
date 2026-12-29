@@ -302,6 +302,11 @@ pub fn action_for(method: &Method, path: &str) -> Action {
     if path == "/v1/shells" || path.starts_with("/v1/shells/") {
         return Action::Admin;
     }
+    // The audit log names who did what: administrators only, for
+    // every method (a GET here is not a plain read).
+    if path == "/v1/audit-log" || path.starts_with("/v1/audit-log/") {
+        return Action::Admin;
+    }
     if method == Method::GET || method == Method::HEAD {
         return Action::View;
     }
@@ -2056,6 +2061,22 @@ mod tests {
     }
 
     #[test]
+    fn the_audit_log_is_admin_for_every_method() {
+        for m in [
+            Method::GET,
+            Method::HEAD,
+            Method::PUT,
+            Method::POST,
+            Method::PATCH,
+            Method::DELETE,
+        ] {
+            assert_eq!(action_for(&m, "/v1/audit-log"), Action::Admin);
+            assert_eq!(action_for(&m, "/v1/audit-log/search"), Action::Admin);
+            assert_eq!(action_for(&m, "/v1/audit-log/settings"), Action::Admin);
+        }
+    }
+
+    #[test]
     fn every_changing_route_is_placed() {
         use Action::*;
         let cases: &[(&str, &str, Action)] = &[
@@ -2256,6 +2277,182 @@ mod tests {
         let rows = store2.audit_log_rows_for_tests().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].target_id, "cloud_keys_unavailable");
+    }
+
+    #[tokio::test]
+    async fn audit_log_through_the_public_router_is_admin_only() {
+        use axum::http::StatusCode;
+        use quark_auth::{Issuer, Jwks, KeyPair, Person as AuthPerson, Role};
+        use std::sync::Arc;
+        use time::OffsetDateTime;
+        use tower::ServiceExt as _;
+
+        let key = KeyPair::generate().unwrap();
+        let store = Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let auth = Arc::new(Auth::with_keys_store(
+            "https://cp.example",
+            "dp1",
+            Jwks::of(&[&key]),
+            Some(store.clone()),
+        ));
+        let inner = axum::Router::new()
+            .route(
+                "/v1/audit-log/search",
+                axum::routing::post(|| async { "ok" }),
+            )
+            .route(
+                "/v1/audit-log/settings",
+                axum::routing::get(|| async { "ok" }).put(|| async { "ok" }),
+            )
+            .with_state(store.clone());
+        let app = public_router(
+            inner,
+            auth.clone(),
+            CoreInfo {
+                data_plane: "dp1".into(),
+                org: "org_1".into(),
+                control_plane: "https://cp.example".into(),
+                epoch: 1,
+                version: "test".into(),
+            },
+        );
+        let issuer = Issuer::new("https://cp.example", key);
+        let user = |role: Role| {
+            issuer
+                .user(
+                    &AuthPerson {
+                        sub: "usr_ada",
+                        org: "org_1",
+                        role,
+                        name: Some("Ada"),
+                        github: None,
+                    },
+                    "dp1",
+                    std::time::Duration::from_secs(300),
+                    OffsetDateTime::now_utc(),
+                )
+                .unwrap()
+        };
+        let req = |method: &str, path: &str, token: Option<String>| {
+            let mut b = axum::http::Request::builder().method(method).uri(path);
+            if let Some(t) = token {
+                b = b.header("authorization", format!("Bearer {t}"));
+            }
+            b.body(axum::body::Body::empty()).unwrap()
+        };
+        // Admin searches and changes the settings.
+        assert_eq!(
+            app.clone()
+                .oneshot(req("POST", "/v1/audit-log/search", Some(user(Role::Admin))))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // HEAD passes the gate (Admin) and is answered by the
+        // router, which has no HEAD route for a POST-only path.
+        assert_eq!(
+            app.clone()
+                .oneshot(req("HEAD", "/v1/audit-log/search", Some(user(Role::Admin))))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(req(
+                    "PUT",
+                    "/v1/audit-log/settings",
+                    Some(user(Role::Admin))
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // Viewers and members are refused, on every method.
+        for role in [Role::Viewer, Role::Member] {
+            assert_eq!(
+                app.clone()
+                    .oneshot(req("POST", "/v1/audit-log/search", Some(user(role))))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                app.clone()
+                    .oneshot(req("HEAD", "/v1/audit-log/search", Some(user(role))))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                app.clone()
+                    .oneshot(req("PUT", "/v1/audit-log/settings", Some(user(role))))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        // Node and core tokens are unauthorized, counted as
+        // refused sign-ins like any other invalid token; no token
+        // is unauthorized too.
+        let node = issuer
+            .node(
+                "node_1",
+                "dp1",
+                "inst_1",
+                None,
+                std::time::Duration::from_secs(300),
+                OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(req("POST", "/v1/audit-log/search", Some(node)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let core = issuer
+            .core(
+                "dp1",
+                "dp1",
+                "org_1",
+                std::time::Duration::from_secs(300),
+                OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(req("POST", "/v1/audit-log/search", Some(core)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        auth.audit.wait_idle().await;
+        // The machine tokens were counted as refused sign-ins
+        // (refusals are throttled to one entry an hour per kind, so
+        // the second is counted in the same entry's tally).
+        let rows = store.audit_log_rows_for_tests().unwrap();
+        assert!(
+            rows.iter().any(|r| r.target_id == "cloud_invalid"),
+            "expected a counted cloud_invalid refusal, rows: {rows:?}"
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(req("POST", "/v1/audit-log/search", None))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]

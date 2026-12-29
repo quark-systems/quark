@@ -4,9 +4,10 @@
 `crates/quarkd/src/api/audit.rs` (`AuditCall`, for the API). One table,
 `audit_log` in `quark.db`, migration `0093_audit_log`; sign-ins and
 refused attempts add `count` and the `audit_last_seen` table in
-migration `0095_audit_signin`. Nothing reads it yet: no route, no event, no export, no
-log line, no telemetry. The writer writes only; reading comes once who
-may read it is decided.
+migration `0095_audit_signin`. Reading is `POST /v1/audit-log/search` and
+retention is `GET`/`PUT /v1/audit-log/settings` (see
+[Reading](#reading) and [Retention](#retention)); there is still no
+event, no export, no log line and no telemetry.
 
 > An audit log kept only inside Quark helps trace work, but it is
 > **not tamper-proof**: agents run as the same user on the machine and
@@ -233,11 +234,98 @@ write never refuses or slows a request; it is logged with the action
 and target kind (the way in) only, never the target, which for a
 sign-in is the person's id.
 
+## Reading
+
+`POST /v1/audit-log/search` with a JSON body returns entries,
+newest first by default (`"order": "oldest"` for the other way),
+with `Cache-Control: no-store`. It is a `POST` with a body, not a
+`GET` with query parameters, because a person filter can be an
+e-mail address and addresses in a request line end up in access
+logs. Unknown fields are refused (400), and an empty object
+gives the newest page. `limit`, `before` and `after` are numbers
+in the body. Paging is by `seq` with plain cursors: `before`
+(only `seq` below it) and `after` (only `seq` above it); `limit`
+defaults to 50 and is clamped to 200. An outside copy resumes
+with `"after": <last seq>`: new entries have higher `seq`, so
+they never repeat or shift a page started from a cursor.
+Filters, all bound parameters, never text in SQL: `project_id`,
+`action` (exact, or a domain such as `secret.` for every action
+in that domain), `result`, `target_kind`, `target_id`, a person
+by `issuer` and `subject` together (as actor or accountable),
+and a time range `from` (inclusive) to `to` (exclusive),
+compared as times so different RFC 3339 shapes of the same
+instant compare equal. A bad value is a 400; body values go
+into no log line and no logged error text.
+
+Each entry carries every stored field: `actor` and `accountable` as
+person objects (`issuer`, `subject`, `name`, `email`, `proof`, plus
+`proven`; `proven` is false for `proof = declared`, a person not
+confirmed), `accountable.source`, `before`/`after` for the owner
+change entries, and `count` for refusals. A row with a
+`format_version` newer than this build knows is returned with its
+common fields and `unknown_format: true`, never guessed at. The
+answer also carries `pruned` — up to which `seq`, and the time of
+the newest entry, entries were deleted by age, how many in all and
+when — and the current `retention_days` (null = keep everything),
+so a reader can tell deleted entries from missing ones.
+
+### Who may read it
+
+Administrators only. On Quark Cloud that is the admin role:
+`remote_core::action_for` gives every method under `/v1/audit-log`
+`Action::Admin`, so viewers and members are refused (403); node
+tokens, core tokens and requests with no token are 401, counted as
+refused sign-ins. On a person's
+own computer, a paired device, or behind a gateway or an own
+sign-in service there are no roles, so whoever has full access to
+that Quark may read it — the hosted gates insert the verified
+person or paired device and add no further check. The hosted
+listener that checks nobody (`--hosted-allow-anyone-unsafe`)
+refuses the route outright (501 `audit_log_disabled`), the same
+way it refuses secrets: whoever can reach it is not checked.
+The route is not mounted on any sub-router or tool given to
+coordinators or workers. This stops accidents, not a worker that
+means harm: agents run as the same user on the machine and can
+still read `quark.db` directly. Entries stay out of `/v1/events`,
+`/v1/activity`, exports, side chats, log lines and telemetry.
+
 ## Retention
 
-Not yet decided: no pruning runs on `audit_log` (or `secret_audit`).
-When age-based deletion lands it must delete from both tables in the
-same transaction: opening the database copies back any `secret_audit`
-row missing from `audit_log`, so deleting only from `audit_log`
-resurrects the row. Estimate at ~1 KB per entry: 200 actions/day ≈
-73 MB/year, 1,000/day ≈ 365 MB/year, 2,000/day ≈ 730 MB/year.
+One setting for the whole Quark, kept with its other machine-wide
+settings in `preferences` (migration `0096_audit_log_retention`):
+a number of days, or keep everything. `GET`/`PUT
+/v1/audit-log/settings`, administrators only under the same rules
+as reading. Default 365 days; allowed 30 to 3650 days; a request
+for anything else is a 400 and changes nothing. A change writes an
+`audit_log.change_retention` entry in the same transaction as the
+change, with the old and new period in `target_id`
+(`retention:365->90`, `retention:90->keep_all`), actor and
+accountable as elsewhere.
+
+Housekeeping deletes by age about once a day, never in the first
+five minutes after a start, in batches of 500 per transaction, so
+other writes are not held up and a first run with a big backlog
+takes several passes. Each batch deletes from `audit_log` **and**
+`secret_audit` in the same transaction and updates the prune
+checkpoint in `audit_log_prune` (highest deleted `seq`, time of
+the newest deleted entry, total deleted, when) — opening the
+database copies back any `secret_audit` row missing from
+`audit_log`, so deleting only from `audit_log` would resurrect
+the row. `audit_last_seen` has its own 30-day rule and is not
+touched by this. An unreadable or invalid stored period deletes
+nothing and logs a warning; it never falls back to a shorter
+period. A failed batch rolls back whole and stops no request.
+
+Times are compared as times, not as text, after a first,
+wider text filter on the `audit_log_ts` index (one day beyond
+the bound, in UTC — an offset is at most 14 hours, so one day
+is enough). Rows with an unparseable or future timestamp are
+never deleted. Clock guard:
+nothing is deleted while the newest entry itself is older than
+the period (the cutoff is later than the newest entry), so in a
+Quark that nobody uses, old entries stay until the next entry is
+written. The guard only holds while no entry has been written
+with the wrong clock: if the clock runs years ahead and
+something is recorded, older entries are deleted. Estimate at ~1 KB per entry:
+200 actions/day ≈ 73 MB/year, 1,000/day ≈ 365 MB/year,
+2,000/day ≈ 730 MB/year.

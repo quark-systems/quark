@@ -2072,6 +2072,10 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
              DROP TABLE pr_rebases;
              DROP TABLE secret_audit;
              DROP TABLE audit_log;
+             -- 0096 adds a column to preferences and a prune table:
+             -- undo them so the upgrade runs again.
+             ALTER TABLE preferences DROP COLUMN audit_log_retention_days;
+             DROP TABLE IF EXISTS audit_log_prune;
              -- 0094 adds columns to these pre-83 tables: recreate them
              -- in their old shape so the upgrade runs again.
              DROP TABLE project_owners;

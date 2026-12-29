@@ -5,6 +5,7 @@ mod activity;
 mod artifacts;
 mod attachments;
 pub(crate) mod audit;
+mod audit_log;
 pub(crate) mod automation;
 mod beads;
 mod classifier_key;
@@ -343,6 +344,10 @@ const MODULES: &[Module] = &[
     Module {
         router: pairing::router,
         openapi: <pairing::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: audit_log::router,
+        openapi: <audit_log::Api as OpenApi>::openapi,
     },
 ];
 

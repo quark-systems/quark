@@ -68,8 +68,10 @@ pub use task_issues::TaskIssueLink;
 pub use accounts::{default_account_id, AccountRow, AccountState, KEYCHAIN_PREFIX, TOKEN_ACCOUNT};
 pub use artifacts::{ArtifactFilter, PendingArtifact, ARTIFACT_REFUSED_KIND, ARTIFACT_VERB};
 pub use audit::{
-    Accountable, AccountableSource, AuditActorKind, AuditEntry, AuditLogRow, AuditPerson,
-    AuditResult, TiePerson,
+    Accountable, AccountableSource, AuditActorKind, AuditEntry, AuditLogEntry, AuditLogPage,
+    AuditLogQuery, AuditLogRow, AuditPerson, AuditPruneMark, AuditResult, AuditRetention,
+    TiePerson, AUDIT_RETENTION_DEFAULT_DAYS, AUDIT_RETENTION_MAX_DAYS, AUDIT_RETENTION_MIN_DAYS,
+    KNOWN_AUDIT_FORMAT_VERSION,
 };
 pub use coordinator::{
     child_decision_key, child_of_decision_key, coordinator_decision_id, coordinator_decision_key,

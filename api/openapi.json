@@ -877,6 +877,111 @@
         }
       }
     },
+    "/v1/audit-log/search": {
+      "post": {
+        "tags": [
+          "daemon"
+        ],
+        "summary": "Audit entries, newest first by default. Administrators only.\nA `POST` with a JSON body, so person filters (which can be\ne-mail addresses) never appear in a request line or access\nlog; an empty object gives the newest page.",
+        "operationId": "search",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuditSearchBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/audit-log/settings": {
+      "get": {
+        "tags": [
+          "daemon"
+        ],
+        "summary": "The retention period: days, or null for keep everything.\nAdministrators only.",
+        "operationId": "get_settings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditSettingsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "daemon"
+        ],
+        "summary": "Set the retention period. The change is recorded in the audit\nlog in the same transaction. Administrators only.",
+        "operationId": "put_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuditSettingsResponse"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditSettingsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/classifier-key": {
       "get": {
         "tags": [
@@ -14926,6 +15031,51 @@
           }
         }
       },
+      "AccountableDto": {
+        "type": "object",
+        "required": [
+          "proven",
+          "source"
+        ],
+        "properties": {
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proof": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proven": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string"
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "ActOnDecision": {
         "type": "object",
         "description": "What the asker did with an answer.",
@@ -15125,6 +15275,63 @@
           "failed",
           "needs_you"
         ]
+      },
+      "ActorDto": {
+        "type": "object",
+        "required": [
+          "kind",
+          "proven"
+        ],
+        "properties": {
+          "device_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proof": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proven": {
+            "type": "boolean"
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "ActorKind": {
         "type": "string",
@@ -15809,6 +16016,247 @@
           "pull_request",
           "worker"
         ]
+      },
+      "AuditEntryDto": {
+        "type": "object",
+        "required": [
+          "seq",
+          "id",
+          "format_version",
+          "unknown_format",
+          "ts",
+          "action",
+          "result",
+          "target_kind",
+          "target_id",
+          "actor",
+          "accountable"
+        ],
+        "properties": {
+          "accountable": {
+            "$ref": "#/components/schemas/AccountableDto"
+          },
+          "action": {
+            "type": "string"
+          },
+          "actor": {
+            "$ref": "#/components/schemas/ActorDto"
+          },
+          "after": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TieDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "before": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TieDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "format_version": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result": {
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "target_id": {
+            "type": "string"
+          },
+          "target_kind": {
+            "type": "string"
+          },
+          "ts": {
+            "type": "string"
+          },
+          "unknown_format": {
+            "type": "boolean",
+            "description": "True when the row's format is newer than this build knows:\nthe common fields below are as stored, nothing is guessed."
+          }
+        }
+      },
+      "AuditListResponse": {
+        "type": "object",
+        "required": [
+          "entries",
+          "has_more"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditEntryDto"
+            }
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Last `seq` returned, when `has_more`: page on with `before`\n(newest first) or `after` (oldest first)."
+          },
+          "pruned": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PruneDto",
+                "description": "What deletion by age has removed, or null if nothing ever\nwas. A hole in `seq` at or below `max_deleted_seq` is\nexplained by deletion; one above it is not."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "retention_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Current retention: days, or null for keep everything."
+          }
+        }
+      },
+      "AuditSearchBody": {
+        "type": "object",
+        "description": "Search body for `POST /v1/audit-log/search`. Unknown fields\nare refused, so a misspelled filter cannot silently search\neverything. An empty object gives the newest page.",
+        "properties": {
+          "action": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Exact action (`secret.create`) or a domain (`secret.`)."
+          },
+          "after": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Only entries with `seq` above this one."
+          },
+          "before": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Only entries with `seq` below this one."
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "RFC 3339 time range, compared as times: `from` inclusive,\n`to` exclusive."
+          },
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A person, as actor or accountable: `issuer` and `subject`\ntogether."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Page size: default 50, at most 200.",
+            "minimum": 0
+          },
+          "order": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`newest` (default) or `oldest`."
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`done`, `failed`, `refused` or `requested`."
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "AuditSettingsResponse": {
+        "type": "object",
+        "properties": {
+          "retention_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Days kept, or null for keep everything."
+          }
+        }
       },
       "AuthState": {
         "type": "string",
@@ -24801,6 +25249,33 @@
           }
         }
       },
+      "PruneDto": {
+        "type": "object",
+        "required": [
+          "max_deleted_seq",
+          "latest_deleted_ts",
+          "total_deleted",
+          "pruned_at"
+        ],
+        "properties": {
+          "latest_deleted_ts": {
+            "type": "string",
+            "description": "Time of the newest entry deleted by age."
+          },
+          "max_deleted_seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Highest `seq` deleted by age."
+          },
+          "pruned_at": {
+            "type": "string"
+          },
+          "total_deleted": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "PullRequest": {
         "type": "object",
         "description": "A pull request opened by one of a Project's tasks, with its checks and\nreviews as last read from the forge.",
@@ -28576,6 +29051,29 @@
               "$ref": "#/components/schemas/DayCount"
             },
             "description": "One entry per UTC day of the window, oldest first."
+          }
+        }
+      },
+      "TieDto": {
+        "type": "object",
+        "properties": {
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proof": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

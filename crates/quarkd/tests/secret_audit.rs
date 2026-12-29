@@ -1843,10 +1843,13 @@ fn rows_taken_over_from_secret_audit_keep_their_person_and_become_not_recorded()
             [],
         )
         .unwrap();
-        // 0094 also adds columns to the owner tables: recreate
+        // 0094 also adds columns to the owner tables, and 0096
+        // adds a column to preferences and a prune table: recreate
         // them in their old shape so the upgrade runs again.
         conn.execute_batch(
-            "DROP TABLE audit_log;
+            "ALTER TABLE preferences DROP COLUMN audit_log_retention_days;
+             DROP TABLE IF EXISTS audit_log_prune;
+             DROP TABLE audit_log;
              DROP TABLE project_owners;
              CREATE TABLE project_owners (
                  project_id  TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
