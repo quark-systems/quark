@@ -95,9 +95,22 @@ pub enum SupervisorEvent {
         /// while they are current.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token_hash: Option<String>,
+        /// Opaque id of the start record that named who started
+        /// this generation, when the caller recorded one. Older
+        /// events leave it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_id: Option<String>,
     },
     /// A steering message for the task's worker, kept until delivered.
-    Steer { id: String, text: String },
+    Steer {
+        id: String,
+        text: String,
+        /// Opaque id of the start record that named who sent this
+        /// message, when the caller recorded one. Older events
+        /// leave it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_id: Option<String>,
+    },
     /// A steering message reached the worker of `generation`.
     Delivered {
         id: String,
@@ -173,6 +186,11 @@ pub enum SupervisorEvent {
         generation: String,
         #[serde(default)]
         opened: bool,
+        /// Opaque id of the start record for an opening, so a
+        /// deferred wake still names who opened it. Older events
+        /// leave it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_id: Option<String>,
     },
     /// The pending session check for `generation` is no longer needed:
     /// its message was withdrawn, or its task finished. The next check
@@ -296,6 +314,7 @@ mod tests {
         let e = SupervisorEvent::Steer {
             id: "s".into(),
             text: "t".into(),
+            start_id: None,
         };
         assert_eq!(e.kind().as_str(), "supervisor.steer");
         let v = serde_json::to_value(&e).unwrap();

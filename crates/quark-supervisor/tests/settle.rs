@@ -90,7 +90,7 @@ async fn a_finished_worker_is_settled() {
     let (p, t) = ids("t1");
     sup.spawn(oc_request(&env, "t1")).await.unwrap();
     let session = agent_session(&sup, &p, &t);
-    sup.steer(&p, &t, "finish").await.unwrap();
+    sup.steer(&p, &t, "finish", None).await.unwrap();
     eventually("settled", async || {
         sup.tick().await.unwrap();
         calls.lock().unwrap().contains(&session)
@@ -681,7 +681,7 @@ async fn a_late_failed_after_in_review_changes_nothing() {
         .with_settle(Arc::new(RecordingSettle(Arc::new(Mutex::new(Vec::new())))));
     let (p, t) = ids("t1");
     sup.spawn(oc_request(&env, "t1")).await.unwrap();
-    sup.steer(&p, &t, "ship").await.unwrap();
+    sup.steer(&p, &t, "ship", None).await.unwrap();
     eventually("task in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
@@ -753,7 +753,7 @@ async fn a_truncated_status_file_after_the_end_does_not_count_a_late_failed() {
         .with_settle(Arc::new(RecordingSettle(Arc::new(Mutex::new(Vec::new())))));
     let (p, t) = ids("t1");
     sup.spawn(oc_request(&env, "t1")).await.unwrap();
-    sup.steer(&p, &t, "ship").await.unwrap();
+    sup.steer(&p, &t, "ship", None).await.unwrap();
     eventually("task in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
@@ -820,7 +820,7 @@ async fn a_live_report_does_not_repeat_for_a_new_generation_on_the_same_session(
     let (p, t) = ids("t1");
     sup.spawn(oc_request(&env, "t1")).await.unwrap();
     let session = agent_session(&sup, &p, &t);
-    sup.steer(&p, &t, "finish").await.unwrap();
+    sup.steer(&p, &t, "finish", None).await.unwrap();
     eventually("task done and generation exited", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::Done
@@ -849,7 +849,7 @@ async fn a_live_report_does_not_repeat_for_a_new_generation_on_the_same_session(
     // A message wakes the task: a new generation on the same
     // session, which ends normally. No second report.
     *mode.lock().unwrap() = SettleOutcome::Settled;
-    sup.steer(&p, &t, "resume").await.unwrap();
+    sup.steer(&p, &t, "resume", None).await.unwrap();
     eventually("new generation on the same session", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t)
@@ -879,7 +879,7 @@ async fn stopping_a_generation_working_on_a_message_keeps_no_end_line() {
     let sup = settle_sup(&env).await.0;
     let (p, t) = ids("t1");
     sup.spawn(oc_request(&env, "t1")).await.unwrap();
-    sup.steer(&p, &t, "ship").await.unwrap();
+    sup.steer(&p, &t, "ship", None).await.unwrap();
     eventually("task in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
@@ -889,7 +889,7 @@ async fn stopping_a_generation_working_on_a_message_keeps_no_end_line() {
     // further message stays unread: only the pre-exit worker can
     // see the unanswered message.
     let old = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
-    sup.steer(&p, &t, "more").await.unwrap();
+    sup.steer(&p, &t, "more", None).await.unwrap();
     eventually("an unanswered message", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.unanswered().is_some()
@@ -1010,7 +1010,7 @@ async fn a_host_away_at_the_exit_keeps_no_end_line() {
     delay_once.store(true, std::sync::atomic::Ordering::SeqCst);
     // Reads work: the worker reports done and the task is in
     // review, with this generation's last report a done.
-    sup.steer(&p, &t, "ship").await.unwrap();
+    sup.steer(&p, &t, "ship", None).await.unwrap();
     eventually("task in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
@@ -1217,7 +1217,7 @@ async fn a_proven_live_session_reports_only_its_unhealthy_not_a_wake_up() {
     let (p, t) = ids("t1");
     sup.spawn(oc_request(&env, "t1")).await.unwrap();
     let session = agent_session(&sup, &p, &t);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("task in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
@@ -1323,7 +1323,7 @@ async fn a_parked_worker_is_settled() {
     let (p, t) = ids("t1");
     sup.spawn(oc_request(&env, "t1")).await.unwrap();
     let session = agent_session(&sup, &p, &t);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("settled after parking", async || {
         sup.tick().await.unwrap();
         calls.lock().unwrap().contains(&session)
@@ -1389,7 +1389,7 @@ async fn a_resumed_worker_is_not_settled_when_the_supervisor_restarts() {
     let (p, t) = ids("t1");
     sup.spawn(oc_request(&env, "t1")).await.unwrap();
     let session = agent_session(&sup, &p, &t);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -1397,7 +1397,9 @@ async fn a_resumed_worker_is_not_settled_when_the_supervisor_restarts() {
     .await;
     // Wake it in the same conversation, then restart the supervisor
     // while it is alive: the older Launched events must not queue it.
-    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     eventually("woken", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_none()
@@ -2448,7 +2450,7 @@ async fn a_resume_on_a_host_whose_session_is_gone_starts_fresh() {
     req.assignment.host = Some(quark_core::HostId::from("m1"));
     sup.spawn(req).await.unwrap();
     let old = agent_session(&sup, &p, &t);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -2460,7 +2462,7 @@ async fn a_resume_on_a_host_whose_session_is_gone_starts_fresh() {
     place
         .session_gone
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(sup.wake_now(&p, &t).await.unwrap());
+    assert!(sup.wake_now(&p, &t, None).await.unwrap());
     eventually("new generation", async || {
         sup.tick().await.unwrap();
         agent_session(&sup, &p, &t) != old
@@ -2499,7 +2501,7 @@ async fn a_host_resume_on_the_dummy_model_starts_fresh() {
     req.assignment.host = Some(quark_core::HostId::from("m1"));
     sup.spawn(req).await.unwrap();
     let old = agent_session(&sup, &p, &t);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -2510,7 +2512,7 @@ async fn a_host_resume_on_the_dummy_model_starts_fresh() {
     place
         .start_fresh
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(sup.wake_now(&p, &t).await.unwrap());
+    assert!(sup.wake_now(&p, &t, None).await.unwrap());
     eventually("new generation", async || {
         sup.tick().await.unwrap();
         agent_session(&sup, &p, &t) != old
@@ -2554,7 +2556,7 @@ async fn a_slow_host_cancel_does_not_hold_up_another_tasks_recovery() {
     req.assignment.host = Some(quark_core::HostId::from("m1"));
     sup.spawn(req).await.unwrap();
     let old = agent_session(&sup, &p, &t1);
-    sup.steer(&p, &t1, "ship it").await.unwrap();
+    sup.steer(&p, &t1, "ship it", None).await.unwrap();
     eventually("host worker parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t1).unwrap().1.parked_since().is_some()
@@ -2564,7 +2566,9 @@ async fn a_slow_host_cancel_does_not_hold_up_another_tasks_recovery() {
         .slow_cancel
         .store(true, std::sync::atomic::Ordering::SeqCst);
     // A waiting message makes the next pass attempt the wake.
-    sup.steer(&p, &t1, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t1, "fix the failing check", None)
+        .await
+        .unwrap();
     // A second, local task whose worker then dies: its recovery must
     // not wait on the first task's slow host cancel.
     let (p2, t2) = ids("t2");
@@ -2610,7 +2614,7 @@ async fn a_slow_host_cancel_does_not_hold_up_another_tasks_recovery() {
     );
     // A message for the recovered task is delivered on the next pass,
     // still before the host cancel finishes.
-    sup.steer(&p2, &t2, "hello again").await.unwrap();
+    sup.steer(&p2, &t2, "hello again", None).await.unwrap();
     let generation = sup.task(&p2, &t2).unwrap().1.current.unwrap().id;
     eventually("message delivered", async || {
         sup.tick().await.unwrap();
@@ -2625,7 +2629,7 @@ async fn a_slow_host_cancel_does_not_hold_up_another_tasks_recovery() {
     );
     // Once the host answers, the parked worker resumes its session.
     eventually("host worker resumed", async || {
-        let _ = sup.wake_now(&p, &t1).await.unwrap();
+        let _ = sup.wake_now(&p, &t1, None).await.unwrap();
         sup.task(&p, &t1).unwrap().1.parked_since().is_none()
     })
     .await;
@@ -2647,7 +2651,7 @@ async fn a_slow_local_settle_does_not_hold_up_another_tasks_recovery() {
     let (p, t1) = ids("t1");
     sup.spawn(oc_request(&env, "t1")).await.unwrap();
     let old = agent_session(&sup, &p, &t1);
-    sup.steer(&p, &t1, "ship it").await.unwrap();
+    sup.steer(&p, &t1, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t1).unwrap().1.parked_since().is_some()
@@ -2695,7 +2699,7 @@ async fn a_slow_local_settle_does_not_hold_up_another_tasks_recovery() {
     );
     // Once it stops, the parked worker resumes its own session.
     eventually("parked worker resumed", async || {
-        let _ = sup.wake_now(&p, &t1).await.unwrap();
+        let _ = sup.wake_now(&p, &t1, None).await.unwrap();
         sup.task(&p, &t1).unwrap().1.parked_since().is_none()
     })
     .await;
@@ -2716,7 +2720,7 @@ async fn a_cancel_during_a_settle_wait_is_respected() {
     let (p, t) = ids("t1");
     sup.spawn(oc_request(&env, "t1")).await.unwrap();
     let session = agent_session(&sup, &p, &t);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -2739,7 +2743,7 @@ async fn a_cancel_during_a_settle_wait_is_respected() {
         "the wake did not defer"
     );
     sup.cancel(&p, &t).await.unwrap();
-    assert!(!sup.wake_now(&p, &t).await.unwrap());
+    assert!(!sup.wake_now(&p, &t, None).await.unwrap());
     sup.tick().await.unwrap();
     assert_eq!(agent_session(&sup, &p, &t), session);
     assert!(
@@ -2794,7 +2798,7 @@ async fn an_opened_terminal_wake_that_defers_is_remembered_by_ticks() {
     let (p, t) = ids("t1");
     sup.spawn(oc_request(&env, "t1")).await.unwrap();
     let session = agent_session(&sup, &p, &t);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -2810,7 +2814,7 @@ async fn an_opened_terminal_wake_that_defers_is_remembered_by_ticks() {
     // Opening the terminal defers on the slow settle. No further
     // wake_now is called: ticks alone must wake the worker, which
     // only happens if the opening was remembered.
-    assert!(!sup.wake_now(&p, &t).await.unwrap());
+    assert!(!sup.wake_now(&p, &t, None).await.unwrap());
     eventually("woken by ticks alone", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_none()
@@ -2833,7 +2837,7 @@ async fn a_slow_restore_runs_once_to_completion_and_resumes() {
     let (p, t) = ids("t1");
     sup.spawn(oc_request(&env, "t1")).await.unwrap();
     let session = agent_session(&sup, &p, &t);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -2848,7 +2852,8 @@ async fn a_slow_restore_runs_once_to_completion_and_resumes() {
     // The job finishes in the background; a later wake uses its
     // result, the same session resumes, and the restore ran once.
     eventually("woken", async || {
-        sup.wake_now(&p, &t).await.unwrap() && sup.task(&p, &t).unwrap().1.parked_since().is_none()
+        sup.wake_now(&p, &t, None).await.unwrap()
+            && sup.task(&p, &t).unwrap().1.parked_since().is_none()
     })
     .await;
     assert_eq!(agent_session(&sup, &p, &t), session);
@@ -2881,8 +2886,8 @@ async fn a_message_to_a_finished_worker_waits_for_the_settle_and_arrives_once() 
     let old = agent_session(&sup, &p, &t);
     // Unpushed work keeps the worktree, so the finished task can
     // be started again.
-    sup.steer(&p, &t, "commit it").await.unwrap();
-    sup.steer(&p, &t, "none meant").await.unwrap();
+    sup.steer(&p, &t, "commit it", None).await.unwrap();
+    sup.steer(&p, &t, "none meant", None).await.unwrap();
     eventually("task done", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::Done
@@ -2913,7 +2918,11 @@ async fn a_message_to_a_finished_worker_waits_for_the_settle_and_arrives_once() 
     let handle = tokio::spawn({
         let p = p.clone();
         let t = t.clone();
-        async move { steer_task.steer(&p, &t, "fix the failing check").await }
+        async move {
+            steer_task
+                .steer(&p, &t, "fix the failing check", None)
+                .await
+        }
     });
     // Another task recovers while the person's restart waits.
     eventually("second task recovered", async || {
@@ -2959,7 +2968,7 @@ async fn a_restart_during_a_settle_wait_still_recovers_the_task() {
         let (p, t) = ids("t1");
         sup.spawn(oc_request(&env, "t1")).await.unwrap();
         let session = agent_session(&sup, &p, &t);
-        sup.steer(&p, &t, "ship it").await.unwrap();
+        sup.steer(&p, &t, "ship it", None).await.unwrap();
         eventually("parked", async || {
             sup.tick().await.unwrap();
             sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -2984,7 +2993,7 @@ async fn a_restart_during_a_settle_wait_still_recovers_the_task() {
     let (p, t) = ids("t1");
     sup2.recover().await.unwrap();
     eventually("recovered after restart", async || {
-        let _ = sup2.wake_now(&p, &t).await.unwrap();
+        let _ = sup2.wake_now(&p, &t, None).await.unwrap();
         sup2.task(&p, &t).unwrap().1.parked_since().is_none()
     })
     .await;
@@ -3022,7 +3031,7 @@ async fn a_host_cancel_slow_every_time_makes_one_host_call() {
     req.assignment.host = Some(quark_core::HostId::from("m1"));
     sup.spawn(req).await.unwrap();
     let session = agent_session(&sup, &p, &t);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -3031,7 +3040,9 @@ async fn a_host_cancel_slow_every_time_makes_one_host_call() {
     place
         .slow_every
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     // Several passes while the one host call runs: still one call.
     for _ in 0..3 {
         sup.tick().await.unwrap();
@@ -3047,7 +3058,7 @@ async fn a_host_cancel_slow_every_time_makes_one_host_call() {
         "the wake did not defer on the slow host cancel"
     );
     eventually("resumed after the host answers", async || {
-        let _ = sup.wake_now(&p, &t).await.unwrap();
+        let _ = sup.wake_now(&p, &t, None).await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_none()
     })
     .await;
@@ -3072,8 +3083,8 @@ async fn host_finished(
     req.assignment.host = Some(quark_core::HostId::from("m1"));
     sup.spawn(req).await.unwrap();
     let session = agent_session(sup, &p, &t);
-    sup.steer(&p, &t, "commit it").await.unwrap();
-    sup.steer(&p, &t, "none meant").await.unwrap();
+    sup.steer(&p, &t, "commit it", None).await.unwrap();
+    sup.steer(&p, &t, "none meant", None).await.unwrap();
     eventually("task done", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::Done
@@ -3123,7 +3134,7 @@ async fn a_stale_job_failure_does_not_lock_out_a_finished_task() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     // First message: the job fails. The message is taken back, so
     // it is not left queued to be delivered twice.
-    assert!(sup.steer(&p, &t, "first try").await.is_err());
+    assert!(sup.steer(&p, &t, "first try", None).await.is_err());
     assert!(
         sup.task(&p, &t)
             .unwrap()
@@ -3138,7 +3149,7 @@ async fn a_stale_job_failure_does_not_lock_out_a_finished_task() {
     place
         .fail_cancel
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    assert!(sup.steer(&p, &t, "second try").await.is_ok());
+    assert!(sup.steer(&p, &t, "second try", None).await.is_ok());
     assert_eq!(agent_session(&sup, &p, &t), session);
     let generation = sup.task(&p, &t).unwrap().1.current.unwrap().id;
     let received = |env: &Env| {
@@ -3205,7 +3216,7 @@ async fn a_failed_job_deferrs_passes_without_host_work() {
     let mut req = oc_request(&env, "t1");
     req.assignment.host = Some(quark_core::HostId::from("m1"));
     sup.spawn(req).await.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -3214,7 +3225,9 @@ async fn a_failed_job_deferrs_passes_without_host_work() {
     place
         .fail_cancel
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     // The wake's job fails; later passes defer inside its wait
     // without asking the host again or re-checking the session.
     eventually("job failed once", async || {
@@ -3286,7 +3299,7 @@ async fn cancelling_while_a_job_runs_still_settles_locally() {
     let (p, t) = ids("t1");
     sup.spawn(oc_request(&env, "t1")).await.unwrap();
     let session = agent_session(&sup, &p, &t);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -3295,7 +3308,9 @@ async fn cancelling_while_a_job_runs_still_settles_locally() {
     // Start the job; it cancels the settle at once, then runs its
     // 2 s restore, so no settle is active when the cancel arrives.
     // A waiting message makes the next pass attempt the wake.
-    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     eventually("restore running", async || {
         sup.tick().await.unwrap();
         calls.lock().unwrap().contains(&"restoring".to_string())
@@ -3349,7 +3364,7 @@ async fn cancelling_while_a_job_runs_still_settles_on_a_host() {
     req.assignment.host = Some(quark_core::HostId::from("m1"));
     sup.spawn(req).await.unwrap();
     let session = agent_session(&sup, &p, &t);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -3358,7 +3373,9 @@ async fn cancelling_while_a_job_runs_still_settles_on_a_host() {
     place
         .slow_every
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     // Wait until the job's host cancel has started, so the job
     // is running when the cancel arrives.
     eventually("host cancel started", async || {
@@ -3409,7 +3426,7 @@ async fn an_unused_clear_result_is_dropped_and_the_settle_queued() {
     req.assignment.host = Some(quark_core::HostId::from("m1"));
     sup.spawn(req).await.unwrap();
     let old = agent_session(&sup, &p, &t);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -3418,7 +3435,9 @@ async fn an_unused_clear_result_is_dropped_and_the_settle_queued() {
     place
         .slow_every
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     // The job becomes clear while nobody uses it: relaunch fresh
     // in the meantime, so no current generation holds the session.
     let before = host_calls
@@ -3480,7 +3499,7 @@ async fn a_failed_message_to_a_finished_task_still_settles_the_session() {
     place
         .fail_cancel
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(sup.steer(&p, &t, "please fix").await.is_err());
+    assert!(sup.steer(&p, &t, "please fix", None).await.is_err());
     // The failed job ended the hold without a launch using it:
     // the settle is queued again, so the session is settled.
     eventually("session settled after the failed message", async || {
@@ -3521,7 +3540,7 @@ async fn a_launch_failing_after_the_gate_still_settles_the_session() {
     req.assignment.host = Some(quark_core::HostId::from("m1"));
     sup.spawn(req).await.unwrap();
     let session = agent_session(&sup, &p, &t);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -3546,7 +3565,7 @@ async fn a_launch_failing_after_the_gate_still_settles_the_session() {
     place
         .fail_prepare
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(!sup.wake_now(&p, &t).await.unwrap());
+    assert!(!sup.wake_now(&p, &t, None).await.unwrap());
     eventually("session settled after the failed launch", async || {
         sup.tick().await.unwrap();
         host_calls
@@ -3589,7 +3608,7 @@ async fn a_second_failure_waits_longer_than_the_first() {
         let mut req = oc_request(&env, "t1");
         req.assignment.host = Some(quark_core::HostId::from("m1"));
         sup.spawn(req).await.unwrap();
-        sup.steer(&p, &t, "ship it").await.unwrap();
+        sup.steer(&p, &t, "ship it", None).await.unwrap();
         eventually("parked", async || {
             sup.tick().await.unwrap();
             sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -3598,7 +3617,9 @@ async fn a_second_failure_waits_longer_than_the_first() {
         place
             .fail_cancel
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        sup.steer(&p, &t, "fix the failing check").await.unwrap();
+        sup.steer(&p, &t, "fix the failing check", None)
+            .await
+            .unwrap();
         eventually("first failure", async || {
             sup.tick().await.unwrap();
             place.cancelled.lock().unwrap().len() == 1
@@ -3829,7 +3850,7 @@ async fn killed_in_review_worker(
         .unwrap()
         .current
         .unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
@@ -4166,7 +4187,7 @@ async fn a_cannot_tell_session_is_settled_only_after_the_hold() {
         .current
         .unwrap();
     let session = first.agent_session.clone().unwrap();
-    sup.steer(&p, &t, "resume now").await.unwrap();
+    sup.steer(&p, &t, "resume now", None).await.unwrap();
     eventually("the steer read", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t)
@@ -4344,7 +4365,7 @@ async fn an_in_review_unknown_exit_is_settled_after_the_hold() {
         .current
         .unwrap();
     let session = first.agent_session.clone().unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
@@ -4416,7 +4437,7 @@ async fn an_in_review_exit_decided_not_live_after_a_cannot_tell_hold_is_settled(
         .current
         .unwrap();
     let session = first.agent_session.clone().unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
@@ -4475,7 +4496,7 @@ async fn a_cancelled_unknown_hold_is_settled_after_the_hold() {
         .current
         .unwrap();
     let session = first.agent_session.clone().unwrap();
-    sup.steer(&p, &t, "resume now").await.unwrap();
+    sup.steer(&p, &t, "resume now", None).await.unwrap();
     eventually("the steer read", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t)
@@ -4545,7 +4566,7 @@ async fn a_proven_live_in_review_session_is_settled_only_when_the_mark_clears() 
         .current
         .unwrap();
     let session = first.agent_session.clone().unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
@@ -4630,7 +4651,7 @@ async fn a_proven_live_in_review_session_survives_a_restart() {
             .current
             .unwrap();
         let session = first.agent_session.clone().unwrap();
-        sup.steer(&p, &t, "ship it").await.unwrap();
+        sup.steer(&p, &t, "ship it", None).await.unwrap();
         eventually("review", async || {
             sup.tick().await.unwrap();
             sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
@@ -4719,7 +4740,7 @@ async fn a_relaunched_held_session_is_settled_on_the_old_session() {
         .current
         .unwrap();
     let old = first.agent_session.clone().unwrap();
-    sup.steer(&p, &t, "resume now").await.unwrap();
+    sup.steer(&p, &t, "resume now", None).await.unwrap();
     eventually("the steer read", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t)
@@ -4815,19 +4836,23 @@ async fn a_worker_lost_in_review_with_a_round_open_is_held_when_live_elsewhere()
             .unwrap()
             .current
             .unwrap();
-        sup.steer(&p, &t, "ship it").await.unwrap();
+        sup.steer(&p, &t, "ship it", None).await.unwrap();
         eventually("review", async || {
             sup.tick().await.unwrap();
             sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
         })
         .await;
-        sup.steer(&p, &t, "resume the review work").await.unwrap();
+        sup.steer(&p, &t, "resume the review work", None)
+            .await
+            .unwrap();
         eventually("a round open", async || {
             sup.tick().await.unwrap();
             sup.task(&p, &t).unwrap().1.round_open()
         })
         .await;
-        sup.steer(&p, &t, "fix the last comment").await.unwrap();
+        sup.steer(&p, &t, "fix the last comment", None)
+            .await
+            .unwrap();
         eventually("the unread steer", async || {
             sup.tick().await.unwrap();
             common::received(&env, "t1", &first.id)

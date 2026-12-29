@@ -569,6 +569,7 @@ mod tests {
             effort: None,
             agent_session: None,
             token_hash: None,
+            start_id: None,
         };
         let e = NewEvent::typed(
             HostId::from("local"),

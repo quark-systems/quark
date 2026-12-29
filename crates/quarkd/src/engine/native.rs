@@ -398,6 +398,7 @@ impl EngineAdapter for NativeEngine {
         ws: &WorkspaceRef,
         task: &str,
         text: &str,
+        start_id: Option<String>,
     ) -> Result<(), EngineError> {
         if let Some(d) = &self.dispatch {
             if let Some(e) = d.queued_refusal(ws, task).await? {
@@ -405,7 +406,7 @@ impl EngineAdapter for NativeEngine {
             }
         }
         self.supervisor
-            .steer(&project(ws), &task_id(task)?, text)
+            .steer(&project(ws), &task_id(task)?, text, start_id.as_deref())
             .await
             .map(drop)
             .map_err(engine_error)
@@ -416,6 +417,7 @@ impl EngineAdapter for NativeEngine {
         ws: &WorkspaceRef,
         task: &str,
         text: &str,
+        start_id: Option<String>,
     ) -> Result<(), EngineError> {
         if let Some(d) = &self.dispatch {
             if let Some(e) = d.queued_refusal(ws, task).await? {
@@ -423,7 +425,7 @@ impl EngineAdapter for NativeEngine {
             }
         }
         self.supervisor
-            .steer_now(&project(ws), &task_id(task)?, text)
+            .steer_now(&project(ws), &task_id(task)?, text, start_id.as_deref())
             .await
             .map(drop)
             .map_err(engine_error)
@@ -557,6 +559,7 @@ impl EngineAdapter for NativeEngine {
         hold_id: &str,
         answer: &str,
         _answered_by: &str,
+        start_id: Option<String>,
     ) -> Result<(), EngineError> {
         let (task, key) = hold_id
             .split_once(':')
@@ -573,7 +576,14 @@ impl EngineAdapter for NativeEngine {
             return self.verify.override_red_main(key).await;
         }
         self.supervisor
-            .answer(&project(ws), &task_id(task)?, key, answer, _answered_by)
+            .answer(
+                &project(ws),
+                &task_id(task)?,
+                key,
+                answer,
+                _answered_by,
+                start_id.as_deref(),
+            )
             .await
             .map(drop)
             .map_err(engine_error)
@@ -611,7 +621,7 @@ impl EngineAdapter for NativeEngine {
         }
         if matches!(
             action,
-            TaskControl::Relaunch { .. } | TaskControl::Interrupt | TaskControl::Wake
+            TaskControl::Relaunch { .. } | TaskControl::Interrupt | TaskControl::Wake { .. }
         ) {
             if let Some(d) = &self.dispatch {
                 if let Some(e) = d.queued_refusal(ws, task).await? {
@@ -622,13 +632,18 @@ impl EngineAdapter for NativeEngine {
         match action {
             TaskControl::Cancel => self.supervisor.cancel(&p, &t).await,
             TaskControl::Interrupt => self.supervisor.interrupt(&p, &t).await,
-            TaskControl::Wake => self.supervisor.wake_now(&p, &t).await.map(drop),
+            TaskControl::Wake { start_id } => self
+                .supervisor
+                .wake_now(&p, &t, start_id.as_deref())
+                .await
+                .map(drop),
             TaskControl::Relaunch {
                 harness,
                 model,
                 effort,
                 note,
                 account_env,
+                start_id,
             } => self
                 .supervisor
                 .relaunch(
@@ -641,6 +656,7 @@ impl EngineAdapter for NativeEngine {
                         note: note.clone(),
                         env: (!account_env.is_empty())
                             .then(|| account_env.iter().cloned().collect()),
+                        start_id: start_id.clone(),
                     },
                 )
                 .await

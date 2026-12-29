@@ -234,6 +234,7 @@ pub async fn conversation(
 pub async fn comment(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    person: Option<axum::Extension<crate::person::Person>>,
     Json(input): Json<PullRequestComment>,
 ) -> Result<StatusCode, ApiError> {
     if input.text.trim().is_empty() {
@@ -258,7 +259,19 @@ pub async fn comment(
     let owner = db(&state, move |s| s.pull_request_owner(&id)).await?;
     let (ws, task) = pr_center::owner_target(&owner).map_err(pr_error)?;
     let message = worker_message(&owner.pull_request.url, &input);
-    state.engine.send_message(&ws, &task, &message).await?;
+    let start_id = super::routes::note_generation_start(
+        &state,
+        &ws.project_id,
+        &task,
+        quark_systems::GenerationCause::Wake,
+        person,
+        true,
+    )
+    .await;
+    state
+        .engine
+        .send_message(&ws, &task, &message, start_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -212,8 +212,9 @@ impl EngineAdapter for Watched {
         ws: &WorkspaceRef,
         task_id: &str,
         text: &str,
+        start_id: Option<String>,
     ) -> Result<(), EngineError> {
-        self.inner.send_message(ws, task_id, text).await
+        self.inner.send_message(ws, task_id, text, start_id).await
     }
     async fn answer(
         &self,
@@ -221,8 +222,11 @@ impl EngineAdapter for Watched {
         hold_id: &str,
         answer: &str,
         answered_by: &str,
+        start_id: Option<String>,
     ) -> Result<(), EngineError> {
-        self.inner.answer(ws, hold_id, answer, answered_by).await
+        self.inner
+            .answer(ws, hold_id, answer, answered_by, start_id)
+            .await
     }
     async fn control(
         &self,

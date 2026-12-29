@@ -18,7 +18,7 @@ use quark_systems::{Accountable, AccountableSource, PersonSnapshot, StartedBy, S
 use rusqlite::{params, OptionalExtension, Row};
 use sha2::Sha256;
 
-use super::{now_rfc3339, Result, Store};
+use super::{new_id, now_rfc3339, Result, Store};
 use crate::person::Person;
 
 /// A person as stored for a start: issuer, subject, sanitized name
@@ -395,6 +395,31 @@ impl Store {
         Ok(Some(self.declared_person(&instance_id)?))
     }
 
+    /// The declared person, read on an open transaction: the
+    /// same person [`Self::local_person`] returns, without
+    /// taking the connection again.
+    pub(crate) fn local_person_tx(&self, tx: &rusqlite::Transaction) -> Result<Option<Person>> {
+        let Some((_, declared)) = self
+            .local_calls_are_declared
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+        else {
+            return Ok(None);
+        };
+        if !declared {
+            return Ok(None);
+        }
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT issuer, subject FROM declared_person WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(issuer, subject)| Person::declared(issuer, subject)))
+    }
+
     /// Records what started a Project and who was accountable, once,
     /// at creation. Later owner changes do not rewrite it.
     pub fn set_project_attribution(
@@ -557,6 +582,107 @@ impl Store {
         })
     }
 
+    /// The Project's recorded accountable person, in the shape
+    /// it was recorded, or `None` when there is none.
+    #[allow(clippy::type_complexity)]
+    pub fn project_accountable(&self, project_id: &str) -> Result<Option<PriorAccountable>> {
+        self.read(|c| {
+            let row: Option<(
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            )> = c
+                .query_row(
+                    "SELECT accountable_source, accountable_issuer, accountable_subject, \
+                     accountable_name, accountable_proof FROM projects WHERE id = ?1",
+                    [project_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((source, issuer, subject, name, proof)) = row else {
+                return Ok(None);
+            };
+            let (Some(issuer), Some(subject), Some(proof)) = (issuer, subject, proof) else {
+                return Ok(None);
+            };
+            let Some(parsed) = crate::person::Proof::parse(&proof) else {
+                return Ok(None);
+            };
+            let person = Person {
+                issuer,
+                subject,
+                name,
+                email: None,
+                proof: parsed,
+            };
+            match source
+                .as_deref()
+                .and_then(quark_systems::AccountableSource::parse)
+            {
+                Some(quark_systems::AccountableSource::Asked) => {
+                    Ok(Some(PriorAccountable::Asked(person)))
+                }
+                Some(quark_systems::AccountableSource::Declared) => {
+                    Ok(Some(PriorAccountable::Declared(person)))
+                }
+                Some(quark_systems::AccountableSource::Owner) => {
+                    Ok(Some(PriorAccountable::Owner(super::owners::ProjectOwner {
+                        user_id: person.subject.clone(),
+                        name: person.name.clone().unwrap_or_default(),
+                        email: String::new(),
+                        github: String::new(),
+                        issuer: person.issuer.clone(),
+                        proof: person.proof.as_str().into(),
+                        contact_email: String::new(),
+                        runs_work: false,
+                    })))
+                }
+                _ => Ok(None),
+            }
+        })
+    }
+
+    /// Records a coordinator start by a person (switch or
+    /// restart), returning its id. Accountable is the owner,
+    /// then the Project's recorded person, then the person who
+    /// asked, then the declared person, else not known.
+    pub fn record_coordinator_start_by_person(
+        &self,
+        project_id: &str,
+        cause: quark_systems::GenerationCause,
+        person: Option<&Person>,
+        declared_fallback: bool,
+    ) -> Result<String> {
+        let local = if person.is_none() && declared_fallback {
+            self.local_person()?
+        } else {
+            None
+        };
+        let owner = self.project_owner(project_id)?;
+        let recorded = self.project_accountable(project_id)?;
+        let starter = match person.or(local.as_ref()) {
+            Some(p) => StarterInput::Person(p),
+            None => StarterInput::Unknown,
+        };
+        let accountable = if let Some(owner) = &owner {
+            AccountableInput::Owner(owner)
+        } else {
+            match &recorded {
+                Some(PriorAccountable::Asked(p)) => AccountableInput::Asked(p),
+                Some(PriorAccountable::Owner(o)) => AccountableInput::Owner(o),
+                Some(PriorAccountable::Declared(p)) => AccountableInput::Declared(p),
+                None if person.is_some() => AccountableInput::Asked(person.unwrap()),
+                None => match local.as_ref() {
+                    Some(d) => AccountableInput::Declared(d),
+                    None => AccountableInput::NotKnown,
+                },
+            }
+        };
+        self.record_generation_start(project_id, project_id, cause, starter, &accountable, None)
+    }
+
     /// Records what started a task, once. The engine's task id is the
     /// key. A start is held in `pending_task_attribution` only when
     /// there is no task row yet; an existing row that already has
@@ -604,6 +730,30 @@ impl Store {
                 rusqlite::params_from_iter(params),
             )?;
             if updated > 0 {
+                // A launch held before this start landed now
+                // resolves from the task row.
+                let task_id: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM tasks WHERE project_id = ?1 AND engine_id = ?2",
+                        [project_id, engine_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(task_id) = task_id {
+                    let fallback = attribution_cols_from_input(
+                        tx,
+                        &StarterInput::Unknown,
+                        accountable,
+                        None,
+                    )?;
+                    Store::flush_pending_agent_generations(
+                        tx,
+                        project_id,
+                        &task_id,
+                        engine_id,
+                        Some(&fallback),
+                    )?;
+                }
                 return Ok(());
             }
             // No row took the update: either there is no task row
@@ -717,6 +867,933 @@ pub fn started_by_quark(cause: &str) -> StartedBy {
         kind: StarterKind::Quark,
         r#ref: Some(cause.to_owned()),
         person: None,
+    }
+}
+
+/// The 14 attribution columns, in `START_COLUMNS` order.
+type AttributionCols = [Option<String>; 14];
+
+/// The accountable columns only: indices 7..13 (source, issuer,
+/// subject, name, proof, id). Index 13 is
+/// `provenance_device_id` and is decided separately, never
+/// copied with the accountable person.
+const ACCOUNTABLE_RANGE: std::ops::Range<usize> = 7..13;
+
+fn attribution_cols(r: &Row) -> rusqlite::Result<AttributionCols> {
+    attribution_cols_at(r, 0)
+}
+
+fn attribution_cols_at(r: &Row, offset: usize) -> rusqlite::Result<AttributionCols> {
+    let mut cols: AttributionCols = std::array::from_fn(|_| None);
+    for (i, slot) in cols.iter_mut().enumerate() {
+        *slot = r.get(offset + i)?;
+    }
+    Ok(cols)
+}
+
+pub(crate) fn attribution_cols_from_input(
+    tx: &rusqlite::Transaction,
+    starter: &StarterInput,
+    accountable: &AccountableInput,
+    device: Option<&str>,
+) -> Result<AttributionCols> {
+    let starter_id = match starter.person() {
+        Some(p) => Some(Store::person_id(tx, &p.issuer, &p.subject)?),
+        None => None,
+    };
+    let accountable_id = match accountable.person() {
+        Some(p) => Some(Store::person_id(tx, &p.issuer, &p.subject)?),
+        None => None,
+    };
+    let values = attribution_values(
+        starter,
+        starter_id.as_deref(),
+        accountable,
+        accountable_id.as_deref(),
+        device,
+    );
+    let mut cols: AttributionCols = std::array::from_fn(|_| None);
+    for (slot, v) in cols.iter_mut().zip(values) {
+        *slot = match v {
+            rusqlite::types::Value::Text(s) => Some(s),
+            _ => None,
+        };
+    }
+    Ok(cols)
+}
+
+fn cols_have_person(cols: &AttributionCols) -> bool {
+    // issuer and subject of the accountable person sit at 8 and 9.
+    cols[8].is_some() && cols[9].is_some()
+}
+
+fn cols_with_starter(cols: &AttributionCols, starter: &StarterInput) -> AttributionCols {
+    let mut out = cols.clone();
+    out[0] = Some(starter.kind().as_str().into());
+    out[1] = starter.r#ref();
+    out[2..7].fill(None);
+    out
+}
+
+/// Who recorded a generation start by actor, not by person.
+pub enum GenerationActor<'a> {
+    Coordinator,
+    Quark(&'a str),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hold_pending_generation(
+    tx: &rusqlite::Transaction,
+    project_id: &str,
+    engine_id: &str,
+    generation: &str,
+    cause: quark_systems::GenerationCause,
+    held: Option<&AttributionCols>,
+    started_at: &str,
+    catchup: bool,
+    harness: Option<&str>,
+    model: Option<&str>,
+) -> Result<()> {
+    let cols = held
+        .cloned()
+        .unwrap_or_else(|| std::array::from_fn(|_| None));
+    let mut params: Vec<rusqlite::types::Value> = cols
+        .iter()
+        .map(|c| match c {
+            Some(s) => rusqlite::types::Value::Text(s.clone()),
+            None => rusqlite::types::Value::Null,
+        })
+        .collect();
+    params.push(rusqlite::types::Value::Text(new_id("gen")));
+    params.push(rusqlite::types::Value::Text(project_id.into()));
+    params.push(rusqlite::types::Value::Text(engine_id.into()));
+    params.push(rusqlite::types::Value::Text(generation.into()));
+    params.push(rusqlite::types::Value::Text(cause.as_str().into()));
+    params.push(match harness {
+        Some(h) => rusqlite::types::Value::Text(h.into()),
+        None => rusqlite::types::Value::Null,
+    });
+    params.push(match model {
+        Some(m) => rusqlite::types::Value::Text(m.into()),
+        None => rusqlite::types::Value::Null,
+    });
+    params.push(rusqlite::types::Value::Integer(if catchup { 1 } else { 0 }));
+    params.push(rusqlite::types::Value::Text(started_at.into()));
+    tx.execute(
+        "INSERT INTO pending_agent_generations \
+         (started_by_kind, started_by_ref, started_by_issuer, started_by_subject, \
+          started_by_name, started_by_proof, started_by_id, accountable_source, \
+          accountable_issuer, accountable_subject, accountable_name, accountable_proof, \
+          accountable_id, provenance_device_id, id, project_id, engine_id, \
+          generation, cause, harness, model, catchup, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
+                 ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+        rusqlite::params_from_iter(params),
+    )?;
+    Ok(())
+}
+
+/// The accountable input for a start: a prior task start's
+/// accountable in the shape it was recorded, else the Project's
+/// owner as they are now, else the declared person, else not
+/// known.
+pub fn accountable_for_prior<'a>(
+    prior: Option<&'a PriorAccountable>,
+    owner: Option<&'a super::owners::ProjectOwner>,
+    local: Option<&'a Person>,
+) -> AccountableInput<'a> {
+    match prior {
+        Some(PriorAccountable::Asked(p)) => AccountableInput::Asked(p),
+        Some(PriorAccountable::Owner(o)) => AccountableInput::Owner(o),
+        Some(PriorAccountable::Declared(p)) => AccountableInput::Declared(p),
+        None => accountable_for(None, owner, local),
+    }
+}
+
+/// Resolves a generation's attribution columns from a held start
+/// (by launch id), the task row and a fallback accountable.
+/// A held start wins; a `Spawn` copies the task row; a `Recover`
+/// is Quark's; anything else is not known, never a guess.
+fn resolve_generation_cols(
+    task_cols: &AttributionCols,
+    held: Option<&AttributionCols>,
+    cause: quark_systems::GenerationCause,
+    fallback: Option<&AttributionCols>,
+) -> AttributionCols {
+    let mut cols = if let Some(held) = held {
+        held.clone()
+    } else if cause == quark_systems::GenerationCause::Spawn {
+        task_cols.clone()
+    } else if cause == quark_systems::GenerationCause::Recover {
+        cols_with_starter(task_cols, &StarterInput::Quark("recover"))
+    } else {
+        cols_with_starter(task_cols, &StarterInput::Unknown)
+    };
+    if !cols_have_person(&cols) {
+        if cols[8].is_none() && task_cols[8].is_some() {
+            for (dst, src) in cols[7..14].iter_mut().zip(&task_cols[7..14]) {
+                *dst = src.clone();
+            }
+        }
+        if !cols_have_person(&cols) {
+            if let Some(fb) = fallback {
+                for (dst, src) in cols[7..14].iter_mut().zip(&fb[7..14]) {
+                    *dst = src.clone();
+                }
+            }
+        }
+    }
+    // A device id belongs only to the start that named it: a
+    // held start's own, or the task's for a Spawn (the task
+    // start is this generation's start). Any other starter
+    // leaves it empty.
+    cols[13] = match held {
+        Some(h) => h[13].clone(),
+        None if cause == quark_systems::GenerationCause::Spawn => task_cols[13].clone(),
+        None => None,
+    };
+    cols
+}
+
+fn kind_from_task_cols(task_cols: &AttributionCols) -> quark_systems::AgentKind {
+    match task_cols[1].as_deref() {
+        Some("review") => quark_systems::AgentKind::Reviewer,
+        Some("verification") => quark_systems::AgentKind::Verifier,
+        _ => quark_systems::AgentKind::Worker,
+    }
+}
+
+impl Store {
+    #[allow(clippy::too_many_arguments)]
+    fn insert_agent_generation(
+        tx: &rusqlite::Transaction,
+        project_id: &str,
+        task_id: Option<&str>,
+        kind: quark_systems::AgentKind,
+        generation: &str,
+        cause: quark_systems::GenerationCause,
+        cols: &AttributionCols,
+        started_at: &str,
+        harness: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<()> {
+        let mut params: Vec<rusqlite::types::Value> = cols
+            .iter()
+            .map(|c| match c {
+                Some(s) => rusqlite::types::Value::Text(s.clone()),
+                None => rusqlite::types::Value::Null,
+            })
+            .collect();
+        let id = new_id("gen");
+        params.push(rusqlite::types::Value::Text(id.clone()));
+        params.push(rusqlite::types::Value::Text(project_id.into()));
+        params.push(match task_id {
+            Some(t) => rusqlite::types::Value::Text(t.into()),
+            None => rusqlite::types::Value::Null,
+        });
+        params.push(rusqlite::types::Value::Text(kind.as_str().into()));
+        params.push(rusqlite::types::Value::Text(generation.into()));
+        params.push(rusqlite::types::Value::Text(cause.as_str().into()));
+        params.push(rusqlite::types::Value::Text(started_at.into()));
+        params.push(match harness {
+            Some(h) => rusqlite::types::Value::Text(h.into()),
+            None => rusqlite::types::Value::Null,
+        });
+        params.push(match model {
+            Some(m) => rusqlite::types::Value::Text(m.into()),
+            None => rusqlite::types::Value::Null,
+        });
+        tx.execute(
+            "INSERT INTO agent_generations \
+             (started_by_kind, started_by_ref, started_by_issuer, started_by_subject, \
+              started_by_name, started_by_proof, started_by_id, accountable_source, \
+              accountable_issuer, accountable_subject, accountable_name, accountable_proof, \
+              accountable_id, provenance_device_id, id, project_id, task_id, kind, \
+              generation, cause, started_at, harness, model) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
+                     ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23) \
+             ON CONFLICT (project_id, task_id, generation) WHERE task_id IS NOT NULL DO NOTHING",
+            rusqlite::params_from_iter(params),
+        )?;
+        Ok(())
+    }
+
+    /// Records a start under an opaque random id, to be carried
+    /// by the launch that follows it. Returns the id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_generation_start(
+        &self,
+        project_id: &str,
+        engine_id: &str,
+        cause: quark_systems::GenerationCause,
+        starter: StarterInput,
+        accountable: &AccountableInput,
+        device: Option<&str>,
+    ) -> Result<String> {
+        let id = new_id("start");
+        let id2 = id.clone();
+        self.write(|tx, _events| {
+            let cols = attribution_cols_from_input(tx, &starter, accountable, device)?;
+            let mut params: Vec<rusqlite::types::Value> = cols
+                .iter()
+                .map(|c| match c {
+                    Some(s) => rusqlite::types::Value::Text(s.clone()),
+                    None => rusqlite::types::Value::Null,
+                })
+                .collect();
+            params.push(rusqlite::types::Value::Text(id2));
+            params.push(rusqlite::types::Value::Text(project_id.into()));
+            params.push(rusqlite::types::Value::Text(engine_id.into()));
+            params.push(rusqlite::types::Value::Text(cause.as_str().into()));
+            params.push(rusqlite::types::Value::Text(now_rfc3339()));
+            tx.execute(
+                "INSERT INTO generation_starts \
+                 (started_by_kind, started_by_ref, started_by_issuer, started_by_subject, \
+                  started_by_name, started_by_proof, started_by_id, accountable_source, \
+                  accountable_issuer, accountable_subject, accountable_name, accountable_proof, \
+                  accountable_id, provenance_device_id, id, project_id, engine_id, \
+                  cause, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
+                         ?15, ?16, ?17, ?18, ?19)",
+                rusqlite::params_from_iter(params),
+            )?;
+            Ok(())
+        })?;
+        Ok(id)
+    }
+
+    /// Records a start for a launch about to happen and returns
+    /// its id. The starter is the given person, else this Quark's
+    /// declared person, else not known; accountable is the
+    /// task's recorded accountable, else the owner now, else the
+    /// declared person, else not known.
+    pub fn record_generation_start_by_person(
+        &self,
+        project_id: &str,
+        engine_id: &str,
+        cause: quark_systems::GenerationCause,
+        person: Option<&Person>,
+        declared_fallback: bool,
+    ) -> Result<String> {
+        let local = if person.is_none() && declared_fallback {
+            self.local_person()?
+        } else {
+            None
+        };
+        let owner = self.project_owner(project_id)?;
+        let prior = self.task_accountable(project_id, engine_id)?;
+        let starter = match person.or(local.as_ref()) {
+            Some(p) => StarterInput::Person(p),
+            None => StarterInput::Unknown,
+        };
+        // Task's own copy first, then the person who asked,
+        // then the owner, then the declared person.
+        let accountable = match prior.as_ref() {
+            Some(prior) => match prior {
+                PriorAccountable::Asked(p) => AccountableInput::Asked(p),
+                PriorAccountable::Owner(o) => AccountableInput::Owner(o),
+                PriorAccountable::Declared(p) => AccountableInput::Declared(p),
+            },
+            None => accountable_for(person, owner.as_ref(), local.as_ref()),
+        };
+        self.record_generation_start(project_id, engine_id, cause, starter, &accountable, None)
+    }
+
+    /// Records a start by the coordinator, or by Quark itself
+    /// (a short ref for Quark), and returns its id.
+    pub fn record_generation_start_by_actor(
+        &self,
+        project_id: &str,
+        engine_id: &str,
+        cause: quark_systems::GenerationCause,
+        actor: GenerationActor,
+    ) -> Result<String> {
+        let owner = self.project_owner(project_id)?;
+        let local = self.local_person()?;
+        let prior = self.task_accountable(project_id, engine_id)?;
+        let accountable = accountable_for_prior(prior.as_ref(), owner.as_ref(), local.as_ref());
+        let starter = match actor {
+            GenerationActor::Coordinator => StarterInput::Coordinator,
+            GenerationActor::Quark(r#ref) => StarterInput::Quark(r#ref),
+        };
+        self.record_generation_start(project_id, engine_id, cause, starter, &accountable, None)
+    }
+
+    /// Takes a recorded start by its id, deleting it. `None` when
+    /// there is no such start (never recorded, or already taken).
+    fn take_generation_start(
+        tx: &rusqlite::Transaction,
+        id: &str,
+        project_id: &str,
+        engine_id: &str,
+    ) -> Result<Option<AttributionCols>> {
+        let row: Option<AttributionCols> = tx
+            .query_row(
+                &format!(
+                    "SELECT {START_COLUMNS} FROM generation_starts \
+                     WHERE id = ?1 AND project_id = ?2 AND engine_id = ?3"
+                ),
+                [id, project_id, engine_id],
+                attribution_cols,
+            )
+            .optional()?;
+        if row.is_some() {
+            tx.execute(
+                "DELETE FROM generation_starts \
+                 WHERE id = ?1 AND project_id = ?2 AND engine_id = ?3",
+                [id, project_id, engine_id],
+            )?;
+        }
+        Ok(row)
+    }
+
+    /// Records one worker (or reviewer / verifier) generation from
+    /// the supervisor's `Launched` event. The starter is the start
+    /// recorded under the launch's id when one was carried; else
+    /// the task's own `started_by` for a `Spawn`, Quark for a
+    /// `Recover`, and not known otherwise. A launch whose task row
+    /// or recorded start has not landed yet is held and flushed
+    /// when it arrives.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_worker_generation(
+        &self,
+        project_id: &str,
+        engine_id: &str,
+        generation: &str,
+        cause: quark_systems::GenerationCause,
+        start_id: Option<&str>,
+        started_at: &str,
+        harness: Option<&str>,
+        model: Option<&str>,
+        catchup: bool,
+    ) -> Result<()> {
+        let owner = self.project_owner(project_id)?;
+        let local = self.local_person()?;
+        self.write(|tx, _events| {
+            let fallback_input = accountable_for(None, owner.as_ref(), local.as_ref());
+            let fallback = attribution_cols_from_input(
+                tx,
+                &StarterInput::Unknown,
+                &fallback_input,
+                None,
+            )?;
+            let held = match start_id {
+                Some(id) => Self::take_generation_start(tx, id, project_id, engine_id)?,
+                None => None,
+            };
+            let task_row: Option<(String, AttributionCols)> = tx
+                .query_row(
+                    &format!(
+                        "SELECT id, {START_COLUMNS} FROM tasks WHERE project_id = ?1 AND engine_id = ?2"
+                    ),
+                    [project_id, engine_id],
+                    |r| Ok((r.get(0)?, attribution_cols_at(r, 1)?)),
+                )
+                .optional()?;
+            let Some((task_id, task_cols)) = task_row else {
+                return hold_pending_generation(
+                    tx,
+                    project_id,
+                    engine_id,
+                    generation,
+                    cause,
+                    held.as_ref(),
+                    started_at,
+                    catchup,
+                    harness,
+                    model,
+                );
+            };
+            if cause == quark_systems::GenerationCause::Spawn && task_cols[0].is_none() {
+                return hold_pending_generation(
+                    tx,
+                    project_id,
+                    engine_id,
+                    generation,
+                    cause,
+                    held.as_ref(),
+                    started_at,
+                    catchup,
+                    harness,
+                    model,
+                );
+            }
+            let kind = kind_from_task_cols(&task_cols);
+            // A catch-up launch fills nothing from today: the
+            // held start and the task's own copy still count.
+            let cols = resolve_generation_cols(
+                &task_cols,
+                held.as_ref(),
+                cause,
+                if catchup { None } else { Some(&fallback) },
+            );
+            Self::insert_agent_generation(
+                tx,
+                project_id,
+                Some(&task_id),
+                kind,
+                generation,
+                cause,
+                &cols,
+                started_at,
+                harness,
+                model,
+            )
+        })
+    }
+
+    /// Records a coordinator generation. The starter is the start
+    /// recorded under the launch's id when one was carried; else,
+    /// for a first start, the Project's recorded starter; else
+    /// Quark. Accountable is the Project's owner at the launch,
+    /// else the Project's recorded accountable person, else the
+    /// person who asked (from a start carried by the launch),
+    /// else the declared person, else not known.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_coordinator_generation(
+        &self,
+        project_id: &str,
+        cause: quark_systems::GenerationCause,
+        start_id: Option<&str>,
+        first_start: bool,
+        quark_starter: bool,
+        harness: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<()> {
+        let owner = self.project_owner(project_id)?;
+        let local = self.local_person()?;
+        self.write(|tx, _events| {
+            let held = match start_id {
+                Some(id) => Self::take_generation_start(tx, id, project_id, project_id)?,
+                None => None,
+            };
+            let had_held = held.is_some();
+            let project_cols: Option<AttributionCols> = tx
+                .query_row(
+                    &format!("SELECT {START_COLUMNS} FROM projects WHERE id = ?1"),
+                    [project_id],
+                    attribution_cols,
+                )
+                .optional()?;
+            let mut cols = held.unwrap_or_else(|| {
+                let mut c = project_cols
+                    .clone()
+                    .unwrap_or_else(|| std::array::from_fn(|_| None));
+                if first_start && c[0].is_some() {
+                    // Keep the Project's recorded starter.
+                } else if first_start {
+                    c[0] = Some("unknown".into());
+                } else if quark_starter {
+                    c = cols_with_starter(&c, &StarterInput::Quark(cause.as_str()));
+                } else {
+                    c = cols_with_starter(&c, &StarterInput::Unknown);
+                }
+                c
+            });
+            // The device id is decided here only: a held
+            // start's own (already in `cols`), the Project's
+            // for a first start keeping its recorded starter,
+            // otherwise empty. The accountable copies below
+            // use ACCOUNTABLE_RANGE and never touch it.
+            if !had_held && !(first_start && project_cols.as_ref().is_some_and(|c| c[0].is_some()))
+            {
+                cols[13] = None;
+            }
+            // Accountable: owner now, else the Project's recorded
+            // accountable person, else declared, else not known.
+            let accountable = if owner.is_some() {
+                accountable_for(None, owner.as_ref(), local.as_ref())
+            } else if let Some(pc) = &project_cols {
+                if pc[8].is_some() && pc[9].is_some() {
+                    for (dst, src) in cols[ACCOUNTABLE_RANGE]
+                        .iter_mut()
+                        .zip(&pc[ACCOUNTABLE_RANGE])
+                    {
+                        *dst = src.clone();
+                    }
+                    return Self::insert_agent_generation(
+                        tx,
+                        project_id,
+                        None,
+                        quark_systems::AgentKind::Coordinator,
+                        &new_id("gen"),
+                        cause,
+                        &cols,
+                        &now_rfc3339(),
+                        harness,
+                        model,
+                    );
+                }
+                accountable_for(None, None, local.as_ref())
+            } else {
+                accountable_for(None, None, local.as_ref())
+            };
+            if !had_held
+                && (owner.is_some() || project_cols.as_ref().is_none_or(|pc| pc[8].is_none()))
+            {
+                let fb =
+                    attribution_cols_from_input(tx, &StarterInput::Unknown, &accountable, None)?;
+                for (dst, src) in cols[ACCOUNTABLE_RANGE]
+                    .iter_mut()
+                    .zip(&fb[ACCOUNTABLE_RANGE])
+                {
+                    *dst = src.clone();
+                }
+            }
+            Self::insert_agent_generation(
+                tx,
+                project_id,
+                None,
+                quark_systems::AgentKind::Coordinator,
+                &new_id("gen"),
+                cause,
+                &cols,
+                &now_rfc3339(),
+                harness,
+                model,
+            )
+        })
+    }
+
+    /// Flushes launches held for a task whose row just landed, or
+    /// whose start was just recorded, inside its transaction.
+    /// Resolution is the direct path's: a held start wins, a
+    /// `Spawn` takes the task row, a `Recover` is Quark's, else
+    /// not known; accountable takes the held start's person, else
+    /// the task row's, else the fallback.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn flush_pending_agent_generations(
+        tx: &rusqlite::Transaction,
+        project_id: &str,
+        task_id: &str,
+        engine_id: &str,
+        fallback: Option<&AttributionCols>,
+    ) -> Result<()> {
+        let task_cols: Option<AttributionCols> = tx
+            .query_row(
+                &format!("SELECT {START_COLUMNS} FROM tasks WHERE id = ?1"),
+                [task_id],
+                attribution_cols,
+            )
+            .optional()?;
+        // id, generation, cause, START_COLUMNS (3..17), started_at,
+        // harness, model, catchup
+        let pending: Vec<(
+            String,
+            String,
+            String,
+            AttributionCols,
+            String,
+            Option<String>,
+            Option<String>,
+            bool,
+        )> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id, generation, cause, {START_COLUMNS}, created_at, harness, model, catchup FROM pending_agent_generations \
+                 WHERE project_id = ?1 AND engine_id = ?2"
+            ))?;
+            let rows = stmt.query_map([project_id, engine_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    attribution_cols_at(r, 3)?,
+                    r.get::<_, String>(17)?,
+                    r.get::<_, Option<String>>(18)?,
+                    r.get::<_, Option<String>>(19)?,
+                    r.get::<_, i64>(20)? != 0,
+                ))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(super::StoreError::from)?
+        };
+        let mut flushed = Vec::new();
+        for (id, generation, cause_s, held_cols, started_at, harness, model, catchup) in pending {
+            let cause = quark_systems::GenerationCause::parse(&cause_s)
+                .unwrap_or(quark_systems::GenerationCause::Unknown);
+            // A Spawn whose task has no recorded start yet stays
+            // held: `record_task_start` flushes it, and the
+            // cleaning takes the rest. Writing it now would name
+            // nobody and lose the start that arrives a moment
+            // later.
+            if cause == quark_systems::GenerationCause::Spawn
+                && held_cols[0].is_none()
+                && task_cols.as_ref().is_some_and(|c| c[0].is_none())
+            {
+                continue;
+            }
+            let held = if held_cols[0].is_some() {
+                Some(&held_cols)
+            } else {
+                None
+            };
+            let cols = match &task_cols {
+                Some(task_cols) => resolve_generation_cols(
+                    task_cols,
+                    held,
+                    cause,
+                    if catchup { None } else { fallback },
+                ),
+                None => held_cols,
+            };
+            let kind = task_cols
+                .as_ref()
+                .map(kind_from_task_cols)
+                .unwrap_or_default();
+            Self::insert_agent_generation(
+                tx,
+                project_id,
+                Some(task_id),
+                kind,
+                &generation,
+                cause,
+                &cols,
+                &started_at,
+                harness.as_deref(),
+                model.as_deref(),
+            )?;
+            flushed.push(id);
+        }
+        for id in flushed {
+            tx.execute("DELETE FROM pending_agent_generations WHERE id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
+    /// Cleans up stale starts: held launches older than a day
+    /// are resolved from their task row when one exists (the
+    /// direct path's resolution), and dropped when it does not.
+    /// Recorded starts older than 30 days are deleted: a
+    /// message waiting for a stopped worker can survive that
+    /// long, a start from a launch that already happened
+    /// cannot be used by a later one.
+    #[allow(clippy::type_complexity)]
+    pub fn expire_pending_agent_generations(&self) -> Result<()> {
+        let cutoff = (time::OffsetDateTime::now_utc() - time::Duration::days(1))
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|e| super::StoreError::Invalid(format!("formatting a cutoff: {e}")))?;
+        // id, project_id, engine_id, generation, cause, START_COLUMNS,
+        // created_at, harness, model, catchup
+        let stale: Vec<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            AttributionCols,
+            String,
+            Option<String>,
+            Option<String>,
+            bool,
+        )> = self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT id, project_id, engine_id, generation, cause, {START_COLUMNS}, created_at, harness, model, catchup FROM pending_agent_generations WHERE created_at < ?1"
+            ))?;
+            let rows = stmt.query_map([cutoff], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    attribution_cols_at(r, 5)?,
+                    r.get::<_, String>(19)?,
+                    r.get::<_, Option<String>>(20)?,
+                    r.get::<_, Option<String>>(21)?,
+                    r.get::<_, i64>(22)? != 0,
+                ))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(super::StoreError::from)
+        })?;
+        let mut fallback_inputs: std::collections::HashMap<
+            String,
+            (Option<super::owners::ProjectOwner>, Option<Person>),
+        > = std::collections::HashMap::new();
+        for (_, project_id, _, _, _, _, _, _, _, _) in &stale {
+            if fallback_inputs.contains_key(project_id) {
+                continue;
+            }
+            fallback_inputs.insert(
+                project_id.clone(),
+                (self.project_owner(project_id)?, self.local_person()?),
+            );
+        }
+        self.write(|tx, _events| {
+            let mut fallbacks: std::collections::HashMap<String, AttributionCols> =
+                std::collections::HashMap::new();
+            for (project_id, (owner, local)) in &fallback_inputs {
+                let input = accountable_for(None, owner.as_ref(), local.as_ref());
+                fallbacks.insert(
+                    project_id.clone(),
+                    attribution_cols_from_input(tx, &StarterInput::Unknown, &input, None)?,
+                );
+            }
+            for (
+                id,
+                project_id,
+                engine_id,
+                generation,
+                cause_s,
+                held_cols,
+                created_at,
+                harness,
+                model,
+                catchup,
+            ) in stale
+            {
+                let task_row: Option<(String, AttributionCols)> = tx
+                    .query_row(
+                        &format!("SELECT id, {START_COLUMNS} FROM tasks WHERE project_id = ?1 AND engine_id = ?2"),
+                        [&project_id, &engine_id],
+                        |r| Ok((r.get(0)?, attribution_cols_at(r, 1)?)),
+                    )
+                    .optional()?;
+                if let Some((task_id, task_cols)) = task_row {
+                    let cause = quark_systems::GenerationCause::parse(&cause_s)
+                        .unwrap_or(quark_systems::GenerationCause::Unknown);
+                    let held = if held_cols[0].is_some() {
+                        Some(&held_cols)
+                    } else {
+                        None
+                    };
+                    let fallback = if catchup {
+                        None
+                    } else {
+                        fallbacks.get(&project_id)
+                    };
+                    let cols = resolve_generation_cols(&task_cols, held, cause, fallback);
+                    Self::insert_agent_generation(
+                        tx,
+                        &project_id,
+                        Some(&task_id),
+                        kind_from_task_cols(&task_cols),
+                        &generation,
+                        cause,
+                        &cols,
+                        &created_at,
+                        harness.as_deref(),
+                        model.as_deref(),
+                    )?;
+                }
+                tx.execute(
+                    "DELETE FROM pending_agent_generations WHERE id = ?1",
+                    [id],
+                )?;
+            }
+            let old = (time::OffsetDateTime::now_utc() - time::Duration::days(30))
+                .format(&time::format_description::well_known::Rfc3339)
+                .map_err(|e| super::StoreError::Invalid(format!("formatting a cutoff: {e}")))?;
+            tx.execute("DELETE FROM generation_starts WHERE created_at < ?1", [old])?;
+            Ok(())
+        })
+    }
+
+    /// Agent generations for a Project, newest first. `before` is
+    /// the id of the oldest generation of the previous page;
+    /// paging by rowid does not skip or repeat when a new one
+    /// arrives between pages.
+    pub fn list_agent_generations(
+        &self,
+        project_id: &str,
+        limit: usize,
+        before: Option<&str>,
+        task_id: Option<&str>,
+    ) -> Result<Vec<quark_systems::AgentGeneration>> {
+        self.read(|c| {
+            let before_rowid: Option<i64> = match before {
+                Some(id) => Some(
+                    c.query_row(
+                        "SELECT rowid FROM agent_generations WHERE id = ?1 AND project_id = ?2",
+                        [id, project_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .ok_or_else(|| {
+                        super::StoreError::Invalid(format!("unknown `before` generation {id}"))
+                    })?,
+                ),
+                None => None,
+            };
+            let mut stmt = c.prepare(
+                "SELECT id, project_id, task_id, kind, generation, cause, \
+                 started_by_kind, started_by_ref, started_by_issuer, \
+                 started_by_subject, started_by_name, started_by_proof, \
+                 started_by_id, accountable_source, accountable_issuer, \
+                 accountable_subject, accountable_name, accountable_proof, \
+                 accountable_id, provenance_device_id, started_at, harness, model \
+                 FROM agent_generations \
+                 WHERE project_id = ?1 AND (?2 IS NULL OR task_id = ?2) \
+                 AND (?3 IS NULL OR rowid < ?3) \
+                 ORDER BY rowid DESC LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(
+                rusqlite::params![project_id, task_id, before_rowid, limit as i64],
+                |r| {
+                    Ok(quark_systems::AgentGeneration {
+                        id: r.get(0)?,
+                        project_id: r.get(1)?,
+                        task_id: r.get(2)?,
+                        kind: quark_systems::AgentKind::parse(&r.get::<_, String>(3)?)
+                            .unwrap_or_default(),
+                        generation: r.get(4)?,
+                        cause: quark_systems::GenerationCause::parse(&r.get::<_, String>(5)?)
+                            .unwrap_or_default(),
+                        started_by: started_by_from_row_at(r, 6, 12)?,
+                        accountable: accountable_from_row_at(r, 13, 18)?,
+                        harness: r.get(21)?,
+                        model: r.get(22)?,
+                        started_at: r.get(20)?,
+                    })
+                },
+            )?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(super::StoreError::from)
+        })
+    }
+
+    /// How far the generation recorder has read the event log, or
+    /// `None` before it first ran.
+    pub fn generation_cursor(&self) -> Result<Option<u64>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT seq FROM agent_generation_cursor WHERE id = 1",
+                [],
+                |r| r.get::<_, i64>(0).map(|s| s as u64),
+            )
+            .optional()?)
+        })
+    }
+
+    /// The newest recorded start for a Project, as
+    /// `(engine_id, accountable_name, accountable_source)`.
+    #[allow(clippy::type_complexity)]
+    pub fn latest_recorded_start(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<(String, Option<String>, Option<String>)>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT engine_id, accountable_name, accountable_source \
+                 FROM generation_starts WHERE project_id = ?1 \
+                 ORDER BY rowid DESC LIMIT 1",
+                [project_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+        })
+    }
+
+    /// Advances the generation recorder's cursor, never backwards.
+    pub fn set_generation_cursor(&self, seq: u64) -> Result<()> {
+        self.write(|tx, _events| {
+            tx.execute(
+                "INSERT INTO agent_generation_cursor (id, seq) VALUES (1, ?1) \
+                 ON CONFLICT(id) DO UPDATE SET seq = MAX(seq, excluded.seq)",
+                [seq as i64],
+            )?;
+            Ok(())
+        })
     }
 }
 
@@ -1209,5 +2286,1731 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+    fn project_with_task(s: &Store, engine_id: &str) -> String {
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        s.record_task_start(
+            &p.id,
+            engine_id,
+            StarterInput::Coordinator,
+            &AccountableInput::NotKnown,
+            None,
+        )
+        .unwrap();
+        let task = crate::engine::EngineTask {
+            id: engine_id.into(),
+            title: "Do it".into(),
+            kind: None,
+            state: quark_systems::TaskState::Running,
+            state_note: None,
+            state_source: None,
+            harness: Some("claude".into()),
+            pull_request_url: None,
+            pull_request_urls: Vec::new(),
+            terminal: None,
+            worktree: None,
+            worktree_at: None,
+            agent_session: None,
+            session_ended: false,
+            host: None,
+            unhealthy: None,
+            unanswered_since: None,
+            steer_working_since: None,
+            parked_at: None,
+            warnings: Vec::new(),
+        };
+        s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
+            .unwrap();
+        p.id
+    }
+
+    const AT: &str = "2026-01-01T00:00:00Z";
+
+    #[test]
+    fn a_spawn_generation_copies_the_task_start() {
+        let s = Store::open_in_memory().unwrap();
+        let pid = project_with_task(&s, "eng_1");
+        s.record_worker_generation(
+            &pid,
+            "eng_1",
+            "g1",
+            quark_systems::GenerationCause::Spawn,
+            None,
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&pid, 10, None, None).unwrap();
+        assert_eq!(gens.len(), 1);
+        assert_eq!(gens[0].kind, quark_systems::AgentKind::Worker);
+        assert_eq!(gens[0].cause, quark_systems::GenerationCause::Spawn);
+        assert_eq!(
+            gens[0].started_by.clone().unwrap().kind,
+            StarterKind::Coordinator
+        );
+        assert!(gens[0].task_id.is_some());
+        assert_eq!(gens[0].started_at, AT);
+    }
+
+    #[test]
+    fn a_relaunch_by_a_person_names_that_person() {
+        let s = Store::open_in_memory().unwrap();
+        let pid = project_with_task(&s, "eng_1");
+        let person = oidc("https://id.example", "usr_1", Some("Ada"));
+        let id = s
+            .record_generation_start_by_person(
+                &pid,
+                "eng_1",
+                quark_systems::GenerationCause::Relaunch,
+                Some(&person),
+                true,
+            )
+            .unwrap();
+        s.record_worker_generation(
+            &pid,
+            "eng_1",
+            "g2",
+            quark_systems::GenerationCause::Relaunch,
+            Some(&id),
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&pid, 10, None, None).unwrap();
+        assert_eq!(gens.len(), 1);
+        let sb = gens[0].started_by.clone().unwrap();
+        assert_eq!(sb.kind, StarterKind::Person);
+        assert_eq!(sb.person.unwrap().name.as_deref(), Some("Ada"));
+    }
+
+    #[test]
+    fn a_relaunch_by_the_coordinator_names_the_coordinator() {
+        let s = Store::open_in_memory().unwrap();
+        let pid = project_with_task(&s, "eng_1");
+        let id = s
+            .record_generation_start_by_actor(
+                &pid,
+                "eng_1",
+                quark_systems::GenerationCause::Relaunch,
+                GenerationActor::Coordinator,
+            )
+            .unwrap();
+        s.record_worker_generation(
+            &pid,
+            "eng_1",
+            "g2",
+            quark_systems::GenerationCause::Relaunch,
+            Some(&id),
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&pid, 10, None, None).unwrap();
+        assert_eq!(
+            gens[0].started_by.clone().unwrap().kind,
+            StarterKind::Coordinator
+        );
+    }
+
+    #[test]
+    fn a_relaunch_without_a_start_id_is_not_known_never_quark() {
+        let s = Store::open_in_memory().unwrap();
+        let pid = project_with_task(&s, "eng_1");
+        s.record_worker_generation(
+            &pid,
+            "eng_1",
+            "g2",
+            quark_systems::GenerationCause::Relaunch,
+            None,
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&pid, 10, None, None).unwrap();
+        assert_eq!(
+            gens[0].started_by.clone().unwrap().kind,
+            StarterKind::Unknown
+        );
+    }
+
+    #[test]
+    fn a_recovery_is_quarks_and_a_failover_move_names_quark() {
+        let s = Store::open_in_memory().unwrap();
+        let pid = project_with_task(&s, "eng_1");
+        s.record_worker_generation(
+            &pid,
+            "eng_1",
+            "g2",
+            quark_systems::GenerationCause::Recover,
+            None,
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        let id = s
+            .record_generation_start_by_actor(
+                &pid,
+                "eng_1",
+                quark_systems::GenerationCause::Relaunch,
+                GenerationActor::Quark("failover"),
+            )
+            .unwrap();
+        s.record_worker_generation(
+            &pid,
+            "eng_1",
+            "g3",
+            quark_systems::GenerationCause::Relaunch,
+            Some(&id),
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&pid, 10, None, None).unwrap();
+        assert_eq!(gens.len(), 2);
+        assert_eq!(gens[0].started_by.clone().unwrap().kind, StarterKind::Quark);
+        assert_eq!(
+            gens[0].started_by.clone().unwrap().r#ref.as_deref(),
+            Some("failover")
+        );
+        assert_eq!(gens[1].started_by.clone().unwrap().kind, StarterKind::Quark);
+        assert_eq!(
+            gens[1].started_by.clone().unwrap().r#ref.as_deref(),
+            Some("recover")
+        );
+    }
+
+    #[test]
+    fn a_wake_by_a_person_names_that_person() {
+        let s = Store::open_in_memory().unwrap();
+        let pid = project_with_task(&s, "eng_1");
+        let person = oidc("https://id.example", "usr_1", Some("Ada"));
+        let id = s
+            .record_generation_start_by_person(
+                &pid,
+                "eng_1",
+                quark_systems::GenerationCause::Wake,
+                Some(&person),
+                true,
+            )
+            .unwrap();
+        s.record_worker_generation(
+            &pid,
+            "eng_1",
+            "g2",
+            quark_systems::GenerationCause::Wake,
+            Some(&id),
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&pid, 10, None, None).unwrap();
+        assert_eq!(
+            gens[0].started_by.clone().unwrap().kind,
+            StarterKind::Person
+        );
+    }
+
+    #[test]
+    fn a_launch_before_the_task_row_is_held_and_flushed_once() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        // Launch, then the task row: no start yet, so the launch
+        // stays held and no row is written.
+        s.record_worker_generation(
+            &p.id,
+            "eng_9",
+            "g1",
+            quark_systems::GenerationCause::Spawn,
+            None,
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        let task = crate::engine::EngineTask {
+            id: "eng_9".into(),
+            title: "Do it".into(),
+            kind: None,
+            state: quark_systems::TaskState::Running,
+            state_note: None,
+            state_source: None,
+            harness: Some("claude".into()),
+            pull_request_url: None,
+            pull_request_urls: Vec::new(),
+            terminal: None,
+            worktree: None,
+            worktree_at: None,
+            agent_session: None,
+            session_ended: false,
+            host: None,
+            unhealthy: None,
+            unanswered_since: None,
+            steer_working_since: None,
+            parked_at: None,
+            warnings: Vec::new(),
+        };
+        s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
+            .unwrap();
+        assert!(s
+            .list_agent_generations(&p.id, 10, None, None)
+            .unwrap()
+            .is_empty());
+        // The start arrives: one row, naming the coordinator.
+        s.record_task_start(
+            &p.id,
+            "eng_9",
+            StarterInput::Coordinator,
+            &AccountableInput::NotKnown,
+            None,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&p.id, 10, None, None).unwrap();
+        assert_eq!(gens.len(), 1);
+        assert_eq!(gens[0].generation, "g1");
+        assert_eq!(
+            gens[0].started_by.clone().unwrap().kind,
+            StarterKind::Coordinator
+        );
+    }
+
+    #[test]
+    fn a_launch_after_the_start_is_flushed_when_the_row_arrives() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        // Start first (held), then the launch, then the row.
+        s.record_task_start(
+            &p.id,
+            "eng_9",
+            StarterInput::Coordinator,
+            &AccountableInput::NotKnown,
+            None,
+        )
+        .unwrap();
+        s.record_worker_generation(
+            &p.id,
+            "eng_9",
+            "g1",
+            quark_systems::GenerationCause::Spawn,
+            None,
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(s
+            .list_agent_generations(&p.id, 10, None, None)
+            .unwrap()
+            .is_empty());
+        let task = crate::engine::EngineTask {
+            id: "eng_9".into(),
+            title: "Do it".into(),
+            kind: None,
+            state: quark_systems::TaskState::Running,
+            state_note: None,
+            state_source: None,
+            harness: Some("claude".into()),
+            pull_request_url: None,
+            pull_request_urls: Vec::new(),
+            terminal: None,
+            worktree: None,
+            worktree_at: None,
+            agent_session: None,
+            session_ended: false,
+            host: None,
+            unhealthy: None,
+            unanswered_since: None,
+            steer_working_since: None,
+            parked_at: None,
+            warnings: Vec::new(),
+        };
+        s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
+            .unwrap();
+        let gens = s.list_agent_generations(&p.id, 10, None, None).unwrap();
+        assert_eq!(gens.len(), 1);
+        assert_eq!(
+            gens[0].started_by.clone().unwrap().kind,
+            StarterKind::Coordinator
+        );
+    }
+
+    #[test]
+    fn coordinator_generations_name_the_owner_at_the_launch() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let ada = oidc("https://id.example", "usr_ada", Some("Ada"));
+        let owner = super::super::owners::ProjectOwner::without_github(
+            "https://id.example",
+            "usr_ada",
+            "Ada",
+        );
+        s.set_project_owner_by(&p.id, &owner, Some(&ada)).unwrap();
+        s.set_project_attribution(
+            &p.id,
+            Some(&ada),
+            &accountable_for(Some(&ada), None, None),
+            None,
+        )
+        .unwrap();
+        s.record_coordinator_generation(
+            &p.id,
+            quark_systems::GenerationCause::Spawn,
+            None,
+            true,
+            false,
+            Some("claude"),
+            None,
+        )
+        .unwrap();
+        // Owner and name change afterwards: the old row is
+        // unchanged, and a new coordinator start names the new
+        // owner.
+        let bob = oidc("https://id.example", "usr_bob", Some("Bob"));
+        let owner2 = super::super::owners::ProjectOwner::without_github(
+            "https://id.example",
+            "usr_bob",
+            "Bob",
+        );
+        s.set_project_owner_by(&p.id, &owner2, Some(&bob)).unwrap();
+        s.record_coordinator_generation(
+            &p.id,
+            quark_systems::GenerationCause::Recover,
+            None,
+            false,
+            true,
+            Some("claude"),
+            None,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&p.id, 10, None, None).unwrap();
+        assert_eq!(gens.len(), 2);
+        assert_eq!(gens[0].kind, quark_systems::AgentKind::Coordinator);
+        assert_eq!(gens[0].cause, quark_systems::GenerationCause::Recover);
+        assert_eq!(gens[0].started_by.clone().unwrap().kind, StarterKind::Quark);
+        assert_eq!(
+            gens[0]
+                .accountable
+                .clone()
+                .unwrap()
+                .person
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("Bob")
+        );
+        assert_eq!(
+            gens[1]
+                .accountable
+                .clone()
+                .unwrap()
+                .person
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("Ada")
+        );
+        assert_eq!(
+            gens[1].started_by.clone().unwrap().kind,
+            StarterKind::Person
+        );
+    }
+
+    #[test]
+    fn a_reviewer_generation_reads_as_a_reviewer() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        s.record_task_start(
+            &p.id,
+            "eng_r",
+            StarterInput::Quark("review"),
+            &AccountableInput::NotKnown,
+            None,
+        )
+        .unwrap();
+        let task = crate::engine::EngineTask {
+            id: "eng_r".into(),
+            title: "Review".into(),
+            kind: None,
+            state: quark_systems::TaskState::Running,
+            state_note: None,
+            state_source: None,
+            harness: Some("claude".into()),
+            pull_request_url: None,
+            pull_request_urls: Vec::new(),
+            terminal: None,
+            worktree: None,
+            worktree_at: None,
+            agent_session: None,
+            session_ended: false,
+            host: None,
+            unhealthy: None,
+            unanswered_since: None,
+            steer_working_since: None,
+            parked_at: None,
+            warnings: Vec::new(),
+        };
+        s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
+            .unwrap();
+        s.record_worker_generation(
+            &p.id,
+            "eng_r",
+            "g1",
+            quark_systems::GenerationCause::Spawn,
+            None,
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&p.id, 10, None, None).unwrap();
+        assert_eq!(gens[0].kind, quark_systems::AgentKind::Reviewer);
+        assert_eq!(
+            gens[0].started_by.clone().unwrap().r#ref.as_deref(),
+            Some("review")
+        );
+    }
+
+    #[test]
+    fn a_reviewer_stays_a_reviewer_when_relaunched_or_woken() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        s.record_task_start(
+            &p.id,
+            "eng_r",
+            StarterInput::Quark("review"),
+            &AccountableInput::NotKnown,
+            None,
+        )
+        .unwrap();
+        let task = crate::engine::EngineTask {
+            id: "eng_r".into(),
+            title: "Review".into(),
+            kind: None,
+            state: quark_systems::TaskState::Running,
+            state_note: None,
+            state_source: None,
+            harness: Some("claude".into()),
+            pull_request_url: None,
+            pull_request_urls: Vec::new(),
+            terminal: None,
+            worktree: None,
+            worktree_at: None,
+            agent_session: None,
+            session_ended: false,
+            host: None,
+            unhealthy: None,
+            unanswered_since: None,
+            steer_working_since: None,
+            parked_at: None,
+            warnings: Vec::new(),
+        };
+        s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
+            .unwrap();
+        for (gen, cause) in [
+            ("g1", quark_systems::GenerationCause::Spawn),
+            ("g2", quark_systems::GenerationCause::Relaunch),
+            ("g3", quark_systems::GenerationCause::Wake),
+        ] {
+            s.record_worker_generation(
+                &p.id,
+                "eng_r",
+                gen,
+                cause,
+                None,
+                AT,
+                Some("claude"),
+                None,
+                false,
+            )
+            .unwrap();
+        }
+        let gens = s.list_agent_generations(&p.id, 10, None, None).unwrap();
+        assert_eq!(gens.len(), 3);
+        assert!(gens
+            .iter()
+            .all(|g| g.kind == quark_systems::AgentKind::Reviewer));
+    }
+
+    #[test]
+    fn expiry_resolves_a_held_launch_from_its_task_and_drops_orphans() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        // Task row exists, but no recorded start: the launch is held.
+        let task = crate::engine::EngineTask {
+            id: "eng_1".into(),
+            title: "Do it".into(),
+            kind: None,
+            state: quark_systems::TaskState::Running,
+            state_note: None,
+            state_source: None,
+            harness: Some("claude".into()),
+            pull_request_url: None,
+            pull_request_urls: Vec::new(),
+            terminal: None,
+            worktree: None,
+            worktree_at: None,
+            agent_session: None,
+            session_ended: false,
+            host: None,
+            unhealthy: None,
+            unanswered_since: None,
+            steer_working_since: None,
+            parked_at: None,
+            warnings: Vec::new(),
+        };
+        s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
+            .unwrap();
+        s.record_worker_generation(
+            &p.id,
+            "eng_1",
+            "g1",
+            quark_systems::GenerationCause::Spawn,
+            None,
+            "2026-01-01T00:00:00Z",
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        s.record_worker_generation(
+            &p.id,
+            "eng_gone",
+            "g2",
+            quark_systems::GenerationCause::Spawn,
+            None,
+            "2026-01-01T00:00:00Z",
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(s
+            .list_agent_generations(&p.id, 10, None, None)
+            .unwrap()
+            .is_empty());
+        s.expire_pending_agent_generations().unwrap();
+        let gens = s.list_agent_generations(&p.id, 10, None, None).unwrap();
+        assert_eq!(gens.len(), 1);
+        assert_eq!(gens[0].generation, "g1");
+        assert!(gens[0].task_id.is_some());
+    }
+
+    #[test]
+    fn a_launch_recorded_twice_writes_one_row() {
+        let s = Store::open_in_memory().unwrap();
+        let pid = project_with_task(&s, "eng_1");
+        for _ in 0..2 {
+            s.record_worker_generation(
+                &pid,
+                "eng_1",
+                "g1",
+                quark_systems::GenerationCause::Spawn,
+                None,
+                AT,
+                Some("claude"),
+                None,
+                false,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            s.list_agent_generations(&pid, 10, None, None)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn recorded_starts_older_than_thirty_days_are_deleted_younger_stay() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let old = s
+            .record_generation_start_by_person(
+                &p.id,
+                "eng_1",
+                quark_systems::GenerationCause::Wake,
+                None,
+                true,
+            )
+            .unwrap();
+        let young = s
+            .record_generation_start_by_person(
+                &p.id,
+                "eng_1",
+                quark_systems::GenerationCause::Wake,
+                None,
+                true,
+            )
+            .unwrap();
+        s.write(|tx, _| {
+            tx.execute(
+                "UPDATE generation_starts SET created_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+                [&old],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        s.expire_pending_agent_generations().unwrap();
+        let remaining: i64 = s
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM generation_starts WHERE id = ?1",
+                    [&young],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(remaining, 1);
+        let gone: i64 = s
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM generation_starts WHERE id = ?1",
+                    [&old],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(gone, 0);
+    }
+
+    #[test]
+    fn a_restart_by_a_person_names_that_person_and_is_a_relaunch() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let person = oidc("https://id.example", "usr_1", Some("Ada"));
+        let start_id = s
+            .record_generation_start_by_person(
+                &p.id,
+                &p.id,
+                quark_systems::GenerationCause::Relaunch,
+                Some(&person),
+                true,
+            )
+            .unwrap();
+        let agent = quark_systems::AgentConfig {
+            harness: "claude".into(),
+            model: None,
+            effort: None,
+            pool: None,
+        };
+        let switch = s
+            .start_switch(
+                &p.id,
+                &agent,
+                quark_systems::SwitchKind::Resume,
+                Some(&start_id),
+            )
+            .unwrap();
+        let taken = s.take_switch_start(&switch.id).unwrap();
+        s.record_coordinator_generation(
+            &p.id,
+            quark_systems::GenerationCause::Relaunch,
+            taken.as_deref(),
+            false,
+            false,
+            Some("claude"),
+            None,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&p.id, 10, None, None).unwrap();
+        assert_eq!(gens.len(), 1);
+        assert_eq!(gens[0].cause, quark_systems::GenerationCause::Relaunch);
+        let sb = gens[0].started_by.clone().unwrap();
+        assert_eq!(sb.kind, StarterKind::Person);
+        assert_eq!(sb.person.unwrap().name.as_deref(), Some("Ada"));
+    }
+
+    #[test]
+    fn list_is_newest_first_paged_by_before_and_filterable() {
+        let s = Store::open_in_memory().unwrap();
+        let pid = project_with_task(&s, "eng_1");
+        let person = oidc("https://id.example", "usr_secret", Some("Ada"));
+        let id = s
+            .record_generation_start_by_person(
+                &pid,
+                "eng_1",
+                quark_systems::GenerationCause::Relaunch,
+                Some(&person),
+                true,
+            )
+            .unwrap();
+        s.record_worker_generation(
+            &pid,
+            "eng_1",
+            "g1",
+            quark_systems::GenerationCause::Spawn,
+            None,
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        s.record_worker_generation(
+            &pid,
+            "eng_1",
+            "g2",
+            quark_systems::GenerationCause::Relaunch,
+            Some(&id),
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        let all = s.list_agent_generations(&pid, 10, None, None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].generation, "g2");
+        // `before` is the id of the oldest entry of the page.
+        let page = s
+            .list_agent_generations(&pid, 10, Some(&all[0].id), None)
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].generation, "g1");
+        let filtered = s
+            .list_agent_generations(&pid, 10, None, Some(&all[0].task_id.clone().unwrap()))
+            .unwrap();
+        assert_eq!(filtered.len(), 2);
+        assert!(s
+            .list_agent_generations(&pid, 10, None, Some("tsk_nope"))
+            .unwrap()
+            .is_empty());
+        let json = serde_json::to_string(&all).unwrap();
+        assert!(!json.contains("usr_secret"), "{json}");
+        assert!(!json.contains("https://id.example"), "{json}");
+        assert!(!json.contains('@'), "{json}");
+    }
+
+    #[test]
+    fn an_unknown_stored_kind_and_cause_read_as_not_known() {
+        let s = Store::open_in_memory().unwrap();
+        let pid = project_with_task(&s, "eng_1");
+        s.record_worker_generation(
+            &pid,
+            "eng_1",
+            "g1",
+            quark_systems::GenerationCause::Spawn,
+            None,
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        s.write(|tx, _events| {
+            tx.execute(
+                "UPDATE agent_generations SET started_by_kind = 'future_kind', accountable_source = 'future_source', kind = 'future_kind', cause = 'future'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let gens = s.list_agent_generations(&pid, 10, None, None).unwrap();
+        assert!(gens[0].started_by.is_none());
+        assert!(gens[0].accountable.is_none());
+        assert_eq!(gens[0].kind, quark_systems::AgentKind::Unknown);
+        assert_eq!(gens[0].cause, quark_systems::GenerationCause::Unknown);
+    }
+
+    #[test]
+    fn the_cursor_never_goes_backwards() {
+        let s = Store::open_in_memory().unwrap();
+        assert_eq!(s.generation_cursor().unwrap(), None);
+        s.set_generation_cursor(5).unwrap();
+        s.set_generation_cursor(3).unwrap();
+        assert_eq!(s.generation_cursor().unwrap(), Some(5));
+    }
+
+    #[test]
+    fn deleting_a_project_deletes_its_generation_rows() {
+        let s = Store::open_in_memory().unwrap();
+        let pid = project_with_task(&s, "eng_1");
+        s.record_worker_generation(
+            &pid,
+            "eng_1",
+            "g1",
+            quark_systems::GenerationCause::Spawn,
+            None,
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        let _start = s
+            .record_generation_start_by_person(
+                &pid,
+                "eng_1",
+                quark_systems::GenerationCause::Relaunch,
+                None,
+                true,
+            )
+            .unwrap();
+        // A held launch and a switch start for the Project.
+        s.record_worker_generation(
+            &pid,
+            "eng_held",
+            "gh",
+            quark_systems::GenerationCause::Spawn,
+            None,
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        let agent = quark_systems::AgentConfig {
+            harness: "claude".into(),
+            model: None,
+            effort: None,
+            pool: None,
+        };
+        s.start_switch(
+            &pid,
+            &agent,
+            quark_systems::SwitchKind::Resume,
+            Some("start_x"),
+        )
+        .unwrap();
+        let switch_starts_before: i64 = s
+            .read(|c| {
+                Ok(
+                    c.query_row("SELECT COUNT(*) FROM coordinator_switch_starts", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(switch_starts_before, 1);
+        s.delete_project(&pid).unwrap();
+        let pending: i64 = s
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM pending_agent_generations WHERE project_id = ?1",
+                    [&pid],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(pending, 0);
+        // The whole table, not a subquery on the Project's
+        // switches (which the cascade may already have emptied
+        // for another reason).
+        let switch_starts: i64 = s
+            .read(|c| {
+                Ok(
+                    c.query_row("SELECT COUNT(*) FROM coordinator_switch_starts", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(switch_starts, 0);
+        let count: i64 = s
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM agent_generations WHERE project_id = ?1",
+                    [&pid],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+        let starts: i64 = s
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM generation_starts WHERE project_id = ?1",
+                    [&pid],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(starts, 0);
+    }
+
+    #[test]
+    fn a_start_recorded_for_another_task_or_project_is_not_used() {
+        let s = Store::open_in_memory().unwrap();
+        let pid = project_with_task(&s, "eng_1");
+        // A second task in the same Project, and a second Project.
+        s.record_task_start(
+            &pid,
+            "eng_2",
+            StarterInput::Coordinator,
+            &AccountableInput::NotKnown,
+            None,
+        )
+        .unwrap();
+        let task2 = crate::engine::EngineTask {
+            id: "eng_2".into(),
+            title: "Do it".into(),
+            kind: None,
+            state: quark_systems::TaskState::Running,
+            state_note: None,
+            state_source: None,
+            harness: Some("claude".into()),
+            pull_request_url: None,
+            pull_request_urls: Vec::new(),
+            terminal: None,
+            worktree: None,
+            worktree_at: None,
+            agent_session: None,
+            session_ended: false,
+            host: None,
+            unhealthy: None,
+            unanswered_since: None,
+            steer_working_since: None,
+            parked_at: None,
+            warnings: Vec::new(),
+        };
+        s.apply_snapshot(&pid, &crate::engine::FleetSnapshot { tasks: vec![task2] })
+            .unwrap();
+        let other = project_with_task(&s, "eng_1");
+        let person = oidc("https://id.example", "usr_1", Some("Ada"));
+        let id = s
+            .record_generation_start_by_person(
+                &pid,
+                "eng_1",
+                quark_systems::GenerationCause::Relaunch,
+                Some(&person),
+                true,
+            )
+            .unwrap();
+        // Wrong task: not used, and not deleted.
+        s.record_worker_generation(
+            &pid,
+            "eng_2",
+            "g_wrong",
+            quark_systems::GenerationCause::Relaunch,
+            Some(&id),
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        // Wrong Project: not used, and not deleted.
+        s.record_worker_generation(
+            &other,
+            "eng_1",
+            "g_wrong2",
+            quark_systems::GenerationCause::Relaunch,
+            Some(&id),
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        // The right task still takes it.
+        s.record_worker_generation(
+            &pid,
+            "eng_1",
+            "g_right",
+            quark_systems::GenerationCause::Relaunch,
+            Some(&id),
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&pid, 10, None, None).unwrap();
+        let by_gen = |g: &str| gens.iter().find(|x| x.generation == g).unwrap();
+        assert_eq!(
+            by_gen("g_wrong").started_by.clone().unwrap().kind,
+            StarterKind::Unknown
+        );
+        assert_eq!(
+            by_gen("g_right")
+                .started_by
+                .clone()
+                .unwrap()
+                .person
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("Ada")
+        );
+        let other_gens = s.list_agent_generations(&other, 10, None, None).unwrap();
+        assert_eq!(
+            other_gens[0].started_by.clone().unwrap().kind,
+            StarterKind::Unknown
+        );
+    }
+
+    #[test]
+    fn a_catchup_launch_fills_nothing_from_today_but_keeps_a_recorded_start() {
+        let s = Store::open_in_memory().unwrap();
+        let pid = project_with_task(&s, "eng_1");
+        let ada = oidc("https://id.example", "usr_ada", Some("Ada"));
+        let owner = super::super::owners::ProjectOwner::without_github(
+            "https://id.example",
+            "usr_ada",
+            "Ada",
+        );
+        s.set_project_owner_by(&pid, &owner, Some(&ada)).unwrap();
+        // No recorded start: catch-up, so no owner from today.
+        s.record_worker_generation(
+            &pid,
+            "eng_1",
+            "g1",
+            quark_systems::GenerationCause::Relaunch,
+            None,
+            AT,
+            Some("claude"),
+            None,
+            true,
+        )
+        .unwrap();
+        let bob = oidc("https://id.example", "usr_bob", Some("Bob"));
+        let id = s
+            .record_generation_start_by_person(
+                &pid,
+                "eng_1",
+                quark_systems::GenerationCause::Relaunch,
+                Some(&bob),
+                true,
+            )
+            .unwrap();
+        s.record_worker_generation(
+            &pid,
+            "eng_1",
+            "g2",
+            quark_systems::GenerationCause::Relaunch,
+            Some(&id),
+            AT,
+            Some("claude"),
+            None,
+            true,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&pid, 10, None, None).unwrap();
+        assert_eq!(gens.len(), 2);
+        assert_eq!(
+            gens[1].accountable.as_ref().map(|a| a.source),
+            Some(quark_systems::AccountableSource::NotKnown)
+        );
+        assert_eq!(
+            gens[0]
+                .accountable
+                .as_ref()
+                .and_then(|a| a.person.as_ref())
+                .and_then(|p| p.name.as_deref()),
+            Some("Bob")
+        );
+    }
+
+    #[test]
+    fn a_catchup_held_launch_fills_nothing_from_today_when_flushed() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let ada = oidc("https://id.example", "usr_ada", Some("Ada"));
+        let owner = super::super::owners::ProjectOwner::without_github(
+            "https://id.example",
+            "usr_ada",
+            "Ada",
+        );
+        s.set_project_owner_by(&p.id, &owner, Some(&ada)).unwrap();
+        // Task row first, no start: the launch is held, as catch-up.
+        let task = crate::engine::EngineTask {
+            id: "eng_9".into(),
+            title: "Do it".into(),
+            kind: None,
+            state: quark_systems::TaskState::Running,
+            state_note: None,
+            state_source: None,
+            harness: Some("claude".into()),
+            pull_request_url: None,
+            pull_request_urls: Vec::new(),
+            terminal: None,
+            worktree: None,
+            worktree_at: None,
+            agent_session: None,
+            session_ended: false,
+            host: None,
+            unhealthy: None,
+            unanswered_since: None,
+            steer_working_since: None,
+            parked_at: None,
+            warnings: Vec::new(),
+        };
+        s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
+            .unwrap();
+        s.record_worker_generation(
+            &p.id,
+            "eng_9",
+            "g1",
+            quark_systems::GenerationCause::Spawn,
+            None,
+            AT,
+            Some("claude"),
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(s
+            .list_agent_generations(&p.id, 10, None, None)
+            .unwrap()
+            .is_empty());
+        // Recording the task's start flushes the held launch:
+        // still no owner from today.
+        s.record_task_start(
+            &p.id,
+            "eng_9",
+            StarterInput::Coordinator,
+            &AccountableInput::NotKnown,
+            None,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&p.id, 10, None, None).unwrap();
+        assert_eq!(gens.len(), 1);
+        assert_eq!(
+            gens[0].accountable.as_ref().map(|a| a.source),
+            Some(quark_systems::AccountableSource::NotKnown)
+        );
+    }
+
+    #[test]
+    fn a_worker_without_a_recorded_person_names_the_person_who_asked_over_the_owner() {
+        let s = Store::open_in_memory().unwrap();
+        let pid = project_with_task(&s, "eng_1");
+        let bob = oidc("https://id.example", "usr_bob", Some("Bob"));
+        let owner = super::super::owners::ProjectOwner::without_github(
+            "https://id.example",
+            "usr_bob",
+            "Bob",
+        );
+        s.set_project_owner_by(&pid, &owner, Some(&bob)).unwrap();
+        let ada = oidc("https://id.example", "usr_ada", Some("Ada"));
+        let id = s
+            .record_generation_start_by_person(
+                &pid,
+                "eng_1",
+                quark_systems::GenerationCause::Relaunch,
+                Some(&ada),
+                true,
+            )
+            .unwrap();
+        s.record_worker_generation(
+            &pid,
+            "eng_1",
+            "g2",
+            quark_systems::GenerationCause::Relaunch,
+            Some(&id),
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&pid, 10, None, None).unwrap();
+        assert_eq!(
+            gens[0].accountable.as_ref().map(|a| a.source),
+            Some(quark_systems::AccountableSource::Asked)
+        );
+        assert_eq!(
+            gens[0]
+                .accountable
+                .as_ref()
+                .and_then(|a| a.person.as_ref())
+                .and_then(|p| p.name.as_deref()),
+            Some("Ada")
+        );
+    }
+
+    #[test]
+    fn a_coordinator_start_names_the_recorded_person_before_the_person_who_asked() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let ada = oidc("https://id.example", "usr_ada", Some("Ada"));
+        s.set_project_attribution(&p.id, Some(&ada), &AccountableInput::Asked(&ada), None)
+            .unwrap();
+        let bob = oidc("https://id.example", "usr_bob", Some("Bob"));
+        let id = s
+            .record_coordinator_start_by_person(
+                &p.id,
+                quark_systems::GenerationCause::Relaunch,
+                Some(&bob),
+                true,
+            )
+            .unwrap();
+        s.record_coordinator_generation(
+            &p.id,
+            quark_systems::GenerationCause::Relaunch,
+            Some(&id),
+            false,
+            false,
+            Some("claude"),
+            None,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&p.id, 10, None, None).unwrap();
+        assert_eq!(
+            gens[0]
+                .started_by
+                .clone()
+                .unwrap()
+                .person
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("Bob")
+        );
+        assert_eq!(
+            gens[0]
+                .accountable
+                .as_ref()
+                .and_then(|a| a.person.as_ref())
+                .and_then(|p| p.name.as_deref()),
+            Some("Ada")
+        );
+    }
+
+    #[test]
+    fn a_first_start_keeps_the_projects_device_id_beside_its_starter() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let ada = oidc("https://id.example", "usr_ada", Some("Ada"));
+        let owner = super::super::owners::ProjectOwner::without_github(
+            "https://id.example",
+            "usr_ada",
+            "Ada",
+        );
+        s.set_project_owner_by(&p.id, &owner, Some(&ada)).unwrap();
+        s.set_project_attribution(
+            &p.id,
+            Some(&ada),
+            &AccountableInput::Asked(&ada),
+            Some("device_1"),
+        )
+        .unwrap();
+        s.record_coordinator_generation(
+            &p.id,
+            quark_systems::GenerationCause::Spawn,
+            None,
+            true,
+            false,
+            Some("claude"),
+            None,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&p.id, 10, None, None).unwrap();
+        assert_eq!(gens.len(), 1);
+        // Accountable still comes from the owner, as before;
+        // only the device id of the Project's start survives.
+        assert_eq!(
+            gens[0]
+                .accountable
+                .as_ref()
+                .and_then(|a| a.person.as_ref())
+                .and_then(|p| p.name.as_deref()),
+            Some("Ada")
+        );
+        let device: Option<String> = s
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT provenance_device_id FROM agent_generations",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(device.as_deref(), Some("device_1"));
+    }
+
+    #[test]
+    fn a_first_start_without_a_held_start_keeps_the_projects_device_in_the_early_return() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let ada = oidc("https://id.example", "usr_ada", Some("Ada"));
+        // No owner: the early return takes the Project's
+        // recorded accountable person.
+        s.set_project_attribution(
+            &p.id,
+            Some(&ada),
+            &AccountableInput::Asked(&ada),
+            Some("device_1"),
+        )
+        .unwrap();
+        s.record_coordinator_generation(
+            &p.id,
+            quark_systems::GenerationCause::Spawn,
+            None,
+            true,
+            false,
+            Some("claude"),
+            None,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&p.id, 10, None, None).unwrap();
+        assert_eq!(gens.len(), 1);
+        assert_eq!(
+            gens[0]
+                .accountable
+                .as_ref()
+                .and_then(|a| a.person.as_ref())
+                .and_then(|p| p.name.as_deref()),
+            Some("Ada")
+        );
+        let device: Option<String> = s
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT provenance_device_id FROM agent_generations",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(device.as_deref(), Some("device_1"));
+    }
+
+    #[test]
+    fn a_held_start_keeps_its_own_device_in_the_early_return() {
+        for first_start in [true, false] {
+            let s = Store::open_in_memory().unwrap();
+            let p = s
+                .create_project(quark_systems::CreateProject {
+                    name: "p".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let ada = oidc("https://id.example", "usr_ada", Some("Ada"));
+            s.set_project_attribution(
+                &p.id,
+                Some(&ada),
+                &AccountableInput::Asked(&ada),
+                Some("device_project"),
+            )
+            .unwrap();
+            let bob = oidc("https://id.example", "usr_bob", Some("Bob"));
+            let id = s
+                .record_generation_start(
+                    &p.id,
+                    &p.id,
+                    quark_systems::GenerationCause::Relaunch,
+                    StarterInput::Person(&bob),
+                    &AccountableInput::Asked(&bob),
+                    Some("device_held"),
+                )
+                .unwrap();
+            s.record_coordinator_generation(
+                &p.id,
+                quark_systems::GenerationCause::Relaunch,
+                Some(&id),
+                first_start,
+                false,
+                Some("claude"),
+                None,
+            )
+            .unwrap();
+            let device: Option<String> = s
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT provenance_device_id FROM agent_generations",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(
+                device.as_deref(),
+                Some("device_held"),
+                "first_start={first_start}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_coordinator_generation_with_no_held_start_and_not_a_first_start_has_no_device() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let ada = oidc("https://id.example", "usr_ada", Some("Ada"));
+        s.set_project_attribution(
+            &p.id,
+            Some(&ada),
+            &AccountableInput::Asked(&ada),
+            Some("device_1"),
+        )
+        .unwrap();
+        s.record_coordinator_generation(
+            &p.id,
+            quark_systems::GenerationCause::Relaunch,
+            None,
+            false,
+            false,
+            Some("claude"),
+            None,
+        )
+        .unwrap();
+        let device: Option<String> = s
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT provenance_device_id FROM agent_generations",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(device, None);
+    }
+
+    #[test]
+    fn a_coordinator_start_without_a_recorded_person_names_the_person_who_asked() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let bob = oidc("https://id.example", "usr_bob", Some("Bob"));
+        let id = s
+            .record_coordinator_start_by_person(
+                &p.id,
+                quark_systems::GenerationCause::Relaunch,
+                Some(&bob),
+                true,
+            )
+            .unwrap();
+        s.record_coordinator_generation(
+            &p.id,
+            quark_systems::GenerationCause::Relaunch,
+            Some(&id),
+            false,
+            false,
+            Some("claude"),
+            None,
+        )
+        .unwrap();
+        let gens = s.list_agent_generations(&p.id, 10, None, None).unwrap();
+        assert_eq!(
+            gens[0].accountable.as_ref().map(|a| a.source),
+            Some(quark_systems::AccountableSource::Asked)
+        );
+        assert_eq!(
+            gens[0]
+                .accountable
+                .as_ref()
+                .and_then(|a| a.person.as_ref())
+                .and_then(|p| p.name.as_deref()),
+            Some("Bob")
+        );
+    }
+
+    #[test]
+    fn a_relaunch_without_a_held_start_keeps_no_device_from_the_task_start() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let ada = oidc("https://id.example", "usr_ada", Some("Ada"));
+        s.record_task_start(
+            &p.id,
+            "eng_1",
+            StarterInput::Person(&ada),
+            &AccountableInput::Asked(&ada),
+            Some("device_1"),
+        )
+        .unwrap();
+        let task = crate::engine::EngineTask {
+            id: "eng_1".into(),
+            title: "Do it".into(),
+            kind: None,
+            state: quark_systems::TaskState::Running,
+            state_note: None,
+            state_source: None,
+            harness: Some("claude".into()),
+            pull_request_url: None,
+            pull_request_urls: Vec::new(),
+            terminal: None,
+            worktree: None,
+            worktree_at: None,
+            agent_session: None,
+            session_ended: false,
+            host: None,
+            unhealthy: None,
+            unanswered_since: None,
+            steer_working_since: None,
+            parked_at: None,
+            warnings: Vec::new(),
+        };
+        s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
+            .unwrap();
+        s.record_worker_generation(
+            &p.id,
+            "eng_1",
+            "g2",
+            quark_systems::GenerationCause::Relaunch,
+            None,
+            AT,
+            Some("claude"),
+            None,
+            false,
+        )
+        .unwrap();
+        let device: Option<String> = s
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT provenance_device_id FROM agent_generations WHERE generation = 'g2'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(device, None);
+    }
+
+    #[test]
+    fn harness_and_model_survive_being_held() {
+        let s = Store::open_in_memory().unwrap();
+        let p = s
+            .create_project(quark_systems::CreateProject {
+                name: "p".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        s.record_worker_generation(
+            &p.id,
+            "eng_9",
+            "g1",
+            quark_systems::GenerationCause::Spawn,
+            None,
+            AT,
+            Some("codex"),
+            Some("gpt-x"),
+            false,
+        )
+        .unwrap();
+        assert!(s
+            .list_agent_generations(&p.id, 10, None, None)
+            .unwrap()
+            .is_empty());
+        s.record_task_start(
+            &p.id,
+            "eng_9",
+            StarterInput::Coordinator,
+            &AccountableInput::NotKnown,
+            None,
+        )
+        .unwrap();
+        let task = crate::engine::EngineTask {
+            id: "eng_9".into(),
+            title: "Do it".into(),
+            kind: None,
+            state: quark_systems::TaskState::Running,
+            state_note: None,
+            state_source: None,
+            harness: Some("codex".into()),
+            pull_request_url: None,
+            pull_request_urls: Vec::new(),
+            terminal: None,
+            worktree: None,
+            worktree_at: None,
+            agent_session: None,
+            session_ended: false,
+            host: None,
+            unhealthy: None,
+            unanswered_since: None,
+            steer_working_since: None,
+            parked_at: None,
+            warnings: Vec::new(),
+        };
+        s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
+            .unwrap();
+        let gens = s.list_agent_generations(&p.id, 10, None, None).unwrap();
+        assert_eq!(gens.len(), 1);
+        assert_eq!(gens[0].harness.as_deref(), Some("codex"));
+        assert_eq!(gens[0].model.as_deref(), Some("gpt-x"));
     }
 }

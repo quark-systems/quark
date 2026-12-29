@@ -244,12 +244,30 @@ impl Failover {
         note: String,
         lease: &Lease,
     ) -> Result<(), EngineError> {
+        // Quark moved the worker after a rate limit: record the
+        // start under an id carried into the launch.
+        let (store, pid, eid) = (
+            self.store.clone(),
+            ws.project_id.clone(),
+            engine_id.to_owned(),
+        );
+        let start_id = blocking(move || {
+            store.record_generation_start_by_actor(
+                &pid,
+                &eid,
+                quark_systems::GenerationCause::Relaunch,
+                crate::store::attribution::GenerationActor::Quark("failover"),
+            )
+        })
+        .await
+        .ok();
         let action = TaskControl::Relaunch {
             harness: None,
             model: None,
             effort: None,
             note,
             account_env: with_cloud(&ws.project_id, lease.env.clone()),
+            start_id,
         };
         self.engine.control(ws, engine_id, &action).await
     }

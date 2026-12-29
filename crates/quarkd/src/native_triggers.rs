@@ -366,8 +366,16 @@ impl Effects for DaemonEffects {
         text: &str,
     ) -> quark_core::Result<()> {
         let ws = workspace(&self.store, project).await?;
+        let start_id = crate::generation_recorder::note_quark_start(
+            self.store.clone(),
+            project.to_string(),
+            task.to_string(),
+            "trigger",
+            quark_systems::GenerationCause::Wake,
+        )
+        .await;
         self.adapter
-            .send_message(&ws, task.as_str(), text)
+            .send_message(&ws, task.as_str(), text, start_id)
             .await
             .map_err(|e| CoreError::Backend(e.to_string()))
     }

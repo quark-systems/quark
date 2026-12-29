@@ -100,7 +100,10 @@ async fn reads_steers_answers_and_controls_natively() {
     assert!(brief.launch.is_some(), "the generation's launch brief");
 
     // A question becomes a hold with the worker's wording.
-    engine.send_message(&ws, "t1", "ask now").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "ask now", None)
+        .await
+        .unwrap();
     eventually("a decision", async || {
         state(&engine, &ws, "t1").await == TaskState::NeedsDecision
     })
@@ -120,7 +123,10 @@ async fn reads_steers_answers_and_controls_natively() {
         .unwrap();
     assert!(again.entries.is_empty());
 
-    engine.answer(&ws, "t1:k1", "left", "matt").await.unwrap();
+    engine
+        .answer(&ws, "t1:k1", "left", "matt", None)
+        .await
+        .unwrap();
     assert!(engine.holds(&ws).await.unwrap().is_empty());
     eventually("the answer", async || {
         received(&env, "t1", &g.id)
@@ -140,6 +146,7 @@ async fn reads_steers_answers_and_controls_natively() {
                 effort: None,
                 note: "Carry on.".into(),
                 account_env: Vec::new(),
+                start_id: None,
             },
         )
         .await
@@ -147,7 +154,10 @@ async fn reads_steers_answers_and_controls_natively() {
     let g2 = engine.spawn(&ws, "t1").await.unwrap().unwrap();
     assert_ne!(g2.generation, g.id);
 
-    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "ship it", None)
+        .await
+        .unwrap();
     eventually("review", async || {
         state(&engine, &ws, "t1").await == TaskState::InReview
     })
@@ -175,7 +185,7 @@ async fn a_relaunch_hands_an_unanswered_message_to_the_new_worker() {
     let ws = ws(&env);
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
     engine
-        .send_message(&ws, "t1", "fix the empty cart")
+        .send_message(&ws, "t1", "fix the empty cart", None)
         .await
         .unwrap();
     eventually("the message to reach the first worker", async || {
@@ -195,6 +205,7 @@ async fn a_relaunch_hands_an_unanswered_message_to_the_new_worker() {
                 effort: None,
                 note: "Carry on.".into(),
                 account_env: Vec::new(),
+                start_id: None,
             },
         )
         .await
@@ -215,7 +226,10 @@ async fn a_relaunch_hands_an_unanswered_message_to_the_new_worker() {
         quark_systems::TaskMessageStatus::Delivered
     );
     // A report from the new worker answers the handed-over message.
-    engine.send_message(&ws, "t1", "finish").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "finish", None)
+        .await
+        .unwrap();
     eventually("the new worker to answer", async || {
         sup.tick().await.unwrap();
         engine.messages(&ws, "t1").await.is_ok_and(|m| {
@@ -236,22 +250,31 @@ async fn an_answer_after_the_worker_blocked_closes_the_hold() {
     let ws = ws(&env);
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
 
-    engine.send_message(&ws, "t1", "ask now").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "ask now", None)
+        .await
+        .unwrap();
     eventually("a decision", async || {
         state(&engine, &ws, "t1").await == TaskState::NeedsDecision
     })
     .await;
-    engine.send_message(&ws, "t1", "block").await.unwrap();
+    engine.send_message(&ws, "t1", "block", None).await.unwrap();
     eventually("blocked", async || {
         state(&engine, &ws, "t1").await == TaskState::Blocked
     })
     .await;
     assert_eq!(engine.holds(&ws).await.unwrap().len(), 1);
 
-    engine.answer(&ws, "t1:k1", "left", "matt").await.unwrap();
+    engine
+        .answer(&ws, "t1:k1", "left", "matt", None)
+        .await
+        .unwrap();
     assert!(engine.holds(&ws).await.unwrap().is_empty());
     assert_eq!(state(&engine, &ws, "t1").await, TaskState::Blocked);
-    assert!(engine.answer(&ws, "t1:k1", "again", "matt").await.is_err());
+    assert!(engine
+        .answer(&ws, "t1:k1", "again", "matt", None)
+        .await
+        .is_err());
     eventually("the answer", async || {
         received(&env, "t1", &g.id)
             .iter()
@@ -267,9 +290,12 @@ async fn unknown_tasks_and_unserved_operations_are_refused() {
     let engine = NativeEngine::new(env.log(), sup);
     let ws = ws(&env);
     assert!(engine.snapshot(&ws).await.unwrap().tasks.is_empty());
-    assert!(engine.send_message(&ws, "nope", "hi").await.is_err());
-    assert!(engine.answer(&ws, "nope:k", "x", "m").await.is_err());
-    assert!(engine.answer(&ws, "no-colon", "x", "m").await.is_err());
+    assert!(engine.send_message(&ws, "nope", "hi", None).await.is_err());
+    assert!(engine.answer(&ws, "nope:k", "x", "m", None).await.is_err());
+    assert!(engine
+        .answer(&ws, "no-colon", "x", "m", None)
+        .await
+        .is_err());
     assert!(engine
         .merge_pull_request(&ws, "t", "https://github.com/o/r/pull/1", None)
         .await
@@ -781,7 +807,10 @@ async fn a_task_whose_pull_requests_all_closed_fails() {
     let engine = NativeEngine::new(env.log(), sup.clone());
     let ws = ws(&env);
     sup.spawn(env.request("t1")).await.unwrap();
-    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "ship it", None)
+        .await
+        .unwrap();
     eventually("review", async || {
         state(&engine, &ws, "t1").await == TaskState::InReview
     })
@@ -809,7 +838,10 @@ async fn a_stray_pull_request_does_not_keep_a_merged_task_open() {
     let stray = "https://github.com/o/r/pull/226";
     let (p, t) = (ProjectId::from(ws.project_id.as_str()), TaskId::from("t1"));
     assert!(sup.record_pull_request(&p, &t, stray).await.unwrap());
-    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "ship it", None)
+        .await
+        .unwrap();
     eventually("review", async || {
         state(&engine, &ws, "t1").await == TaskState::InReview
     })
@@ -858,13 +890,19 @@ async fn a_cancelled_tasks_pull_request_still_merges_and_lands_it() {
     let ws = ws(&env);
 
     sup.spawn(env.request("t1")).await.unwrap();
-    engine.send_message(&ws, "t1", "commit").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "commit", None)
+        .await
+        .unwrap();
     eventually("a commit", async || {
         sha(&env.repo, "quark/t1") != sha(&env.repo, "main")
     })
     .await;
     common::git(&env.repo, &["push", "-q", "origin", "quark/t1"]);
-    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "ship it", None)
+        .await
+        .unwrap();
     eventually("review", async || {
         state(&engine, &ws, "t1").await == TaskState::InReview
     })
@@ -931,13 +969,19 @@ async fn merges_through_the_gates_and_the_guard_then_lands_the_task() {
 
     // The worker commits, pushes its branch and opens pull request 7.
     sup.spawn(env.request("t1")).await.unwrap();
-    engine.send_message(&ws, "t1", "commit").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "commit", None)
+        .await
+        .unwrap();
     eventually("a commit", async || {
         sha(&env.repo, "quark/t1") != sha(&env.repo, "main")
     })
     .await;
     common::git(&env.repo, &["push", "-q", "origin", "quark/t1"]);
-    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "ship it", None)
+        .await
+        .unwrap();
     eventually("review", async || {
         state(&engine, &ws, "t1").await == TaskState::InReview
     })
@@ -1119,13 +1163,19 @@ async fn standing_approval_merges_a_rebased_head_once_its_checks_pass() {
     })
     .await
     .unwrap();
-    engine.send_message(&ws, "t1", "commit").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "commit", None)
+        .await
+        .unwrap();
     eventually("a commit", async || {
         sha(&env.repo, "quark/t1") != sha(&env.repo, "main")
     })
     .await;
     common::git(&env.repo, &["push", "-q", "origin", "quark/t1"]);
-    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "ship it", None)
+        .await
+        .unwrap();
     eventually("review", async || {
         state(&engine, &ws, "t1").await == TaskState::InReview
     })
@@ -1246,7 +1296,10 @@ async fn a_merge_made_on_the_forge_lands_the_task_and_is_recorded() {
     let engine = NativeEngine::with_forge(log.clone(), sup.clone(), forge.clone());
     let ws = ws(&env);
     sup.spawn(env.request("t1")).await.unwrap();
-    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "ship it", None)
+        .await
+        .unwrap();
     eventually("review", async || {
         state(&engine, &ws, "t1").await == TaskState::InReview
     })
@@ -1319,13 +1372,19 @@ async fn a_red_main_becomes_a_hold_that_merge_anyway_overrides() {
     let ws = ws(&env);
 
     sup.spawn(env.request("t1")).await.unwrap();
-    engine.send_message(&ws, "t1", "commit").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "commit", None)
+        .await
+        .unwrap();
     eventually("a commit", async || {
         sha(&env.repo, "quark/t1") != sha(&env.repo, "main")
     })
     .await;
     common::git(&env.repo, &["push", "-q", "origin", "quark/t1"]);
-    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "ship it", None)
+        .await
+        .unwrap();
     eventually("review", async || {
         state(&engine, &ws, "t1").await == TaskState::InReview
     })
@@ -1363,9 +1422,12 @@ async fn a_red_main_becomes_a_hold_that_merge_anyway_overrides() {
     assert!(hold.task_id.is_none());
 
     // Only "merge anyway" overrides.
-    assert!(engine.answer(&ws, &hold.id, "wait", "matt").await.is_err());
+    assert!(engine
+        .answer(&ws, &hold.id, "wait", "matt", None)
+        .await
+        .is_err());
     engine
-        .answer(&ws, &hold.id, "Merge anyway", "matt")
+        .answer(&ws, &hold.id, "Merge anyway", "matt", None)
         .await
         .unwrap();
     assert!(!engine
@@ -1670,7 +1732,7 @@ async fn switches_a_coordinators_agent_resumed_and_by_handoff() {
     // model. It has no conversation to resume, so it starts fresh with a
     // handoff file.
     let s = store
-        .start_switch(&project.id, &agent("opus"), SwitchKind::Resume)
+        .start_switch(&project.id, &agent("opus"), SwitchKind::Resume, None)
         .unwrap();
     switches.pass().await;
     let all = starts(dir, 2).await;
@@ -1695,7 +1757,7 @@ async fn switches_a_coordinators_agent_resumed_and_by_handoff() {
     // A handoff: the running coordinator is asked to wrap up first, and the
     // switch waits for its turn to end.
     let s = store
-        .start_switch(&project.id, &agent("haiku"), SwitchKind::Handoff)
+        .start_switch(&project.id, &agent("haiku"), SwitchKind::Handoff, None)
         .unwrap();
     switches.pass().await;
     assert_eq!(
@@ -1858,6 +1920,7 @@ async fn workers_have_terminals_that_follow_relaunches() {
                 effort: None,
                 note: "Carry on.".into(),
                 account_env: Vec::new(),
+                start_id: None,
             },
         )
         .await
@@ -1899,7 +1962,7 @@ async fn reports_unhealthy_workers_and_unanswered_steers() {
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
 
     engine
-        .send_message(&ws, "t1", "still there?")
+        .send_message(&ws, "t1", "still there?", None)
         .await
         .unwrap();
     eventually("the steer", async || {
@@ -1970,13 +2033,15 @@ async fn a_hung_in_review_worker_is_nudged_then_the_coordinator_is_woken() {
             sup.tick().await.unwrap();
         }
     };
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
     })
     .await;
-    sup.steer(&p, &t, "fix the review comment").await.unwrap();
+    sup.steer(&p, &t, "fix the review comment", None)
+        .await
+        .unwrap();
     eventually("the steer", async || {
         received(&env, "t1", &g.id)
             .iter()
@@ -2027,13 +2092,15 @@ async fn a_nudged_in_review_worker_that_carries_on_is_not_reported() {
     );
     let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
     })
     .await;
-    sup.steer(&p, &t, "fix the review comment").await.unwrap();
+    sup.steer(&p, &t, "fix the review comment", None)
+        .await
+        .unwrap();
     eventually("the steer", async || {
         received(&env, "t1", &g.id)
             .iter()
@@ -2124,13 +2191,13 @@ async fn a_stopped_mid_worker_is_nudged_woken_and_parked_across_restarts() {
                 .unwrap();
         }
     };
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
     })
     .await;
-    sup.steer(&p, &t, "resume the review").await.unwrap();
+    sup.steer(&p, &t, "resume the review", None).await.unwrap();
     eventually("the steer", async || {
         sup.tick().await.unwrap();
         received(&env, "t1", &g.id).contains(&"resume the review".to_string())
@@ -2220,13 +2287,13 @@ async fn a_parked_stopped_mid_worker_still_holds_the_merge_until_done() {
     let ws = ws(&env);
     let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
     })
     .await;
-    sup.steer(&p, &t, "resume the review").await.unwrap();
+    sup.steer(&p, &t, "resume the review", None).await.unwrap();
     eventually("the steer", async || {
         sup.tick().await.unwrap();
         received(&env, "t1", &g.id).contains(&"resume the review".to_string())
@@ -2254,7 +2321,7 @@ async fn a_parked_stopped_mid_worker_still_holds_the_merge_until_done() {
     assert!(engine.worker_working_after_done(&ws, "t1").await.unwrap());
     assert!(engine.worker_can_answer(&ws, "t1").await.unwrap());
     // Woken by a message (new generation, round kept): held.
-    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.steer(&p, &t, "carry on", None).await.unwrap();
     eventually("woken", async || {
         sup.task(&p, &t).unwrap().1.parked_since().is_none()
     })
@@ -2298,13 +2365,13 @@ async fn a_relaunch_keeps_the_merge_held_until_the_new_worker_reports_done() {
     let ws = ws(&env);
     let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
     })
     .await;
-    sup.steer(&p, &t, "resume the review").await.unwrap();
+    sup.steer(&p, &t, "resume the review", None).await.unwrap();
     eventually("the steer", async || {
         sup.tick().await.unwrap();
         received(&env, "t1", &g.id).contains(&"resume the review".to_string())
@@ -2380,13 +2447,15 @@ async fn a_relaunch_hands_over_the_steer_and_keeps_the_round_until_done() {
     let ws = ws(&env);
     let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
     })
     .await;
-    sup.steer(&p, &t, "look at the cart again").await.unwrap();
+    sup.steer(&p, &t, "look at the cart again", None)
+        .await
+        .unwrap();
     eventually("the steer", async || {
         sup.tick().await.unwrap();
         received(&env, "t1", &g.id).contains(&"look at the cart again".to_string())
@@ -2472,13 +2541,13 @@ async fn a_cancelled_stopped_mid_worker_cannot_answer() {
     let ws = ws(&env);
     let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
     })
     .await;
-    sup.steer(&p, &t, "resume the review").await.unwrap();
+    sup.steer(&p, &t, "resume the review", None).await.unwrap();
     eventually("the steer", async || {
         sup.tick().await.unwrap();
         received(&env, "t1", &g.id).contains(&"resume the review".to_string())
@@ -2517,14 +2586,17 @@ async fn an_in_review_worker_on_a_steer_says_it_is_working_on_a_new_message() {
     let ws = ws(&env);
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
 
-    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "ship it", None)
+        .await
+        .unwrap();
     eventually("review", async || {
         state(&engine, &ws, "t1").await == TaskState::InReview
     })
     .await;
 
     engine
-        .send_message(&ws, "t1", "fix the review comment")
+        .send_message(&ws, "t1", "fix the review comment", None)
         .await
         .unwrap();
     eventually("the steer", async || {
@@ -2593,13 +2665,16 @@ async fn naming_a_pull_request_after_a_steer_still_holds_the_merge() {
     let ws = ws(&env);
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
 
-    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "ship it", None)
+        .await
+        .unwrap();
     eventually("review", async || {
         state(&engine, &ws, "t1").await == TaskState::InReview
     })
     .await;
     engine
-        .send_message(&ws, "t1", "fix the review comment")
+        .send_message(&ws, "t1", "fix the review comment", None)
         .await
         .unwrap();
     eventually("the steer", async || {
@@ -2779,7 +2854,7 @@ async fn a_worker_can_answer_only_while_it_can_still_work() {
 
     sup.spawn(env.request("t1")).await.unwrap();
     engine
-        .send_message(&ws, "t1", "fix the essential thing")
+        .send_message(&ws, "t1", "fix the essential thing", None)
         .await
         .unwrap();
     assert!(engine.worker_can_answer(&ws, "t1").await.unwrap());
@@ -2962,13 +3037,15 @@ async fn fleet_check_nudges_then_wakes_an_in_turn_working_worker() {
     );
     let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
     })
     .await;
-    sup.steer(&p, &t, "resume the review work").await.unwrap();
+    sup.steer(&p, &t, "resume the review work", None)
+        .await
+        .unwrap();
     eventually("working after done", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.working_after_done()
@@ -3015,13 +3092,13 @@ async fn fleet_check_nudges_then_wakes_a_worker_with_an_unread_steer() {
     );
     let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
     })
     .await;
-    sup.steer(&p, &t, "fix the comment").await.unwrap();
+    sup.steer(&p, &t, "fix the comment", None).await.unwrap();
     eventually("the steer delivered", async || {
         sup.tick().await.unwrap();
         received(&env, "t1", &g.id)
@@ -3058,7 +3135,7 @@ async fn fleet_check_leaves_an_in_review_worker_with_nothing_to_do_alone() {
     );
     let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
     sup.spawn(env.request("t1")).await.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -3089,13 +3166,15 @@ async fn an_in_turn_working_worker_is_not_parked_before_the_fleet_check_wakes_th
     );
     let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
     })
     .await;
-    sup.steer(&p, &t, "resume the review work").await.unwrap();
+    sup.steer(&p, &t, "resume the review work", None)
+        .await
+        .unwrap();
     eventually("working after done", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.working_after_done()
@@ -3156,7 +3235,10 @@ async fn an_unanswered_automatic_message_does_not_hold_the_merge() {
     let engine = NativeEngine::new(env.log(), sup.clone());
     let ws = ws(&env);
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    engine
+        .send_message(&ws, "t1", "ship it", None)
+        .await
+        .unwrap();
     eventually("review", async || {
         state(&engine, &ws, "t1").await == TaskState::InReview
     })
@@ -3169,6 +3251,7 @@ async fn an_unanswered_automatic_message_does_not_hold_the_merge() {
             &ws,
             "t1",
             "Your pull request https://github.com/o/r/pull/7 has merge conflicts",
+            None,
         )
         .await
         .unwrap();
@@ -3202,19 +3285,21 @@ async fn fleet_check_nudges_wakes_and_parks_a_resumed_worker_with_a_read_unanswe
     );
     let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
     let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
     })
     .await;
-    sup.steer(&p, &t, "resume the review work").await.unwrap();
+    sup.steer(&p, &t, "resume the review work", None)
+        .await
+        .unwrap();
     eventually("working after done", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.working_after_done()
     })
     .await;
-    sup.steer(&p, &t, "fix the comment").await.unwrap();
+    sup.steer(&p, &t, "fix the comment", None).await.unwrap();
     eventually("the steer delivered", async || {
         sup.tick().await.unwrap();
         received(&env, "t1", &first.id)
@@ -3373,7 +3458,7 @@ async fn cancelling_a_queued_task_never_starts_it() {
 
     // Steering or relaunching a queued task says it has no worker yet.
     let err = engine
-        .send_message(&ws, "fix-the-parser-2", "hurry")
+        .send_message(&ws, "fix-the-parser-2", "hurry", None)
         .await
         .unwrap_err();
     assert!(
@@ -3390,6 +3475,7 @@ async fn cancelling_a_queued_task_never_starts_it() {
                 effort: None,
                 note: String::new(),
                 account_env: Vec::new(),
+                start_id: None,
             },
         )
         .await
@@ -3400,7 +3486,7 @@ async fn cancelling_a_queued_task_never_starts_it() {
     );
     // A really unknown task stays not found.
     assert!(matches!(
-        engine.send_message(&ws, "nope", "hi").await,
+        engine.send_message(&ws, "nope", "hi", None).await,
         Err(EngineError::TaskNotFound(_))
     ));
 

@@ -70,7 +70,7 @@ async fn spawn_steer_decide_and_ship() {
     })
     .await;
 
-    sup.steer(&p, &t, "ask now").await.unwrap();
+    sup.steer(&p, &t, "ask now", None).await.unwrap();
     eventually("a decision", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
@@ -83,7 +83,9 @@ async fn spawn_steer_decide_and_ship() {
     assert_eq!(ask.status(), SteerStatus::Answered);
     assert!(ask.delivered_at.is_some() && ask.answered_at >= ask.delivered_at);
 
-    sup.answer(&p, &t, "k1", "left", "user").await.unwrap();
+    sup.answer(&p, &t, "k1", "left", "user", None)
+        .await
+        .unwrap();
     assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
     eventually("the answer", async || {
         received(&env, "t1", &g.id)
@@ -92,7 +94,7 @@ async fn spawn_steer_decide_and_ship() {
     })
     .await;
 
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -124,7 +126,9 @@ async fn steer_now_interrupts_the_turn_then_sends_the_message() {
     })
     .await;
 
-    sup.steer_now(&p, &t, "stop and rebase").await.unwrap();
+    sup.steer_now(&p, &t, "stop and rebase", None)
+        .await
+        .unwrap();
     eventually("the message", async || {
         received(&env, "t1", &g.id)
             .iter()
@@ -160,7 +164,7 @@ async fn daemon_crash_adopts_the_running_worker() {
     assert_eq!(record.state, TaskState::Running);
     assert_eq!(worker.current.unwrap().id, g.id);
 
-    sup.steer(&p, &t, "still there?").await.unwrap();
+    sup.steer(&p, &t, "still there?", None).await.unwrap();
     eventually("the steer", async || {
         received(&env, "t1", &g.id)
             .iter()
@@ -181,7 +185,9 @@ async fn lost_sessions_are_relaunched_with_waiting_messages() {
     let pty = Arc::new(PtySupervisor::new());
     let sup = env.supervisor(pty.clone()).await;
     // A message sent before the supervisor notices: recorded, not lost.
-    sup.steer(&p, &t, "remember the schema").await.unwrap();
+    sup.steer(&p, &t, "remember the schema", None)
+        .await
+        .unwrap();
     sup.recover().await.unwrap();
     // Recovery runs as a background job: wait for a pass to notice
     // the exit (and start the job) rather than asserting on one tick.
@@ -273,7 +279,9 @@ async fn lost_sessions_resume_their_conversation() {
         .supervisor(Arc::new(PtySupervisor::new()))
         .await
         .with_conversations(Arc::new(Logged));
-    sup.steer(&p, &t, "remember the schema").await.unwrap();
+    sup.steer(&p, &t, "remember the schema", None)
+        .await
+        .unwrap();
     sup.recover().await.unwrap();
     new_generation(&sup, &p, &t, &first.id).await;
 
@@ -301,7 +309,7 @@ async fn died_with_read_and_unread(env: &Env) -> (ProjectId, TaskId) {
     let (p, t) = ids("t1");
     let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
     let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "read me").await.unwrap();
+    sup.steer(&p, &t, "read me", None).await.unwrap();
     eventually("the first message", async || {
         received(env, "t1", &first.id).contains(&"read me".to_string())
     })
@@ -324,7 +332,7 @@ async fn died_with_read_and_unread(env: &Env) -> (ProjectId, TaskId) {
     let read = w.steers.iter().find(|s| s.text == "read me").unwrap();
     assert_eq!(read.status(), SteerStatus::Read);
     // Delivered, but no turn starts on it.
-    sup.steer(&p, &t, "never read me").await.unwrap();
+    sup.steer(&p, &t, "never read me", None).await.unwrap();
     eventually("the second message", async || {
         received(env, "t1", &first.id).contains(&"never read me".to_string())
     })
@@ -414,7 +422,7 @@ async fn a_replacement_that_reports_done_at_once_stays_answered() {
     let sup = Arc::new(env.supervisor(pty.clone()).await);
     let (p, t) = ids("t1");
     let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "fix it").await.unwrap();
+    sup.steer(&p, &t, "fix it", None).await.unwrap();
     eventually("the message to reach the first worker", async || {
         received(&env, "t1", &first.id).contains(&"fix it".to_string())
     })
@@ -709,7 +717,7 @@ async fn a_dead_opencode_server_is_recovered_and_a_live_elsewhere_session_is_hel
     );
     // A message sent while held is not lost: it reaches the
     // resumed worker after the hold ends.
-    sup2.steer(&p, &t, "check the hold").await.unwrap();
+    sup2.steer(&p, &t, "check the hold", None).await.unwrap();
     // The other server's run ends (mark clears): recovered, healthy.
     {
         let con = rusqlite::Connection::open(&db).unwrap();
@@ -781,7 +789,7 @@ async fn a_dead_server_after_a_restart_is_recovered_without_a_hold() {
     known.keep(&id);
     // Second turn: a steer the worker reads (the fake agent reports
     // `working`), so the generation is proven to have run.
-    sup.steer(&p, &t, "resume now").await.unwrap();
+    sup.steer(&p, &t, "resume now", None).await.unwrap();
     eventually("the steer read", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t)
@@ -1030,7 +1038,7 @@ async fn a_moved_claim_during_the_hold_stays_held_until_the_mark_clears() {
     // A steer the worker reads moves its last busy signal, so a
     // claim 1 s past it (but before the first Gone) is "cannot
     // tell", not this worker's own turn.
-    sup.steer(&p, &t, "resume now").await.unwrap();
+    sup.steer(&p, &t, "resume now", None).await.unwrap();
     eventually("the steer read", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t)
@@ -1150,7 +1158,7 @@ async fn a_moved_claim_that_stands_still_stays_held() {
     let first = sup.spawn(req).await.unwrap().current.unwrap();
     let id = first.agent_session.clone().expect("a session id");
     known.keep(&id);
-    sup.steer(&p, &t, "resume now").await.unwrap();
+    sup.steer(&p, &t, "resume now", None).await.unwrap();
     eventually("the steer read", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t)
@@ -1272,7 +1280,7 @@ async fn an_unmoved_cannot_tell_recovers_after_the_hold_without_a_report() {
     let first = sup.spawn(req).await.unwrap().current.unwrap();
     let id = first.agent_session.clone().expect("a session id");
     known.keep(&id);
-    sup.steer(&p, &t, "resume now").await.unwrap();
+    sup.steer(&p, &t, "resume now", None).await.unwrap();
     eventually("the steer read", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t)
@@ -2526,7 +2534,7 @@ async fn crashing_worker_is_recovered_then_failed() {
     let (p, t) = ids("t1");
     sup.spawn(env.request("t1")).await.unwrap();
 
-    sup.steer(&p, &t, "crash").await.unwrap();
+    sup.steer(&p, &t, "crash", None).await.unwrap();
     eventually("one recovery", async || {
         sup.tick().await.unwrap();
         let w = sup.task(&p, &t).unwrap().1;
@@ -2541,7 +2549,7 @@ async fn crashing_worker_is_recovered_then_failed() {
     })
     .await;
 
-    sup.steer(&p, &t, "crash again").await.unwrap();
+    sup.steer(&p, &t, "crash again", None).await.unwrap();
     eventually("failure", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::Failed
@@ -2560,7 +2568,7 @@ async fn a_fast_exit_fails_without_recovering() {
     let (p, t) = ids("t1");
     sup.spawn(env.request("t1")).await.unwrap();
 
-    sup.steer(&p, &t, "crash").await.unwrap();
+    sup.steer(&p, &t, "crash", None).await.unwrap();
     eventually("failure", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::Failed
@@ -2593,7 +2601,7 @@ async fn the_same_screen_twice_stops_recovering() {
     let (p, t) = ids("t1");
     sup.spawn(env.request("t1")).await.unwrap();
 
-    sup.steer(&p, &t, "crash").await.unwrap();
+    sup.steer(&p, &t, "crash", None).await.unwrap();
     eventually("one recovery", async || {
         sup.tick().await.unwrap();
         let w = sup.task(&p, &t).unwrap().1;
@@ -2603,7 +2611,7 @@ async fn the_same_screen_twice_stops_recovering() {
 
     // The relaunched worker dies on the same screen (the same steer,
     // so the fake agent prints the same crash line): stop, do not loop.
-    sup.steer(&p, &t, "crash").await.unwrap();
+    sup.steer(&p, &t, "crash", None).await.unwrap();
     eventually("failure", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::Failed
@@ -2627,7 +2635,7 @@ async fn cancel_keeps_work_and_teardown_never_discards_it() {
         sup.teardown(&p, &t).await,
         Err(CoreError::Refused(_))
     ));
-    sup.steer(&p, &t, "commit").await.unwrap();
+    sup.steer(&p, &t, "commit", None).await.unwrap();
     eventually("a commit", async || {
         git(&path, &["rev-list", "--count", "main..HEAD"]).trim() == "1"
     })
@@ -2664,7 +2672,7 @@ async fn cancel_withdraws_questions_and_an_old_answer_never_relaunches() {
     let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
     let (p, t) = ids("t1");
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ask now").await.unwrap();
+    sup.steer(&p, &t, "ask now", None).await.unwrap();
     eventually("a decision", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
@@ -2680,7 +2688,7 @@ async fn cancel_withdraws_questions_and_an_old_answer_never_relaunches() {
     );
 
     assert!(matches!(
-        sup.answer(&p, &t, "k1", "left", "user").await,
+        sup.answer(&p, &t, "k1", "left", "user", None).await,
         Err(CoreError::Refused(_))
     ));
     let t1 = sup.tick().await.unwrap();
@@ -2735,7 +2743,7 @@ async fn a_removed_pull_request_stays_off_the_task_and_no_longer_holds_it() {
     assert!(!sup.record_pull_request(&p, &t, url).await.unwrap());
 
     // In review on one pull request; without it there is nothing to land.
-    sup.steer(&p, &t, "ship").await.unwrap();
+    sup.steer(&p, &t, "ship", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -2758,7 +2766,7 @@ async fn landed_task_gives_its_worktree_back() {
     let (p, t) = ids("t1");
     let w = sup.spawn(env.request("t1")).await.unwrap();
     let path = w.worktree.unwrap().path;
-    sup.steer(&p, &t, "ship").await.unwrap();
+    sup.steer(&p, &t, "ship", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -2835,12 +2843,12 @@ async fn a_merged_task_gives_back_its_pre_squash_worktree_by_itself() {
     let (p, t) = ids("t1");
     let w = sup.spawn(env.request("t1")).await.unwrap();
     let path = w.worktree.unwrap().path;
-    sup.steer(&p, &t, "commit").await.unwrap();
+    sup.steer(&p, &t, "commit", None).await.unwrap();
     eventually("a commit", async || {
         git(&path, &["rev-list", "--count", "main..HEAD"]).trim() == "1"
     })
     .await;
-    sup.steer(&p, &t, "ship").await.unwrap();
+    sup.steer(&p, &t, "ship", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -3276,7 +3284,7 @@ async fn a_warm_up_turn_end_does_not_answer_a_handed_over_message() {
     let sup = Arc::new(env.supervisor(pty.clone()).await);
     let (p, t) = ids("t1");
     let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "fix it").await.unwrap();
+    sup.steer(&p, &t, "fix it", None).await.unwrap();
     eventually("the message to reach the first worker", async || {
         received(&env, "t1", &first.id).contains(&"fix it".to_string())
     })
@@ -3715,7 +3723,7 @@ async fn an_opencode_workers_turn_signals_show_it_busy_and_idle() {
     };
     let status = |w: &quark_supervisor::Worker, n: usize| w.steers[n].status();
     assert!(signal("busy").await.current.unwrap().in_turn);
-    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.steer(&p, &t, "while busy", None).await.unwrap();
     // Read in the middle of the turn, which goes on.
     let w = signal("busy").await;
     assert_eq!(status(&w, 0), quark_supervisor::SteerStatus::Read);
@@ -3724,7 +3732,7 @@ async fn an_opencode_workers_turn_signals_show_it_busy_and_idle() {
     assert_eq!(status(&w, 0), quark_supervisor::SteerStatus::Answered);
     assert!(!w.current.unwrap().in_turn);
 
-    sup.steer(&p, &t, "while idle").await.unwrap();
+    sup.steer(&p, &t, "while idle", None).await.unwrap();
     let w = signal("busy").await;
     assert_eq!(status(&w, 1), quark_supervisor::SteerStatus::Read);
     assert!(w.current.unwrap().in_turn);
@@ -3794,7 +3802,7 @@ async fn a_status_line_written_before_a_steer_does_not_answer_it() {
         std::fs::read_to_string(g.dir.join("status")).is_ok_and(|s| s.contains("working: on it"))
     })
     .await;
-    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.steer(&p, &t, "while busy", None).await.unwrap();
     let signal = async |name: &str| {
         let envelope = quark_core::worker::WorkerEnvelope {
             task: t.clone(),
@@ -3850,7 +3858,7 @@ async fn a_status_line_written_between_typing_and_the_record_does_not_answer() {
         });
     let (p, t) = ids("t1");
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.steer(&p, &t, "while busy", None).await.unwrap();
     sup.tick().await.unwrap();
     assert_eq!(
         sup.task(&p, &t).unwrap().1.steers[0].status(),
@@ -3880,7 +3888,7 @@ async fn a_gap_line_does_not_answer_after_a_restart() {
         }));
     let (p, t) = ids("t1");
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.steer(&p, &t, "while busy", None).await.unwrap();
     drop(sup);
     let sup = env.supervisor(pty.clone()).await;
     sup.tick().await.unwrap();
@@ -3915,8 +3923,8 @@ async fn a_gap_line_answers_neither_of_several_messages_in_a_row() {
         });
     let (p, t) = ids("t1");
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "first").await.unwrap();
-    sup.steer(&p, &t, "second").await.unwrap();
+    sup.steer(&p, &t, "first", None).await.unwrap();
+    sup.steer(&p, &t, "second", None).await.unwrap();
     sup.tick().await.unwrap();
     let w = sup.task(&p, &t).unwrap().1;
     assert_eq!(w.steers.len(), 2);
@@ -3956,7 +3964,7 @@ async fn a_replaced_status_file_in_the_gap_does_not_answer() {
         "working: a long line that the poll before delivery consumes",
     );
     sup.tick().await.unwrap();
-    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.steer(&p, &t, "while busy", None).await.unwrap();
     sup.tick().await.unwrap();
     assert_eq!(
         sup.task(&p, &t).unwrap().1.steers[0].status(),
@@ -3992,7 +4000,7 @@ async fn a_cut_status_file_in_the_gap_does_not_answer_until_past_the_mark() {
         "working: a long line that the poll before delivery consumes",
     );
     sup.tick().await.unwrap();
-    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.steer(&p, &t, "while busy", None).await.unwrap();
     sup.tick().await.unwrap();
     assert_eq!(
         sup.task(&p, &t).unwrap().1.steers[0].status(),
@@ -4020,7 +4028,7 @@ async fn a_status_file_cut_after_delivery_answers_from_the_new_contents() {
         "working: a long line that the poll before delivery consumes",
     );
     sup.tick().await.unwrap();
-    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.steer(&p, &t, "while busy", None).await.unwrap();
     sup.tick().await.unwrap();
     assert_eq!(
         sup.task(&p, &t).unwrap().1.steers[0].status(),
@@ -4053,8 +4061,8 @@ async fn two_marks_over_one_cut_do_not_answer_either_message() {
         "working: a long line that the poll before delivery consumes",
     );
     sup.tick().await.unwrap();
-    sup.steer(&p, &t, "first").await.unwrap();
-    sup.steer(&p, &t, "second").await.unwrap();
+    sup.steer(&p, &t, "first", None).await.unwrap();
+    sup.steer(&p, &t, "second", None).await.unwrap();
     sup.tick().await.unwrap();
     let w = sup.task(&p, &t).unwrap().1;
     assert!(
@@ -4103,8 +4111,8 @@ async fn two_marks_over_one_cut_on_a_worker_host_answer_neither() {
         "working: a long line that the poll before delivery consumes",
     );
     sup.tick().await.unwrap();
-    sup.steer(&p, &t, "first").await.unwrap();
-    sup.steer(&p, &t, "second").await.unwrap();
+    sup.steer(&p, &t, "first", None).await.unwrap();
+    sup.steer(&p, &t, "second", None).await.unwrap();
     sup.tick().await.unwrap();
     let w = sup.task(&p, &t).unwrap().1;
     assert!(
@@ -4141,7 +4149,7 @@ async fn a_gap_line_on_a_worker_host_does_not_answer() {
         .unwrap()
         .current
         .unwrap();
-    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.steer(&p, &t, "while busy", None).await.unwrap();
     sup.tick().await.unwrap();
     assert_eq!(
         sup.task(&p, &t).unwrap().1.steers[0].status(),
@@ -4188,7 +4196,7 @@ async fn a_cut_host_status_file_before_the_steer_keeps_the_gap_guard() {
     sup.tick().await.unwrap();
     std::fs::write(g.dir.join("status"), "working: after the cut\n").unwrap();
     sup.tick().await.unwrap();
-    sup.steer(&p, &t, "while busy").await.unwrap();
+    sup.steer(&p, &t, "while busy", None).await.unwrap();
     sup.tick().await.unwrap();
     assert_eq!(
         sup.task(&p, &t).unwrap().1.steers[0].status(),
@@ -4358,7 +4366,7 @@ async fn quiet_workers_covers_an_in_review_worker_on_a_steer_but_not_one_at_rest
     let (p, t) = ids("t1");
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
 
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -4367,7 +4375,9 @@ async fn quiet_workers_covers_an_in_review_worker_on_a_steer_but_not_one_at_rest
     // In review with nothing to do: not quiet, never nudged.
     assert!(sup.quiet_workers().is_empty());
 
-    sup.steer(&p, &t, "fix the review comment").await.unwrap();
+    sup.steer(&p, &t, "fix the review comment", None)
+        .await
+        .unwrap();
     eventually("the steer", async || {
         received(&env, "t1", &g.id)
             .iter()
@@ -4426,13 +4436,15 @@ async fn an_in_review_worker_whose_screen_keeps_changing_is_not_quiet() {
     let sup = env.supervisor_with(pty.clone(), config).await;
     let (p, t) = ids("t1");
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
     })
     .await;
-    sup.steer(&p, &t, "fix the review comment").await.unwrap();
+    sup.steer(&p, &t, "fix the review comment", None)
+        .await
+        .unwrap();
     eventually("the steer", async || {
         received(&env, "t1", &g.id)
             .iter()
@@ -4499,8 +4511,8 @@ async fn a_stopped_mid_worker_whose_screen_keeps_changing_is_not_quiet_with_park
     let sup = env.supervisor_with(pty.clone(), config).await;
     let (p, t) = ids("t1");
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
-    sup.steer(&p, &t, "resume the review").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
+    sup.steer(&p, &t, "resume the review", None).await.unwrap();
     eventually("both steers read", async || {
         let got = received(&env, "t1", &g.id);
         got.contains(&"ship it".to_string()) && got.contains(&"resume the review".to_string())
@@ -4560,7 +4572,7 @@ async fn a_steer_the_worker_ignores_stays_delivered() {
     let (p, t) = ids("t1");
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
 
-    sup.steer(&p, &t, "are you there?").await.unwrap();
+    sup.steer(&p, &t, "are you there?", None).await.unwrap();
     eventually("the steer", async || {
         received(&env, "t1", &g.id)
             .iter()
@@ -4681,21 +4693,24 @@ async fn a_permission_prompt_on_screen_is_asked_and_answered_there() {
     assert!(key.starts_with("screen-"), "{key}");
 
     // A steer waits: pasted text would land in the prompt.
-    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.steer(&p, &t, "carry on", None).await.unwrap();
     sup.tick().await.unwrap();
     assert_eq!(
         sup.task(&p, &t).unwrap().1.steers[0].status(),
         SteerStatus::Queued
     );
     // One still waiting can be taken back; the worker never gets it.
-    let second = sup.steer(&p, &t, "never mind").await.unwrap();
+    let second = sup.steer(&p, &t, "never mind", None).await.unwrap();
     sup.withdraw(&p, &t, &second).await.unwrap();
     assert_eq!(sup.task(&p, &t).unwrap().1.steers.len(), 1);
     assert!(sup.withdraw(&p, &t, &second).await.is_err());
 
     // An answer that names no choice is refused; one that does is pressed.
-    assert!(sup.answer(&p, &t, &key, "maybe", "user").await.is_err());
-    let said = sup.answer(&p, &t, &key, "1", "user").await.unwrap();
+    assert!(sup
+        .answer(&p, &t, &key, "maybe", "user", None)
+        .await
+        .is_err());
+    let said = sup.answer(&p, &t, &key, "1", "user", None).await.unwrap();
     assert!(said.contains("1. Yes, allow once"), "{said}");
     assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
     // Still drawn until the agent redraws: not asked again.
@@ -4780,7 +4795,7 @@ async fn an_opencode_permission_request_is_asked_and_answered_through_the_plugin
     assert!(record.open_decisions.contains("opencode-perm-per_1"));
 
     // A steer waits while the request is open.
-    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.steer(&p, &t, "carry on", None).await.unwrap();
     sup.tick().await.unwrap();
     assert_eq!(
         sup.task(&p, &t).unwrap().1.steers[0].status(),
@@ -4790,10 +4805,10 @@ async fn an_opencode_permission_request_is_asked_and_answered_through_the_plugin
     // An answer that names no choice is refused; `once` waits for the
     // harness to reply before the question closes.
     assert!(sup
-        .answer(&p, &t, "opencode-perm-per_1", "maybe", "user")
+        .answer(&p, &t, "opencode-perm-per_1", "maybe", "user", None)
         .await
         .is_err());
-    sup.answer(&p, &t, "opencode-perm-per_1", "1", "user")
+    sup.answer(&p, &t, "opencode-perm-per_1", "1", "user", None)
         .await
         .unwrap();
     assert_eq!(
@@ -4823,10 +4838,10 @@ async fn an_opencode_permission_request_is_asked_and_answered_through_the_plugin
     })
     .await;
     assert!(sup
-        .answer(&p, &t, "opencode-perm-per_2", "3", "user")
+        .answer(&p, &t, "opencode-perm-per_2", "3", "user", None)
         .await
         .is_err());
-    sup.answer(&p, &t, "opencode-perm-per_2", "2", "user")
+    sup.answer(&p, &t, "opencode-perm-per_2", "2", "user", None)
         .await
         .unwrap();
     assert_eq!(
@@ -4844,7 +4859,7 @@ async fn an_opencode_permission_request_is_asked_and_answered_through_the_plugin
         sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
     })
     .await;
-    sup.answer(&p, &t, "opencode-perm-per_3", "always", "user")
+    sup.answer(&p, &t, "opencode-perm-per_3", "always", "user", None)
         .await
         .unwrap();
     assert_eq!(
@@ -4926,7 +4941,7 @@ async fn a_harness_form_is_asked_steers_wait_and_the_answer_goes_by_id() {
         .open_decisions
         .contains("form:form_1"));
     // A steer waits, and its result says so.
-    let waited = sup.steer(&p, &t, "carry on").await.unwrap();
+    let waited = sup.steer(&p, &t, "carry on", None).await.unwrap();
     assert!(waited.contains("waiting on form:form_1"), "{waited}");
     sup.tick().await.unwrap();
     assert_eq!(
@@ -4935,11 +4950,11 @@ async fn a_harness_form_is_asked_steers_wait_and_the_answer_goes_by_id() {
     );
     // A choice the form did not offer is refused; the question stays.
     assert!(sup
-        .answer(&p, &t, "form:form_1", "Maybe", "user")
+        .answer(&p, &t, "form:form_1", "Maybe", "user", None)
         .await
         .is_err());
     assert!(sup
-        .answer(&p, &t, "form:form_1", "Approve", "user")
+        .answer(&p, &t, "form:form_1", "Approve", "user", None)
         .await
         .is_ok());
     assert_eq!(
@@ -5035,7 +5050,7 @@ async fn two_forms_from_two_subagent_sessions_are_both_answerable_in_either_orde
         // Each question woke the coordinator once: one `Ask` per key.
         assert_eq!(asks_for(&env, "form:form_a").await, 1);
         assert_eq!(asks_for(&env, "form:form_b").await, 1);
-        sup.steer(&p, &t, "carry on").await.unwrap();
+        sup.steer(&p, &t, "carry on", None).await.unwrap();
         sup.tick().await.unwrap();
         assert_eq!(
             sup.task(&p, &t).unwrap().1.steers[0].status(),
@@ -5046,7 +5061,7 @@ async fn two_forms_from_two_subagent_sessions_are_both_answerable_in_either_orde
         } else {
             ("form_b", "ses_grandchild", "form_a", "ses_child")
         };
-        sup.answer(&p, &t, &format!("form:{first_id}"), "Approve", "user")
+        sup.answer(&p, &t, &format!("form:{first_id}"), "Approve", "user", None)
             .await
             .unwrap();
         say(&sup, &g.id, form_replied(first_id, first_session)).await;
@@ -5059,9 +5074,16 @@ async fn two_forms_from_two_subagent_sessions_are_both_answerable_in_either_orde
         })
         .await;
         // Still answerable after the first closed.
-        sup.answer(&p, &t, &format!("form:{second_id}"), "Approve", "user")
-            .await
-            .unwrap();
+        sup.answer(
+            &p,
+            &t,
+            &format!("form:{second_id}"),
+            "Approve",
+            "user",
+            None,
+        )
+        .await
+        .unwrap();
         say(&sup, &g.id, form_replied(second_id, second_session)).await;
         eventually("the last reply delivers the waiting message", async || {
             sup.tick().await.unwrap();
@@ -5100,7 +5122,8 @@ async fn steer_now_cancels_every_open_form_then_sends() {
     .await;
     let (sp, st) = (p.clone(), t.clone());
     let sender = sup.clone();
-    let sending = tokio::spawn(async move { sender.steer_now(&sp, &st, "stop and rebase").await });
+    let sending =
+        tokio::spawn(async move { sender.steer_now(&sp, &st, "stop and rebase", None).await });
     // The plugin would fetch the cancel requests; stand in for it
     // once both have been asked for.
     eventually("both cancels asked for", async || {
@@ -5174,7 +5197,8 @@ async fn steer_now_refuses_when_a_form_does_not_close() {
     .await;
     let (sp, st) = (p.clone(), t.clone());
     let sender = sup.clone();
-    let sending = tokio::spawn(async move { sender.steer_now(&sp, &st, "stop and rebase").await });
+    let sending =
+        tokio::spawn(async move { sender.steer_now(&sp, &st, "stop and rebase", None).await });
     eventually("both cancels asked for", async || {
         let watcher = sup.clone();
 
@@ -5245,14 +5269,14 @@ async fn a_form_beside_a_permission_request_waits_for_both() {
     .await;
     assert_eq!(asks_for(&env, "form:form_1").await, 1);
     assert_eq!(asks_for(&env, "opencode-perm-per_1").await, 1);
-    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.steer(&p, &t, "carry on", None).await.unwrap();
     sup.tick().await.unwrap();
     assert_eq!(
         sup.task(&p, &t).unwrap().1.steers[0].status(),
         SteerStatus::Queued
     );
     // Close the permission first: the form still holds the message.
-    sup.answer(&p, &t, "opencode-perm-per_1", "1", "user")
+    sup.answer(&p, &t, "opencode-perm-per_1", "1", "user", None)
         .await
         .unwrap();
     say(&sup, &g.id, replied("per_1", "once")).await;
@@ -5264,7 +5288,7 @@ async fn a_form_beside_a_permission_request_waits_for_both() {
             && w.steers[0].status() == SteerStatus::Queued
     })
     .await;
-    sup.answer(&p, &t, "form:form_1", "Approve", "user")
+    sup.answer(&p, &t, "form:form_1", "Approve", "user", None)
         .await
         .unwrap();
     say(&sup, &g.id, form_replied("form_1", "ses_child")).await;
@@ -5307,7 +5331,7 @@ async fn a_form_beside_a_worker_ask_waits_for_both() {
     .await;
     assert_eq!(asks_for(&env, "form:form_1").await, 1);
     assert_eq!(asks_for(&env, "k1").await, 1);
-    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.steer(&p, &t, "carry on", None).await.unwrap();
     sup.tick().await.unwrap();
     assert_eq!(
         sup.task(&p, &t).unwrap().1.steers[0].status(),
@@ -5315,7 +5339,9 @@ async fn a_form_beside_a_worker_ask_waits_for_both() {
     );
     // Answering the worker's ask moves the state to Running as before,
     // but the form stays open and the message still waits.
-    sup.answer(&p, &t, "k1", "left", "user").await.unwrap();
+    sup.answer(&p, &t, "k1", "left", "user", None)
+        .await
+        .unwrap();
     eventually("the ask closes, the form stays", async || {
         sup.tick().await.unwrap();
         let (r, w) = sup.task(&p, &t).unwrap();
@@ -5324,7 +5350,7 @@ async fn a_form_beside_a_worker_ask_waits_for_both() {
             && w.steers[0].status() == SteerStatus::Queued
     })
     .await;
-    sup.answer(&p, &t, "form:form_1", "Approve", "user")
+    sup.answer(&p, &t, "form:form_1", "Approve", "user", None)
         .await
         .unwrap();
     say(&sup, &g.id, form_replied("form_1", "ses_main")).await;
@@ -5404,7 +5430,7 @@ async fn a_form_asked_and_closed_in_one_pass_opens_no_decision() {
         );
         assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
         // A waiting message is delivered, not held for a dead form.
-        sup.steer(&p, &t, "carry on").await.unwrap();
+        sup.steer(&p, &t, "carry on", None).await.unwrap();
         eventually("the message is delivered", async || {
             sup.tick().await.unwrap();
             received(&env, "t1", &g.id).iter().any(|l| l == "carry on")
@@ -5448,7 +5474,7 @@ async fn relaunch_closes_an_open_form_and_delivers_to_the_new_worker() {
             .contains("form:form_1")
     })
     .await;
-    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.steer(&p, &t, "carry on", None).await.unwrap();
     sup.tick().await.unwrap();
     assert_eq!(
         sup.task(&p, &t).unwrap().1.steers[0].status(),
@@ -5580,7 +5606,7 @@ async fn a_two_field_form_and_a_form_in_review_stay_in_review() {
     })
     .await;
     assert!(sup
-        .answer(&p, &t, "form:form_1", r#"{"q0":"Approve"}"#, "user")
+        .answer(&p, &t, "form:form_1", r#"{"q0":"Approve"}"#, "user", None)
         .await
         .is_err());
     sup.answer(
@@ -5589,6 +5615,7 @@ async fn a_two_field_form_and_a_form_in_review_stay_in_review() {
         "form:form_1",
         r#"{"q0":"Approve","q1":"Y"}"#,
         "user",
+        None,
     )
     .await
     .unwrap();
@@ -5619,7 +5646,7 @@ async fn a_two_field_form_and_a_form_in_review_stay_in_review() {
     .await;
 
     // In review: a form opens and closes without leaving review.
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -5648,7 +5675,7 @@ async fn a_two_field_form_and_a_form_in_review_stay_in_review() {
     })
     .await;
     assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::InReview);
-    sup.answer(&p, &t, "form:form_2", "Yes", "user")
+    sup.answer(&p, &t, "form:form_2", "Yes", "user", None)
         .await
         .unwrap();
     say(
@@ -5730,7 +5757,7 @@ async fn a_menu_on_screen_without_a_detectable_prompt_still_holds_a_steer() {
     .await;
     // One option only: shows_menu sees it, prompt::detect does not.
     show(&pty, &g.session, "❯ 1. Yes\n").await;
-    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.steer(&p, &t, "carry on", None).await.unwrap();
     sup.tick().await.unwrap();
     assert_eq!(
         sup.task(&p, &t).unwrap().1.steers[0].status(),
@@ -5766,7 +5793,7 @@ async fn a_coordinator_may_not_choose_always_for_a_permission() {
     // `always` outlasts the session: the coordinator must put it to the
     // user, and the question stays open.
     let err = sup
-        .answer(&p, &t, "opencode-perm-per_1", "always", "coordinator")
+        .answer(&p, &t, "opencode-perm-per_1", "always", "coordinator", None)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("ask_user"), "{err}");
@@ -5776,7 +5803,7 @@ async fn a_coordinator_may_not_choose_always_for_a_permission() {
         .permission_answer(&t, &g.id, "per_1")
         .is_none());
     // `once` from the coordinator is fine.
-    sup.answer(&p, &t, "opencode-perm-per_1", "once", "coordinator")
+    sup.answer(&p, &t, "opencode-perm-per_1", "once", "coordinator", None)
         .await
         .unwrap();
     assert_eq!(
@@ -6311,7 +6338,7 @@ async fn a_worker_on_a_worker_host_keeps_its_files_and_environment_there() {
     let (p, t) = ids("t1");
     let m1 = quark_core::HostId::from("m1");
     assert!(sup.busy_on(&m1));
-    sup.steer(&p, &t, "ship").await.unwrap();
+    sup.steer(&p, &t, "ship", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -6695,7 +6722,7 @@ async fn a_failed_prepare_on_wake_fails_the_task_once() {
     let mut req = env.request("t1");
     req.assignment.host = Some(quark_core::HostId::from("m1"));
     let first = sup.spawn(req).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -6703,7 +6730,9 @@ async fn a_failed_prepare_on_wake_fails_the_task_once() {
     .await;
     std::fs::write(there.join("prepare-error"), "the host's harness is broken").unwrap();
     // The steer wakes it, and the wake fails the task with the cause.
-    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     eventually("failed by the wake job", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::Failed
@@ -6786,7 +6815,7 @@ async fn an_unreachable_prepare_on_wake_is_retried_not_failed() {
     let mut req = env.request("t1");
     req.assignment.host = Some(quark_core::HostId::from("m1"));
     let first = sup.spawn(req).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -6795,7 +6824,7 @@ async fn an_unreachable_prepare_on_wake_is_retried_not_failed() {
     std::fs::write(there.join("prepare-unreachable"), "").unwrap();
     // The message is recorded and the wake runs as a background job:
     // its unreachable prepare leaves the task parked for a later try.
-    sup.steer(&p, &t, "fix it").await.unwrap();
+    sup.steer(&p, &t, "fix it", None).await.unwrap();
     eventually("still parked after the unreachable prepare", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -6807,7 +6836,7 @@ async fn an_unreachable_prepare_on_wake_is_retried_not_failed() {
     assert_eq!(worker.current.unwrap().id, first.id);
     // Once the host answers, the next steer wakes it.
     std::fs::remove_file(there.join("prepare-unreachable")).unwrap();
-    sup.steer(&p, &t, "fix it again").await.unwrap();
+    sup.steer(&p, &t, "fix it again", None).await.unwrap();
     unparked(&sup, &p, &t).await;
     let (record, worker) = sup.task(&p, &t).unwrap();
     assert_eq!(record.state, TaskState::InReview);
@@ -6897,7 +6926,7 @@ async fn a_worker_waiting_in_review_is_parked_then_woken_by_a_message() {
     let sup = parking(&env, true).await;
     let (p, t) = ids("t1");
     let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         let (record, w) = sup.task(&p, &t).unwrap();
@@ -6919,7 +6948,9 @@ async fn a_worker_waiting_in_review_is_parked_then_woken_by_a_message() {
     assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
 
     // A message wakes it at once, in its conversation, still in review.
-    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     unparked(&sup, &p, &t).await;
     let (record, w) = sup.task(&p, &t).unwrap();
     assert_eq!(record.state, TaskState::InReview);
@@ -6961,7 +6992,7 @@ async fn a_session_id_worker_is_parked_then_woken_on_the_same_id() {
         .unwrap();
     let id = first.agent_session.clone().unwrap();
     known.keep(&id);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         let (record, w) = sup.task(&p, &t).unwrap();
@@ -6977,7 +7008,9 @@ async fn a_session_id_worker_is_parked_then_woken_on_the_same_id() {
         .exited
         .is_some());
 
-    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     unparked(&sup, &p, &t).await;
     let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_eq!(woken.cause, Cause::Wake);
@@ -7019,8 +7052,8 @@ async fn a_stopped_mid_worker_is_not_parked_while_a_background_command_runs() {
     let g = sup.spawn(req).await.unwrap().current.unwrap();
     let session = g.agent_session.clone().unwrap();
     known.keep(&session);
-    sup.steer(&p, &t, "ship it").await.unwrap();
-    sup.steer(&p, &t, "resume the review").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
+    sup.steer(&p, &t, "resume the review", None).await.unwrap();
     eventually("both steers read", async || {
         let got = received(&env, "t1", &g.id);
         got.contains(&"ship it".to_string()) && got.contains(&"resume the review".to_string())
@@ -7117,8 +7150,8 @@ async fn a_stopped_mid_worker_on_a_host_waits_for_its_background_command() {
     let session = g.agent_session.clone().unwrap();
     std::fs::create_dir_all(&there).unwrap();
     std::fs::write(there.join("opencode-sessions"), format!("{session}\n")).unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
-    sup.steer(&p, &t, "resume the review").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
+    sup.steer(&p, &t, "resume the review", None).await.unwrap();
     eventually("both steers read", async || {
         let got: Vec<String> = std::fs::read_to_string(g.dir.join("received"))
             .unwrap_or_default()
@@ -7195,8 +7228,8 @@ async fn a_second_stop_in_the_same_round_is_not_parked_on_the_first_wake() {
         .with_conversations(Arc::new(Logged));
     let (p, t) = ids("t1");
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
-    sup.steer(&p, &t, "resume the review").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
+    sup.steer(&p, &t, "resume the review", None).await.unwrap();
     eventually("both steers read", async || {
         let got = received(&env, "t1", &g.id);
         got.contains(&"ship it".to_string()) && got.contains(&"resume the review".to_string())
@@ -7278,7 +7311,7 @@ async fn a_parked_worker_waits_for_a_cannot_tell_check_then_wakes_on_the_same_id
         .unwrap();
     let id = first.agent_session.clone().unwrap();
     known.keep(&id);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         let (record, w) = sup.task(&p, &t).unwrap();
@@ -7286,7 +7319,9 @@ async fn a_parked_worker_waits_for_a_cannot_tell_check_then_wakes_on_the_same_id
     })
     .await;
     known.cannot_tell(true);
-    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     assert_eq!(sup.tick().await.unwrap().woken, 0);
     assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
     known.cannot_tell(false);
@@ -7326,7 +7361,7 @@ async fn a_parked_worker_whose_check_cannot_tell_for_good_wakes_fresh() {
         .unwrap();
     let id = first.agent_session.clone().unwrap();
     known.keep(&id);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         let (record, w) = sup.task(&p, &t).unwrap();
@@ -7334,7 +7369,9 @@ async fn a_parked_worker_whose_check_cannot_tell_for_good_wakes_fresh() {
     })
     .await;
     known.cannot_tell(true);
-    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     assert_eq!(sup.tick().await.unwrap().woken, 0);
     past_short_window().await;
     for _ in 0..40 {
@@ -7379,7 +7416,7 @@ async fn opening_a_paused_worker_while_locked_resumes_when_readable() {
         .unwrap();
     let id = first.agent_session.clone().unwrap();
     known.keep(&id);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         let (record, w) = sup.task(&p, &t).unwrap();
@@ -7387,7 +7424,7 @@ async fn opening_a_paused_worker_while_locked_resumes_when_readable() {
     })
     .await;
     known.cannot_tell(true);
-    assert!(!sup.wake_now(&p, &t).await.unwrap());
+    assert!(!sup.wake_now(&p, &t, None).await.unwrap());
     assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
     assert!(sup
         .task(&p, &t)
@@ -7432,7 +7469,7 @@ async fn opening_a_paused_worker_while_locked_for_good_wakes_fresh_once() {
         .unwrap();
     let id = first.agent_session.clone().unwrap();
     known.keep(&id);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         let (record, w) = sup.task(&p, &t).unwrap();
@@ -7440,7 +7477,7 @@ async fn opening_a_paused_worker_while_locked_for_good_wakes_fresh_once() {
     })
     .await;
     known.cannot_tell(true);
-    assert!(!sup.wake_now(&p, &t).await.unwrap());
+    assert!(!sup.wake_now(&p, &t, None).await.unwrap());
     past_short_window().await;
     for _ in 0..40 {
         if sup.tick().await.unwrap().woken == 1 {
@@ -7482,7 +7519,7 @@ async fn a_stale_pending_check_starts_its_window_again() {
         .unwrap();
     let id = first.agent_session.clone().unwrap();
     known.keep(&id);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         let (record, w) = sup.task(&p, &t).unwrap();
@@ -7490,7 +7527,9 @@ async fn a_stale_pending_check_starts_its_window_again() {
     })
     .await;
     known.cannot_tell(true);
-    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     // The wake job asks once, then a tick again: two checks.
     eventually("two checks", async || {
         sup.tick().await.unwrap();
@@ -7543,7 +7582,7 @@ async fn a_withdrawn_message_drops_the_pending_check() {
         .unwrap();
     let id = first.agent_session.clone().unwrap();
     known.keep(&id);
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         let (record, w) = sup.task(&p, &t).unwrap();
@@ -7551,7 +7590,10 @@ async fn a_withdrawn_message_drops_the_pending_check() {
     })
     .await;
     known.cannot_tell(true);
-    let steer_id = sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    let steer_id = sup
+        .steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     eventually("pending check recorded", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.resume_pending().is_some()
@@ -7565,7 +7607,7 @@ async fn a_withdrawn_message_drops_the_pending_check() {
     .await;
     // A new message much later gets a full window again, not the stale one.
     past_short_window().await;
-    sup.steer(&p, &t, "try again").await.unwrap();
+    sup.steer(&p, &t, "try again", None).await.unwrap();
     assert_eq!(sup.tick().await.unwrap().woken, 0);
     // Steer itself asks once, then the tick again: a fresh window, still
     // parked, not fresh. The wake runs as a background job, so the
@@ -7589,7 +7631,7 @@ async fn a_parked_worker_wakes_when_its_decision_is_answered() {
     let sup = parking(&env, true).await;
     let (p, t) = ids("t1");
     sup.spawn(env.request("t1")).await.unwrap();
-    sup.steer(&p, &t, "ask now").await.unwrap();
+    sup.steer(&p, &t, "ask now", None).await.unwrap();
     eventually("parked on its decision", async || {
         sup.tick().await.unwrap();
         let (record, w) = sup.task(&p, &t).unwrap();
@@ -7597,7 +7639,9 @@ async fn a_parked_worker_wakes_when_its_decision_is_answered() {
     })
     .await;
 
-    sup.answer(&p, &t, "k1", "left", "user").await.unwrap();
+    sup.answer(&p, &t, "k1", "left", "user", None)
+        .await
+        .unwrap();
     unparked(&sup, &p, &t).await;
     let (record, w) = sup.task(&p, &t).unwrap();
     assert_eq!(record.state, TaskState::Running);
@@ -7612,12 +7656,47 @@ async fn a_parked_worker_wakes_when_its_decision_is_answered() {
 }
 
 #[tokio::test]
+async fn an_answer_to_a_parked_worker_carries_its_start_id_into_the_wake() {
+    let env = Env::new();
+    let sup = parking(&env, true).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "ask now", None).await.unwrap();
+    eventually("parked on its decision", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::NeedsDecision && w.parked_since().is_some()
+    })
+    .await;
+
+    sup.answer(&p, &t, "k1", "left", "user", Some("start_answer"))
+        .await
+        .unwrap();
+    unparked(&sup, &p, &t).await;
+    let (record, w) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    let woken = w.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    let launches = launched(&env).await;
+    assert_eq!(
+        launches.last(),
+        Some(&(quark_supervisor::Cause::Wake, Some("start_answer".into())))
+    );
+    eventually("the answer", async || {
+        received(&env, "t1", &woken.id)
+            .iter()
+            .any(|l| l == "- Answer to [k1]: left")
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_worker_that_cannot_resume_is_never_parked() {
     let env = Env::new();
     let sup = parking(&env, false).await;
     let (p, t) = ids("t1");
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -7646,13 +7725,15 @@ async fn a_worker_on_a_worker_host_is_parked_and_resumed_there() {
     let mut req = env.request("t1");
     req.assignment.host = Some(quark_core::HostId::from("m1"));
     sup.spawn(req).await.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
     })
     .await;
-    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     unparked(&sup, &p, &t).await;
     let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_eq!(woken.cause, Cause::Wake);
@@ -7851,14 +7932,16 @@ async fn a_session_id_worker_on_a_worker_host_is_parked_when_proven() {
     let id = first.agent_session.clone().unwrap();
     std::fs::create_dir_all(&there).unwrap();
     std::fs::write(there.join("opencode-sessions"), format!("{id}\n")).unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         let (record, w) = sup.task(&p, &t).unwrap();
         record.state == TaskState::InReview && w.parked_since().is_some()
     })
     .await;
-    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     unparked(&sup, &p, &t).await;
     let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_eq!(woken.cause, Cause::Wake);
@@ -7895,7 +7978,7 @@ async fn a_session_id_worker_on_a_worker_host_is_not_parked_without_proof() {
     let g = sup.spawn(req).await.unwrap().current.unwrap();
     std::fs::create_dir_all(&there).unwrap();
     std::fs::write(there.join("session-unknown"), "").unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -7932,7 +8015,7 @@ async fn a_parked_worker_on_a_worker_host_waits_for_a_cannot_tell_check() {
     let id = first.agent_session.clone().unwrap();
     std::fs::create_dir_all(&there).unwrap();
     std::fs::write(there.join("opencode-sessions"), format!("{id}\n")).unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         let (record, w) = sup.task(&p, &t).unwrap();
@@ -7940,7 +8023,9 @@ async fn a_parked_worker_on_a_worker_host_waits_for_a_cannot_tell_check() {
     })
     .await;
     std::fs::write(there.join("session-unknown"), "").unwrap();
-    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
     assert_eq!(sup.tick().await.unwrap().woken, 0);
     assert!(sup.task(&p, &t).unwrap().1.parked_since().is_some());
     std::fs::remove_file(there.join("session-unknown")).unwrap();
@@ -7963,7 +8048,7 @@ async fn a_parked_worker_whose_host_lost_its_worktree_wakes_in_it_restored() {
     let mut req = env.request("t1");
     req.assignment.host = Some(quark_core::HostId::from("m1"));
     let wt = sup.spawn(req).await.unwrap().worktree.unwrap().path;
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
@@ -7972,7 +8057,7 @@ async fn a_parked_worker_whose_host_lost_its_worktree_wakes_in_it_restored() {
     // The host is replaced while the worker is parked: its clone is gone.
     std::fs::remove_dir_all(&wt).unwrap();
     std::fs::write(there.join("conversations-lost"), "").unwrap();
-    sup.steer(&p, &t, "fix the conflict").await.unwrap();
+    sup.steer(&p, &t, "fix the conflict", None).await.unwrap();
     unparked(&sup, &p, &t).await;
     assert!(
         wt.is_dir(),
@@ -8063,7 +8148,7 @@ async fn a_worker_in_review_lost_with_its_host_is_woken_by_a_message() {
     let mut req = env.request("t1");
     req.assignment.host = Some(quark_core::HostId::from("m1"));
     let first = sup.spawn(req).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -8075,7 +8160,7 @@ async fn a_worker_in_review_lost_with_its_host_is_woken_by_a_message() {
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
     })
     .await;
-    sup.steer(&p, &t, "fix the conflict").await.unwrap();
+    sup.steer(&p, &t, "fix the conflict", None).await.unwrap();
     unparked(&sup, &p, &t).await;
     let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
     assert_ne!(woken.id, first.id);
@@ -8089,14 +8174,14 @@ async fn opening_a_parked_workers_terminal_wakes_it_to_wait() {
     let (p, t) = ids("t1");
     sup.spawn(env.request("t1")).await.unwrap();
     // Not parked: nothing to wake.
-    assert!(!sup.wake_now(&p, &t).await.unwrap());
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    assert!(!sup.wake_now(&p, &t, None).await.unwrap());
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("parked in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.parked_since().is_some()
     })
     .await;
-    assert!(sup.wake_now(&p, &t).await.unwrap());
+    assert!(sup.wake_now(&p, &t, None).await.unwrap());
     let (record, w) = sup.task(&p, &t).unwrap();
     assert_eq!(record.state, TaskState::InReview);
     let woken = w.current.unwrap();
@@ -8351,7 +8436,7 @@ async fn a_message_wakes_the_sleeping_host_of_its_worker() {
     let env = Env::new();
     let (sup, host) = asleep(&env).await;
     let (p, t) = ids("t1");
-    let _ = sup.steer(&p, &t, "carry on").await;
+    let _ = sup.steer(&p, &t, "carry on", None).await;
     host.set(false, true);
     // The wake runs as a background job: the host comes up when
     // the job (or the pass) reaches it, not on one tick.
@@ -8377,7 +8462,7 @@ async fn finish_and_end(
     trigger: &str,
 ) {
     let (p, t) = ids(task);
-    sup.steer(&p, &t, trigger).await.unwrap();
+    sup.steer(&p, &t, trigger, None).await.unwrap();
     eventually("done", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::Done
@@ -8405,8 +8490,8 @@ async fn a_message_to_a_finished_worker_restarts_it_resumed() {
     let sup = env.supervisor(pty.clone()).await;
     let (p, t) = ids("t1");
     sup.spawn(env.request("t1")).await.unwrap();
-    sup.steer(&p, &t, "commit it").await.unwrap();
-    sup.steer(&p, &t, "none meant").await.unwrap();
+    sup.steer(&p, &t, "commit it", None).await.unwrap();
+    sup.steer(&p, &t, "none meant", None).await.unwrap();
     // The first supervisor is dropped so the restart runs with a
     // conversation probe that finds one.
     drop(sup);
@@ -8416,7 +8501,7 @@ async fn a_message_to_a_finished_worker_restarts_it_resumed() {
         .with_conversations(Arc::new(Logged));
     finish_and_end(&env, &sup, &pty, "t1", "none meant again").await;
     let before = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
-    sup.steer(&p, &t, "one more thing").await.unwrap();
+    sup.steer(&p, &t, "one more thing", None).await.unwrap();
     let (_, worker) = sup.task(&p, &t).unwrap();
     let new = worker.current.clone().unwrap();
     assert_ne!(new.id, before.id);
@@ -8436,10 +8521,10 @@ async fn a_message_to_a_finished_worker_starts_fresh_without_a_conversation() {
     let sup = env.supervisor(pty.clone()).await;
     let (p, t) = ids("t1");
     sup.spawn(env.request("t1")).await.unwrap();
-    sup.steer(&p, &t, "commit it").await.unwrap();
+    sup.steer(&p, &t, "commit it", None).await.unwrap();
     finish_and_end(&env, &sup, &pty, "t1", "none meant").await;
     let before = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
-    sup.steer(&p, &t, "start again").await.unwrap();
+    sup.steer(&p, &t, "start again", None).await.unwrap();
     let (_, worker) = sup.task(&p, &t).unwrap();
     let new = worker.current.clone().unwrap();
     assert_ne!(new.id, before.id);
@@ -8462,7 +8547,7 @@ async fn a_message_to_a_finished_worker_whose_worktree_is_gone_is_refused() {
     // No commit: the worktree lands and is given back on the next tick.
     finish_and_end(&env, &sup, &pty, "t1", "finish it").await;
     let before = sup.task(&p, &t).unwrap().1.steers.len();
-    let err = sup.steer(&p, &t, "one more thing").await.unwrap_err();
+    let err = sup.steer(&p, &t, "one more thing", None).await.unwrap_err();
     assert!(
         matches!(err, CoreError::Refused(ref m) if m.contains("worktree")),
         "{err}"
@@ -8479,10 +8564,10 @@ async fn a_message_to_a_finished_worker_at_the_worker_limit_is_refused() {
     let sup = env.supervisor_with(pty.clone(), config).await;
     let (p, t) = ids("t1");
     sup.spawn(env.request("t1")).await.unwrap();
-    sup.steer(&p, &t, "commit it").await.unwrap();
+    sup.steer(&p, &t, "commit it", None).await.unwrap();
     finish_and_end(&env, &sup, &pty, "t1", "none meant").await;
     sup.spawn(env.request("t2")).await.unwrap();
-    let err = sup.steer(&p, &t, "one more thing").await.unwrap_err();
+    let err = sup.steer(&p, &t, "one more thing", None).await.unwrap_err();
     assert!(
         matches!(err, CoreError::Refused(ref m) if m.contains("no room")),
         "{err}"
@@ -8496,7 +8581,7 @@ async fn relaunch_restarts_a_finished_task() {
     let sup = env.supervisor(pty.clone()).await;
     let (p, t) = ids("t1");
     sup.spawn(env.request("t1")).await.unwrap();
-    sup.steer(&p, &t, "commit it").await.unwrap();
+    sup.steer(&p, &t, "commit it", None).await.unwrap();
     finish_and_end(&env, &sup, &pty, "t1", "none meant").await;
     let before = sup.task(&p, &t).unwrap().1.current.clone().unwrap();
     let new = sup
@@ -8514,8 +8599,8 @@ async fn done_with_unpushed_commits_is_asked_to_push_once_then_fails() {
     let sup = env.supervisor(pty.clone()).await;
     let (p, t) = ids("t1");
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "commit it").await.unwrap();
-    sup.steer(&p, &t, "finish it").await.unwrap();
+    sup.steer(&p, &t, "commit it", None).await.unwrap();
+    sup.steer(&p, &t, "finish it", None).await.unwrap();
     eventually("asked to push", async || {
         sup.tick().await.unwrap();
         received(&env, "t1", &g.id)
@@ -8524,7 +8609,7 @@ async fn done_with_unpushed_commits_is_asked_to_push_once_then_fails() {
     })
     .await;
     assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
-    sup.steer(&p, &t, "finish it again").await.unwrap();
+    sup.steer(&p, &t, "finish it again", None).await.unwrap();
     eventually("failed plainly", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::Failed
@@ -8571,8 +8656,8 @@ async fn done_on_a_worker_host_with_unpushed_commits_is_asked_then_fails() {
         .unwrap()
         .current
         .unwrap();
-    sup.steer(&p, &t, "commit it").await.unwrap();
-    sup.steer(&p, &t, "finish it").await.unwrap();
+    sup.steer(&p, &t, "commit it", None).await.unwrap();
+    sup.steer(&p, &t, "finish it", None).await.unwrap();
     eventually("asked to push", async || {
         sup.tick().await.unwrap();
         std::fs::read_to_string(g.dir.join("received"))
@@ -8585,7 +8670,7 @@ async fn done_on_a_worker_host_with_unpushed_commits_is_asked_then_fails() {
     })
     .await;
     assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
-    sup.steer(&p, &t, "finish it again").await.unwrap();
+    sup.steer(&p, &t, "finish it again", None).await.unwrap();
     eventually("failed plainly", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::Failed
@@ -8603,8 +8688,8 @@ async fn done_on_a_worker_host_finishes_once_the_commit_is_pushed() {
     let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
     let wt = w.worktree.clone().unwrap();
     let g = w.current.clone().unwrap();
-    sup.steer(&p, &t, "commit it").await.unwrap();
-    sup.steer(&p, &t, "finish it").await.unwrap();
+    sup.steer(&p, &t, "commit it", None).await.unwrap();
+    sup.steer(&p, &t, "finish it", None).await.unwrap();
     eventually("asked to push", async || {
         sup.tick().await.unwrap();
         std::fs::read_to_string(g.dir.join("received"))
@@ -8628,7 +8713,7 @@ async fn done_on_a_worker_host_finishes_once_the_commit_is_pushed() {
     );
     git(&env.repo, &["push", "-q", "origin", "main"]);
     git(&wt.path, &["push", "-q", "-u", "origin", "quark/t1"]);
-    sup.steer(&p, &t, "finish it again").await.unwrap();
+    sup.steer(&p, &t, "finish it again", None).await.unwrap();
     eventually("done", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::Done
@@ -8652,8 +8737,8 @@ async fn done_on_a_worker_host_finishes_when_the_check_cannot_be_made() {
         let sup = host_supervisor(&env, &pty, there).await;
         let (p, t) = ids("t1");
         sup.spawn(host_request(&env, "t1")).await.unwrap();
-        sup.steer(&p, &t, "commit it").await.unwrap();
-        sup.steer(&p, &t, "finish it").await.unwrap();
+        sup.steer(&p, &t, "commit it", None).await.unwrap();
+        sup.steer(&p, &t, "finish it", None).await.unwrap();
         eventually("done despite the unmade check", async || {
             sup.tick().await.unwrap();
             sup.task(&p, &t).unwrap().0.state == TaskState::Done
@@ -8685,7 +8770,7 @@ async fn local_work_on_a_worker_host_asks_the_host_and_errors_when_it_cannot() {
     let (p, t) = ids("t1");
     let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
     let wt = w.worktree.clone().unwrap();
-    sup.steer(&p, &t, "commit it").await.unwrap();
+    sup.steer(&p, &t, "commit it", None).await.unwrap();
     eventually("a commit", async || {
         sup.tick().await.unwrap();
         git(&wt.path, &["rev-list", "--count", "main..HEAD"]).trim() == "1"
@@ -8780,7 +8865,7 @@ async fn local_work_on_a_worker_host_asks_the_host_and_errors_when_it_cannot() {
     // In review, the turn is over: a clean answer asked then is
     // trusted while asleep.
     std::fs::remove_file(there.join("asleep")).unwrap();
-    sup.steer(&p, &t, "ship").await.unwrap();
+    sup.steer(&p, &t, "ship", None).await.unwrap();
     eventually("in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -8810,7 +8895,7 @@ async fn local_work_on_a_worker_host_asks_the_host_and_errors_when_it_cannot() {
     assert!(clean.commits.is_empty(), "{clean:?}");
     // A steer drops kept answers.
     std::fs::remove_file(there.join("asleep")).unwrap();
-    sup.steer(&p, &t, "check again").await.unwrap();
+    sup.steer(&p, &t, "check again", None).await.unwrap();
     std::fs::write(there.join("asleep"), "").unwrap();
     assert_eq!(
         sup.local_work_on_host(
@@ -8833,7 +8918,7 @@ async fn warm_asks_only_after_the_turn_and_trusts_it_while_asleep() {
     let (p, t) = ids("t1");
     let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
     let wt = w.worktree.clone().unwrap();
-    sup.steer(&p, &t, "commit it").await.unwrap();
+    sup.steer(&p, &t, "commit it", None).await.unwrap();
     eventually("a commit", async || {
         sup.tick().await.unwrap();
         git(&wt.path, &["rev-list", "--count", "main..HEAD"]).trim() == "1"
@@ -8866,7 +8951,7 @@ async fn warm_asks_only_after_the_turn_and_trusts_it_while_asleep() {
     git(&wt.path, &["push", "-q", "-u", "origin", "quark/t1"]);
     // Done: the turn is over, so the refresh asks and keeps a
     // trusted clean answer for this head.
-    sup.steer(&p, &t, "finish it").await.unwrap();
+    sup.steer(&p, &t, "finish it", None).await.unwrap();
     eventually("done", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::Done
@@ -8928,7 +9013,7 @@ async fn a_steer_drops_the_answer_and_the_refresh_asks_again() {
     let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
     let wt = w.worktree.clone().unwrap();
     let head = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
-    sup.steer(&p, &t, "ship").await.unwrap();
+    sup.steer(&p, &t, "ship", None).await.unwrap();
     eventually("in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -8945,7 +9030,7 @@ async fn a_steer_drops_the_answer_and_the_refresh_asks_again() {
         .unwrap()
         .is_some());
     // A steer drops the kept answer: asleep, nothing is trusted.
-    sup.steer(&p, &t, "check again").await.unwrap();
+    sup.steer(&p, &t, "check again", None).await.unwrap();
     std::fs::write(there.join("asleep"), "").unwrap();
     assert_eq!(
         sup.local_work_on_host(
@@ -8959,7 +9044,7 @@ async fn a_steer_drops_the_answer_and_the_refresh_asks_again() {
     );
     // Awake and the turn ended: the refresh asks again.
     std::fs::remove_file(there.join("asleep")).unwrap();
-    sup.steer(&p, &t, "/exit").await.unwrap();
+    sup.steer(&p, &t, "/exit", None).await.unwrap();
     eventually("the generation ended, so the turn is over", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t)
@@ -9012,7 +9097,7 @@ async fn a_host_that_never_answers_is_not_asked_ahead_again_for_a_while() {
     let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
     let wt = w.worktree.clone().unwrap();
     let head = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
-    sup.steer(&p, &t, "ship").await.unwrap();
+    sup.steer(&p, &t, "ship", None).await.unwrap();
     eventually("in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -9079,7 +9164,7 @@ async fn a_steer_during_the_ask_is_not_stored_as_trusted() {
     let w = sup.spawn(host_request(&env, "t1")).await.unwrap();
     let wt = w.worktree.clone().unwrap();
     let head = git(&wt.path, &["rev-parse", "HEAD"]).trim().to_string();
-    sup.steer(&p, &t, "ship").await.unwrap();
+    sup.steer(&p, &t, "ship", None).await.unwrap();
     eventually("in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -9090,7 +9175,7 @@ async fn a_steer_during_the_ask_is_not_stored_as_trusted() {
     let query = quark_worktree::checks::LocalWorkQuery::default();
     let warm = sup.warm_host_local_work(&worker, &head, &query);
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    sup.steer(&p, &t, "one more thing").await.unwrap();
+    sup.steer(&p, &t, "one more thing", None).await.unwrap();
     assert!(warm.await.unwrap().is_some());
     // Asleep, the answer stored during the steer is not trusted.
     std::fs::write(there.join("asleep"), "").unwrap();
@@ -9113,8 +9198,8 @@ async fn done_with_no_pull_request_meant_finishes_normally() {
     let sup = env.supervisor(pty.clone()).await;
     let (p, t) = ids("t1");
     sup.spawn(env.request("t1")).await.unwrap();
-    sup.steer(&p, &t, "commit it").await.unwrap();
-    sup.steer(&p, &t, "none meant").await.unwrap();
+    sup.steer(&p, &t, "commit it", None).await.unwrap();
+    sup.steer(&p, &t, "none meant", None).await.unwrap();
     eventually("done", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::Done
@@ -9129,7 +9214,7 @@ async fn a_message_to_a_merged_task_is_refused() {
     let sup = env.supervisor(pty.clone()).await;
     let (p, t) = ids("t1");
     sup.spawn(env.request("t1")).await.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -9137,7 +9222,7 @@ async fn a_message_to_a_merged_task_is_refused() {
     .await;
     sup.complete(&p, &t).await.unwrap();
     let err = sup
-        .steer(&p, &t, "a late review comment")
+        .steer(&p, &t, "a late review comment", None)
         .await
         .unwrap_err();
     assert!(
@@ -9153,7 +9238,7 @@ async fn relaunch_of_a_done_task_onto_another_harness_starts_fresh() {
     let sup = env.supervisor(pty.clone()).await;
     let (p, t) = ids("t1");
     sup.spawn(env.request("t1")).await.unwrap();
-    sup.steer(&p, &t, "commit it").await.unwrap();
+    sup.steer(&p, &t, "commit it", None).await.unwrap();
     finish_and_end(&env, &sup, &pty, "t1", "none meant").await;
     let new = sup
         .relaunch(
@@ -9232,7 +9317,7 @@ async fn a_held_back_message_is_told_in_review_without_leaving_review() {
             .any(|l| l == "Fix the parser.")
     })
     .await;
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -9241,7 +9326,7 @@ async fn a_held_back_message_is_told_in_review_without_leaving_review() {
     // A menu on screen (no form decision, so only the screen block
     // can tell the coordinator) holds the message in review.
     show(&pty, &g.session, "❯ 1. Yes\n").await;
-    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.steer(&p, &t, "carry on", None).await.unwrap();
     eventually("held back told in review", async || {
         sup.tick().await.unwrap();
         !held_back_events(&env).await.is_empty()
@@ -9279,7 +9364,7 @@ async fn a_held_back_message_is_told_while_running_and_the_same_answer_can_be_gi
     .await;
     ask_form(&sup, &g, "form_1").await;
     assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::NeedsDecision);
-    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.steer(&p, &t, "carry on", None).await.unwrap();
     sup.tick().await.unwrap();
     // A form block does not record a held-back event: the decision
     // itself already woke the coordinator.
@@ -9288,7 +9373,7 @@ async fn a_held_back_message_is_told_while_running_and_the_same_answer_can_be_gi
     // Answer, then OpenCode refuses it by id: the coordinator hears
     // it, the answer is dropped, the decision stays open, and the
     // same correct answer can be given again under a new id.
-    sup.answer(&p, &t, "form:form_1", "Approve", "user")
+    sup.answer(&p, &t, "form:form_1", "Approve", "user", None)
         .await
         .unwrap();
     let (answer_id, _) = sup.recorder().form_answer(&t, &g.id, "form_1").unwrap();
@@ -9315,7 +9400,7 @@ async fn a_held_back_message_is_told_while_running_and_the_same_answer_can_be_gi
         .0
         .open_decisions
         .contains("form:form_1"));
-    sup.answer(&p, &t, "form:form_1", "Approve", "user")
+    sup.answer(&p, &t, "form:form_1", "Approve", "user", None)
         .await
         .unwrap();
     let (again_id, value) = sup.recorder().form_answer(&t, &g.id, "form_1").unwrap();
@@ -9343,7 +9428,7 @@ async fn the_second_enter_waits_for_a_form_reported_after_the_paste() {
         .iter()
         .filter(|l| l.is_empty())
         .count();
-    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.steer(&p, &t, "carry on", None).await.unwrap();
     // A form opens before the second Enter fires: the gate, not just
     // the screen, must hold it.
     ask_form(&sup, &g, "form_1").await;
@@ -9372,7 +9457,7 @@ async fn a_worker_exit_with_an_open_form_in_review_closes_it_and_stays_in_review
             .any(|l| l == "Fix the parser.")
     })
     .await;
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -9432,7 +9517,7 @@ async fn a_done_host_worker_with_no_answer_yet_is_settled_after_the_hold() {
         }))
         .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
     let first = scripted_spawn(&env, &sup).await;
-    sup.steer(&p, &t, "finish").await.unwrap();
+    sup.steer(&p, &t, "finish", None).await.unwrap();
     // No answer was ever asked for: held, not settled at once.
     let seen_held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
@@ -9493,7 +9578,7 @@ async fn a_proven_live_host_session_in_review_is_settled_only_when_the_mark_clea
         .await
         .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
     let first = scripted_spawn(&env, &sup).await;
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
@@ -9549,7 +9634,7 @@ async fn a_proven_live_host_session_in_review_survives_a_restart() {
             .await
             .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
         let first = scripted_spawn(&env, &sup).await;
-        sup.steer(&p, &t, "ship it").await.unwrap();
+        sup.steer(&p, &t, "ship it", None).await.unwrap();
         eventually("review", async || {
             sup.tick().await.unwrap();
             sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
@@ -9647,7 +9732,7 @@ async fn a_host_session_live_only_during_the_hold_is_asked_again() {
         .await
         .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
     let first = scripted_spawn(&env, &sup).await;
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
@@ -9896,7 +9981,7 @@ async fn a_host_claim_that_moves_during_the_hold_stays_held() {
         .await
         .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
     let first = scripted_spawn(&env, &sup).await;
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
@@ -9956,7 +10041,7 @@ async fn a_host_failed_ask_then_live_is_not_settled() {
         }))
         .with_host_settle(Arc::new(RecordingHostSettle(host_calls.clone())));
     let first = scripted_spawn(&env, &sup).await;
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == quark_systems::TaskState::InReview
@@ -10009,19 +10094,21 @@ async fn in_review_with_unread_steer(
 ) -> quark_supervisor::Generation {
     let _ = pty;
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(p, t, "ship it").await.unwrap();
+    sup.steer(p, t, "ship it", None).await.unwrap();
     eventually("in review", async || {
         sup.tick().await.unwrap();
         sup.task(p, t).unwrap().0.state == TaskState::InReview
     })
     .await;
-    sup.steer(p, t, "resume the review work").await.unwrap();
+    sup.steer(p, t, "resume the review work", None)
+        .await
+        .unwrap();
     eventually("a round open", async || {
         sup.tick().await.unwrap();
         sup.task(p, t).unwrap().1.round_open()
     })
     .await;
-    sup.steer(p, t, "fix the last comment").await.unwrap();
+    sup.steer(p, t, "fix the last comment", None).await.unwrap();
     eventually("the unread steer", async || {
         sup.tick().await.unwrap();
         received(env, "t1", &g.id)
@@ -10074,7 +10161,7 @@ async fn a_worker_lost_in_review_with_no_open_round_is_parked_not_started() {
     let sup = env.supervisor(pty.clone()).await;
     let (p, t) = ids("t1");
     let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -10164,13 +10251,13 @@ async fn quiet_workers_covers_an_in_review_worker_with_an_unread_steer() {
     let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
     let (p, t) = ids("t1");
     let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
     })
     .await;
-    sup.steer(&p, &t, "fix the comment").await.unwrap();
+    sup.steer(&p, &t, "fix the comment", None).await.unwrap();
     eventually("the steer delivered", async || {
         sup.tick().await.unwrap();
         received(&env, "t1", &g.id)
@@ -10250,19 +10337,23 @@ async fn a_worker_lost_in_review_with_a_round_open_is_recovered_when_its_server_
         )
         .unwrap();
     }
-    sup.steer(&p, &t, "ship it").await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
     eventually("in review", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::InReview
     })
     .await;
-    sup.steer(&p, &t, "resume the review work").await.unwrap();
+    sup.steer(&p, &t, "resume the review work", None)
+        .await
+        .unwrap();
     eventually("a round open", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().1.round_open()
     })
     .await;
-    sup.steer(&p, &t, "fix the last comment").await.unwrap();
+    sup.steer(&p, &t, "fix the last comment", None)
+        .await
+        .unwrap();
     eventually("the unread steer", async || {
         sup.tick().await.unwrap();
         received(&env, "t1", &first.id)
@@ -10359,7 +10450,7 @@ async fn a_worker_parked_wrongly_with_a_round_open_is_woken_once_at_start() {
             .await
             .with_conversations(Arc::new(Logged));
         let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
-        sup.steer(&p, &t, "ship it").await.unwrap();
+        sup.steer(&p, &t, "ship it", None).await.unwrap();
         eventually("in review", async || {
             sup.tick().await.unwrap();
             sup.task(&p, &t).unwrap().0.state == TaskState::InReview
@@ -10408,6 +10499,7 @@ async fn a_worker_parked_wrongly_with_a_round_open_is_woken_once_at_start() {
                 SupervisorEvent::Steer {
                     id: format!("s-{task}"),
                     text: text.into(),
+                    start_id: None,
                 },
                 SupervisorEvent::Delivered {
                     id: format!("s-{task}"),
@@ -10560,4 +10652,281 @@ async fn a_read_unanswered_steer_keeps_the_round_open_after_a_resume() {
     sup.tick().await.unwrap();
     assert!(!sup.task(&p, &t).unwrap().1.round_open());
     assert!(sup.quiet_workers().is_empty());
+}
+
+/// Every `Launched` event recorded so far, in log order.
+async fn launched(env: &Env) -> Vec<(quark_supervisor::Cause, Option<String>)> {
+    let log = env.log();
+    let mut out = Vec::new();
+    let mut after = quark_core::Seq::ZERO;
+    loop {
+        let events = log.read(after, 1000).await.unwrap();
+        if events.is_empty() {
+            break;
+        }
+        for ev in &events {
+            after = ev.seq;
+            if ev.kind.0 == "supervisor.launched" {
+                if let Ok(quark_supervisor::SupervisorEvent::Launched {
+                    cause, start_id, ..
+                }) = ev.decode::<quark_supervisor::SupervisorEvent>()
+                {
+                    out.push((cause, start_id));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_relaunch_carries_the_start_id_it_was_given() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    let relaunch = Relaunch {
+        note: "again".into(),
+        start_id: Some("start_ada".into()),
+        ..Default::default()
+    };
+    sup.relaunch(&p, &t, relaunch).await.unwrap();
+    let launches = launched(&env).await;
+    assert_eq!(
+        launches.last(),
+        Some(&(quark_supervisor::Cause::Relaunch, Some("start_ada".into())))
+    );
+}
+
+#[tokio::test]
+async fn a_wake_by_opening_carries_the_id_it_was_given() {
+    let env = Env::new();
+    let sup = parking(&env, true).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    sup.wake_now(&p, &t, Some("start_open")).await.unwrap();
+    eventually("a wake launch", async || {
+        launched(&env)
+            .await
+            .iter()
+            .any(|(c, _)| *c == quark_supervisor::Cause::Wake)
+    })
+    .await;
+    let launches = launched(&env).await;
+    assert_eq!(
+        launches.last(),
+        Some(&(quark_supervisor::Cause::Wake, Some("start_open".into())))
+    );
+}
+
+#[tokio::test]
+async fn a_deferred_opening_keeps_its_start_id_up_to_the_launch() {
+    let env = Env::new();
+    let mut config = retry_config(&env, 60_000);
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let id = first.agent_session.clone().unwrap();
+    known.keep(&id);
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    // The first session check cannot tell: the opening is
+    // deferred and no launch happens yet.
+    known.cannot_tell(true);
+    assert!(!sup.wake_now(&p, &t, Some("start_open")).await.unwrap());
+    assert!(!launched(&env)
+        .await
+        .iter()
+        .any(|(c, _)| *c == quark_supervisor::Cause::Wake));
+    // The check clears: the launch carries the opening's id.
+    known.cannot_tell(false);
+    sup.wake_now(&p, &t, None).await.unwrap();
+    eventually("a wake launch", async || {
+        launched(&env)
+            .await
+            .iter()
+            .any(|(c, _)| *c == quark_supervisor::Cause::Wake)
+    })
+    .await;
+    let launches = launched(&env).await;
+    assert_eq!(
+        launches.last(),
+        Some(&(quark_supervisor::Cause::Wake, Some("start_open".into())))
+    );
+}
+
+#[tokio::test]
+async fn a_second_opening_after_a_long_break_names_the_second_opener() {
+    let env = Env::new();
+    // A short session-check window, so the break between the
+    // two openings is a long one for the pending check.
+    let mut config = retry_config(&env, 50);
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let first = sup
+        .spawn(ses_request(&env, "t1"))
+        .await
+        .unwrap()
+        .current
+        .unwrap();
+    let id = first.agent_session.clone().unwrap();
+    known.keep(&id);
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    known.cannot_tell(true);
+    assert!(!sup.wake_now(&p, &t, Some("start_first")).await.unwrap());
+    // Past the window: a new opening starts the window again.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(!sup.wake_now(&p, &t, Some("start_second")).await.unwrap());
+    known.cannot_tell(false);
+    sup.wake_now(&p, &t, None).await.unwrap();
+    eventually("a wake launch", async || {
+        launched(&env)
+            .await
+            .iter()
+            .any(|(c, _)| *c == quark_supervisor::Cause::Wake)
+    })
+    .await;
+    let launches = launched(&env).await;
+    assert_eq!(
+        launches.last(),
+        Some(&(quark_supervisor::Cause::Wake, Some("start_second".into())))
+    );
+}
+
+#[tokio::test]
+async fn a_wake_takes_the_oldest_undelivered_message_id() {
+    let env = Env::new();
+    let sup = parking(&env, true).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    sup.steer(&p, &t, "first", Some("start_first"))
+        .await
+        .unwrap();
+    sup.steer(&p, &t, "second", Some("start_second"))
+        .await
+        .unwrap();
+    eventually("a wake launch", async || {
+        launched(&env)
+            .await
+            .iter()
+            .any(|(c, _)| *c == quark_supervisor::Cause::Wake)
+    })
+    .await;
+    let launches = launched(&env).await;
+    assert_eq!(
+        launches.last(),
+        Some(&(quark_supervisor::Cause::Wake, Some("start_first".into())))
+    );
+}
+
+#[tokio::test]
+async fn a_message_to_a_finished_worker_relaunches_with_its_id() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "ship", None).await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    let (record, _) = sup.task(&p, &t).unwrap();
+    assert!(sup
+        .remove_pull_request(&p, &t, &record.pull_request.clone().unwrap())
+        .await
+        .unwrap());
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Done);
+    sup.steer(&p, &t, "one more thing", Some("start_finished"))
+        .await
+        .unwrap();
+    let launches = launched(&env).await;
+    assert_eq!(
+        launches.last(),
+        Some(&(
+            quark_supervisor::Cause::Relaunch,
+            Some("start_finished".into())
+        ))
+    );
+}
+
+#[tokio::test]
+async fn a_message_to_a_running_worker_does_not_name_its_sender_on_a_later_wake() {
+    let env = Env::new();
+    let sup = parking(&env, true).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    // Delivered to the running worker: no wake is owed to it.
+    sup.steer(&p, &t, "hello", Some("start_person"))
+        .await
+        .unwrap();
+    eventually("delivered", async || {
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .steers
+            .first()
+            .is_some_and(|s| s.delivered_to.is_some())
+    })
+    .await;
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    // Quark wakes it itself: the launch carries no start id.
+    sup.wake_now(&p, &t, None).await.unwrap();
+    eventually("a wake launch", async || {
+        launched(&env)
+            .await
+            .iter()
+            .any(|(c, _)| *c == quark_supervisor::Cause::Wake)
+    })
+    .await;
+    let launches = launched(&env).await;
+    assert_eq!(
+        launches.last(),
+        Some(&(quark_supervisor::Cause::Wake, None))
+    );
 }

@@ -4240,6 +4240,78 @@
         }
       }
     },
+    "/v1/projects/{id}/agents": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Agent generations for a Project, newest first: what started\neach one and who is accountable, as recorded at its launch.\nGenerations before the recording landed read as absent, never\nback-filled.",
+        "operationId": "list_agent_generations",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "task_id",
+            "in": "query",
+            "description": "Only generations of this task; absent lists the whole Project.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most this many entries (default 200, max 1000).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The id of the oldest generation of the previous page;\nonly generations older than it are listed.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AgentGeneration"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/artifacts": {
       "get": {
         "tags": [
@@ -15435,6 +15507,90 @@
           }
         }
       },
+      "AgentGeneration": {
+        "type": "object",
+        "description": "One agent generation, with what started it and who is accountable\nfor it — snapshots, never rewritten after the generation starts.",
+        "required": [
+          "id",
+          "project_id",
+          "kind",
+          "generation",
+          "cause",
+          "started_at"
+        ],
+        "properties": {
+          "accountable": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Accountable"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cause": {
+            "$ref": "#/components/schemas/GenerationCause"
+          },
+          "generation": {
+            "type": "string"
+          },
+          "harness": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The harness the generation ran on, when the launch named\none; absent when not known."
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/AgentKind"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The model the generation ran on, when the launch named\none; absent when not known."
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "started_by": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StartedBy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task, for a worker, reviewer or verifier; absent for the\ncoordinator."
+          }
+        }
+      },
+      "AgentKind": {
+        "type": "string",
+        "description": "Who an agent generation belongs to.",
+        "enum": [
+          "coordinator",
+          "worker",
+          "reviewer",
+          "verifier",
+          "unknown"
+        ]
+      },
       "AgentPolicies": {
         "type": "object",
         "required": [
@@ -20164,6 +20320,17 @@
           "passed",
           "failed",
           "skipped"
+        ]
+      },
+      "GenerationCause": {
+        "type": "string",
+        "description": "Why an agent generation started.",
+        "enum": [
+          "spawn",
+          "relaunch",
+          "recover",
+          "wake",
+          "unknown"
         ]
       },
       "GithubTracker": {

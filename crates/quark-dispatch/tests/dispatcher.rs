@@ -759,6 +759,7 @@ async fn a_parked_worker_frees_its_slot_until_it_wakes() {
             effort: None,
             agent_session: None,
             token_hash: None,
+            start_id: None,
         }))
         .await
         .unwrap();

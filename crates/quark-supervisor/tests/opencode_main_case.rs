@@ -257,7 +257,7 @@ async fn run(scenario: Scenario) {
     }
     let form_key = form_key.expect("the form never asked");
     // A message waits while the form is open.
-    sup.steer(&p, &t, "carry on").await.unwrap();
+    sup.steer(&p, &t, "carry on", None).await.unwrap();
     sup.tick().await.unwrap();
     assert_eq!(
         sup.task(&p, &t).unwrap().1.steers[0].status(),
@@ -266,7 +266,9 @@ async fn run(scenario: Scenario) {
     );
     // The coordinator answers by key; the provider sees the answer
     // in the tool result.
-    sup.answer(&p, &t, &form_key, "A", "user").await.unwrap();
+    sup.answer(&p, &t, &form_key, "A", "user", None)
+        .await
+        .unwrap();
     for _ in 0..120 {
         sup.tick().await.unwrap();
         if seen

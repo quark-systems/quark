@@ -988,6 +988,39 @@ impl Store {
     /// from the snapshot are kept as history.
     pub fn apply_snapshot(&self, project_id: &str, snapshot: &FleetSnapshot) -> Result<()> {
         self.write(|tx, events| {
+            // Only snapshots with a held launch need the
+            // fallback; computing it reads the owner and makes
+            // a person id, so skip it otherwise.
+            let has_held: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending_agent_generations WHERE project_id = ?1)",
+                    [project_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            let fallback_cols = if has_held {
+                let owner: Option<owners::ProjectOwner> = tx
+                    .query_row(
+                        &format!("{} WHERE project_id = ?1", owners::OWNER_SELECT),
+                        [project_id],
+                        owners::ProjectOwner::from_row,
+                    )
+                    .optional()?;
+                let local = self.local_person_tx(tx)?;
+                let fallback_input = crate::store::attribution::accountable_for(
+                    None,
+                    owner.as_ref(),
+                    local.as_ref(),
+                );
+                Some(crate::store::attribution::attribution_cols_from_input(
+                    tx,
+                    &crate::store::attribution::StarterInput::Unknown,
+                    &fallback_input,
+                    None,
+                )?)
+            } else {
+                None
+            };
             let mut existing: HashMap<String, Task> = HashMap::new();
             {
                 let mut stmt = tx.prepare(&format!(
@@ -1107,6 +1140,15 @@ impl Store {
                             ],
                         )?;
                         record_task_pull_requests(tx, &task.id, et)?;
+                        // A launch recorded before this row existed
+                        // is held in pending_agent_generations.
+                        Store::flush_pending_agent_generations(
+                            tx,
+                            project_id,
+                            &task.id,
+                            &et.id,
+                            fallback_cols.as_ref(),
+                        )?;
                         append_event(
                             tx,
                             events,
@@ -2760,6 +2802,9 @@ fn delete_project_tx(
 ) -> Result<()> {
     let project = get_project(tx, id)?;
     tx.execute("DELETE FROM dispatch_records WHERE project_id = ?1", [id])?;
+    // `pending_agent_generations` and `coordinator_switch_starts`
+    // cascade with the Project (and its switches) through their
+    // foreign keys in 0099, like the other generation tables.
     tx.execute("DELETE FROM adapter_calls WHERE project_id = ?1", [id])?;
     tx.execute("DELETE FROM projects WHERE id = ?1", [id])?;
     tx.execute(

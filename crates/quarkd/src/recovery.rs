@@ -288,6 +288,17 @@ impl CoordinatorRecovery {
         {
             Ok(()) => {
                 tracing::info!(project = %project.id, "coordinator relaunched in its conversation");
+                crate::generation_recorder::record_coordinator(
+                    self.store.clone(),
+                    project.id.clone(),
+                    quark_systems::GenerationCause::Recover,
+                    None,
+                    false,
+                    true,
+                    Some(agent.harness.clone()),
+                    agent.model.clone(),
+                )
+                .await;
                 return true;
             }
             Err(e) => {
@@ -301,6 +312,17 @@ impl CoordinatorRecovery {
         {
             Ok(()) => {
                 tracing::info!(project = %project.id, "coordinator relaunched fresh");
+                crate::generation_recorder::record_coordinator(
+                    self.store.clone(),
+                    project.id.clone(),
+                    quark_systems::GenerationCause::Recover,
+                    None,
+                    false,
+                    true,
+                    Some(agent.harness.clone()),
+                    agent.model.clone(),
+                )
+                .await;
                 true
             }
             Err(e) => {

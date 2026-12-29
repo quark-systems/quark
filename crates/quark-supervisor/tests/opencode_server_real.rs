@@ -297,9 +297,14 @@ async fn a_dead_server_is_recovered_on_the_same_session() {
         *requests.lock().unwrap() >= 1,
         "the first turn never reached the provider"
     );
-    sup.steer(&ProjectId::from("p"), &TaskId::from("t1"), "second message")
-        .await
-        .unwrap();
+    sup.steer(
+        &ProjectId::from("p"),
+        &TaskId::from("t1"),
+        "second message",
+        None,
+    )
+    .await
+    .unwrap();
     for _ in 0..100 {
         sup.tick().await.unwrap();
         if *requests.lock().unwrap() >= 2

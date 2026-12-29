@@ -347,6 +347,17 @@ impl Provisioner {
                 .start_coordinator(&command, &ws, &agent, &account_env, false),
         )
         .await?;
+        crate::generation_recorder::record_coordinator(
+            self.store.clone(),
+            project.id.clone(),
+            quark_systems::GenerationCause::Spawn,
+            None,
+            true,
+            false,
+            Some(agent.harness.clone()),
+            agent.model.clone(),
+        )
+        .await;
 
         Ok(self
             .status(ProjectStatus::Ready, None, Some(&root), Some(&bare))

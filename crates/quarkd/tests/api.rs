@@ -581,13 +581,15 @@ async fn wake_reaches_the_engine_task() {
     let tid = project_with_task(&h, Some("/tmp/quark-ws")).await;
     let (status, _) = call(&h.app, "POST", &format!("/v1/tasks/{tid}:wake"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(
-        h.engine.writes(),
-        vec![StubWrite::Control {
-            task_id: "fix-login".into(),
-            action: TaskControl::Wake
-        }]
-    );
+    let writes = h.engine.writes();
+    assert_eq!(writes.len(), 1);
+    let StubWrite::Control { action, .. } = &writes[0] else {
+        panic!("expected a control write, got {writes:?}")
+    };
+    let TaskControl::Wake { start_id } = action else {
+        panic!("expected a wake, got {action:?}")
+    };
+    assert!(start_id.is_some(), "a wake records a start under an id");
 }
 
 #[tokio::test]
@@ -852,6 +854,77 @@ async fn answering_a_decision_reaches_the_engine_and_records_who() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(!d["answered_by"].as_str().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn answering_a_worker_question_records_the_task_not_the_hold_id() {
+    let h = harness().await;
+    let tid = project_with_task(&h, Some("/tmp/quark-ws")).await;
+    // The task's accountable person (Ada) differs from the
+    // Project's owner (Bob).
+    let store = h.store.clone();
+    let (_, projects) = call(&h.app, "GET", "/v1/projects", None).await;
+    let pid = projects[0]["id"].as_str().unwrap().to_string();
+    let pid2 = pid.clone();
+    tokio::task::spawn_blocking(move || {
+        let ada = quarkd::person::Person::from_oidc(
+            "https://id.example".into(),
+            "usr_ada".into(),
+            Some("Ada".into()),
+            None,
+        )
+        .unwrap();
+        let bob = quarkd::person::Person::from_oidc(
+            "https://id.example".into(),
+            "usr_bob".into(),
+            Some("Bob".into()),
+            None,
+        )
+        .unwrap();
+        let owner =
+            quarkd::store::ProjectOwner::without_github("https://id.example", "usr_bob", "Bob");
+        store
+            .set_project_owner_by(&pid2, &owner, Some(&bob))
+            .unwrap();
+        store
+            .record_task_start(
+                &pid2,
+                "fix-login",
+                quarkd::store::attribution::StarterInput::Coordinator,
+                &quarkd::store::attribution::AccountableInput::Asked(&ada),
+                None,
+            )
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    h.engine.set_holds(vec![Hold {
+        id: "fix-login:flag".into(),
+        task_id: Some("fix-login".into()),
+        question: "Ship behind a flag?".into(),
+        answer: None,
+        answered_by: None,
+        brief: Default::default(),
+    }]);
+    h.projector.refresh_all().await.unwrap();
+    let (_, open) = call(&h.app, "GET", "/v1/decisions?state=open", None).await;
+    let did = open[0]["id"].as_str().unwrap().to_string();
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/decisions/{did}:answer"),
+        Some(json!({"answer": "yes", "answered_by": "matt"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // The recorded start names the task, and the task's own
+    // accountable person, not the Project's owner.
+    let (engine_id, accountable_name, accountable_source) =
+        h.store.latest_recorded_start(&pid).unwrap().unwrap();
+    assert_eq!(engine_id, "fix-login");
+    assert_eq!(accountable_name.as_deref(), Some("Ada"));
+    assert_eq!(accountable_source.as_deref(), Some("asked"));
+    let _ = tid;
 }
 
 #[tokio::test]
@@ -2739,4 +2812,131 @@ async fn a_queued_task_cancels_but_steer_and_relaunch_are_conflicts() {
             action: TaskControl::Cancel
         }]
     );
+}
+
+#[tokio::test]
+async fn agents_list_is_newest_first_paged_filtered_and_404s() {
+    let h = harness().await;
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({"name": "Quark", "workspace_path": "/tmp/quark-ws"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, projects) = call(&h.app, "GET", "/v1/projects", None).await;
+    let pid = projects[0]["id"].as_str().unwrap().to_owned();
+    // One task row, so generations resolve against it.
+    let store = h.store.clone();
+    let pid2 = pid.clone();
+    tokio::task::spawn_blocking(move || {
+        store
+            .record_task_start(
+                &pid2,
+                "fix-login",
+                quarkd::store::attribution::StarterInput::Coordinator,
+                &quarkd::store::attribution::AccountableInput::NotKnown,
+                None,
+            )
+            .unwrap();
+        store
+            .apply_snapshot(
+                &pid2,
+                &FleetSnapshot {
+                    tasks: vec![task(TaskState::Running)],
+                },
+            )
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    let store = h.store.clone();
+    let pid3 = pid.clone();
+    tokio::task::spawn_blocking(move || {
+        let first = store
+            .record_generation_start_by_person(
+                &pid3,
+                "fix-login",
+                quark_systems::GenerationCause::Relaunch,
+                None,
+                true,
+            )
+            .unwrap();
+        store
+            .record_worker_generation(
+                &pid3,
+                "fix-login",
+                "g1",
+                quark_systems::GenerationCause::Relaunch,
+                Some(&first),
+                "2026-01-01T00:00:00Z",
+                Some("claude"),
+                None,
+                false,
+            )
+            .unwrap();
+        store
+            .record_worker_generation(
+                &pid3,
+                "fix-login",
+                "g2",
+                quark_systems::GenerationCause::Spawn,
+                None,
+                "2026-01-01T00:00:01Z",
+                Some("claude"),
+                Some("opus-4"),
+                false,
+            )
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    let (status, body) = call(&h.app, "GET", &format!("/v1/projects/{pid}/agents"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let gens = body.as_array().unwrap();
+    assert_eq!(gens.len(), 2);
+    assert_eq!(gens[0]["harness"], "claude");
+    assert_eq!(gens[0]["model"], "opus-4");
+    assert!(gens[1].get("model").is_none());
+    assert_eq!(gens[0]["generation"], "g2");
+    assert_eq!(gens[1]["generation"], "g1");
+    assert_eq!(gens[0]["cause"], "spawn");
+    assert_eq!(gens[1]["cause"], "relaunch");
+    let (status, body) = call(
+        &h.app,
+        "GET",
+        &format!(
+            "/v1/projects/{pid}/agents?before={}",
+            gens[0]["id"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let page = body.as_array().unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0]["generation"], "g1");
+    let (status, _) = call(&h.app, "GET", "/v1/projects/prj_nope/agents", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // A task filter lists only that task's generations.
+    let task_id = gens[0]["task_id"].as_str().unwrap();
+    let (status, body) = call(
+        &h.app,
+        "GET",
+        &format!("/v1/projects/{pid}/agents?task_id={task_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body.as_array().unwrap().len(), 2);
+    // An unknown `before` is a 400, not a fresh first page.
+    let (status, _) = call(
+        &h.app,
+        "GET",
+        &format!("/v1/projects/{pid}/agents?before=gen_nope"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
