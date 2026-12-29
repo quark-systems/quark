@@ -26,6 +26,7 @@ page lists every merged pull request.
 
 ### Changed
 
+- Click events sent to PostHog now carry only a short list of harmless element attributes; element ids, addresses, test labels and other attribute values are not sent.
 - People are now matched by who vouched for them as well as their id, so a sign-in from one service can no longer be mistaken for a Quark Cloud account with the same id. A Project's owner also records whether they run its work: an accountable-only owner no longer changes which sign-ins run it or who its commits are authored as, and every change of owner is kept in a private record.
 
 ### Fixed

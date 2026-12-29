@@ -1,8 +1,9 @@
 // Product analytics in the app, sent to PostHog only at the level the person chose in quarkd
 // (docs/configuration/telemetry.md). Off: posthog-js is never started. Usage: autocapture with
 // element text masked, heatmaps, web vitals, exceptions, surveys and feature flags. Content: the
-// same with text shown. Session replay is off at both levels. Values shown once (a secret, a
-// one-time link or a sign-in code) carry `ph-no-capture` and are left out of click capture.
+// same with element text shown. At both levels only allowlisted element attributes are sent.
+// Session replay is off at both levels. Values shown once (a secret, a one-time link or a
+// sign-in code) carry `ph-no-capture` and are left out of click capture.
 //
 // The bundle that never loads external scripts is used, so the app's CSP (script-src 'self')
 // holds. Release builds set VITE_POSTHOG_KEY; on Quark Cloud the key it was deployed with comes from
@@ -14,8 +15,238 @@ import { parseRoute, ROUTES } from "./nav";
 
 const KEY: string | undefined = (import.meta.env.VITE_POSTHOG_KEY as string | undefined) || undefined;
 
-/** Attributes that can hold names, paths or text the person wrote: never sent at `usage`. */
-const ATTRS_HELD_BACK = ["aria-label", "title", "href", "value", "placeholder", "alt", "src", "data-value", "data-name"];
+/** The only element attributes a click event may carry, at both levels.
+ *  Everything else posthog-js puts on an element — `id`, `name`, `for`,
+ *  `href`, `value`, `aria-label` and the other text-bearing `aria-*`, every
+ *  `data-*`, `class`, and anything added later — is left out. Values are
+ *  checked too: a value that is not a known enum, a known standard value
+ *  or a number is left out with it. */
+const ALLOWED_ATTRIBUTES = new Set([
+  "type", "role", "disabled", "checked", "selected", "hidden", "open", "contenteditable", "reversed",
+  "tabindex", "dir", "spellcheck", "autocomplete", "autocapitalize", "start", "target", "rel",
+  "aria-hidden", "aria-busy", "aria-disabled", "aria-readonly", "aria-checked", "aria-pressed",
+  "aria-selected", "aria-expanded", "aria-invalid", "aria-live", "aria-autocomplete", "aria-haspopup",
+  "aria-orientation", "aria-current", "aria-sort", "aria-level", "aria-valuenow", "aria-valuemin", "aria-valuemax",
+]);
+
+/** Attributes held back where posthog-js builds the element (its ignorelist,
+ *  for autocapture and for dead clicks, which build elements the same way).
+ *  This is only the first gate: `data-*` cannot be listed, so the allowlist
+ *  in `sanitizeEvent` decides what is actually sent. */
+const ELEMENT_ATTRIBUTE_IGNORELIST = [
+  "id", "name", "for", "href", "value", "placeholder", "alt", "src", "title", "class", "lang",
+  "aria-label", "aria-labelledby", "aria-describedby", "aria-controls", "aria-valuetext", "aria-activedescendant",
+  "data-testid", "data-value", "data-name", "data-id", "data-key", "data-path", "data-command",
+  "data-project", "data-account", "data-bead", "data-host", "data-level", "data-state", "data-status",
+  "data-kind", "data-harness", "data-mode", "data-live", "data-tone", "data-seq", "data-n", "data-muted",
+  "data-held", "data-focused", "data-fit-title", "data-dot", "data-layout", "data-bad", "data-on",
+];
+
+const ENUM_VALUES: Record<string, readonly string[]> = {
+  "aria-hidden": ["true", "false"], "aria-busy": ["true", "false"], "aria-disabled": ["true", "false"],
+  "aria-readonly": ["true", "false"], "aria-checked": ["true", "false", "mixed"],
+  "aria-pressed": ["true", "false", "mixed"], "aria-selected": ["true", "false"],
+  "aria-expanded": ["true", "false"], "aria-invalid": ["true", "false", "grammar", "spelling"],
+  "aria-live": ["off", "polite", "assertive"],
+  "aria-autocomplete": ["none", "inline", "list", "both"],
+  "aria-haspopup": ["false", "true", "menu", "listbox", "tree", "grid", "dialog"],
+  "aria-orientation": ["horizontal", "vertical"],
+  "aria-current": ["page", "step", "location", "date", "time", "true", "false"],
+  "aria-sort": ["none", "ascending", "descending", "other"],
+  dir: ["ltr", "rtl", "auto"], spellcheck: ["true", "false"],
+  autocapitalize: ["none", "sentences", "words", "characters"],
+  target: ["_blank", "_self", "_parent", "_top"],
+  disabled: ["", "true", "false"], checked: ["", "true", "false"], selected: ["", "true", "false"],
+  hidden: ["", "true", "false"], open: ["", "true", "false"], contenteditable: ["", "true", "false", "plaintext-only"],
+  reversed: ["", "true", "false"],
+};
+
+/** Known values for `type` (HTML input types, plus `module` and the
+ *  single/multiple group types the app uses), `role` (ARIA roles) and
+ *  `autocomplete` / `rel` (HTML token lists), compared without regard to
+ *  case. An ordinary word that happens to be a name is not in these lists,
+ *  so it is left out. */
+const KNOWN_VALUES: Record<string, ReadonlySet<string>> = {
+  type: new Set(["hidden", "text", "search", "tel", "url", "email", "password", "date", "month", "week", "time", "datetime-local", "number", "range", "color", "checkbox", "radio", "file", "submit", "image", "reset", "button", "module", "single", "multiple"]),
+  role: new Set(["alert", "alertdialog", "application", "article", "banner", "button", "cell", "checkbox", "columnheader", "combobox", "complementary", "contentinfo", "definition", "dialog", "directory", "document", "feed", "figure", "form", "generic", "grid", "gridcell", "group", "heading", "img", "link", "list", "listbox", "listitem", "log", "main", "marquee", "math", "menu", "menubar", "menuitem", "menuitemcheckbox", "menuitemradio", "navigation", "none", "note", "option", "paragraph", "presentation", "progressbar", "radio", "radiogroup", "region", "row", "rowgroup", "rowheader", "scrollbar", "search", "searchbox", "separator", "slider", "spinbutton", "status", "switch", "tab", "table", "tabpanel", "term", "textbox", "timer", "toolbar", "tooltip", "tree", "treegrid", "treeitem"]),
+  autocomplete: new Set(["on", "off", "name", "honorific-prefix", "given-name", "additional-name", "family-name", "name-suffix", "nickname", "email", "username", "new-password", "current-password", "one-time-code", "organization-title", "organization", "street-address", "address-line1", "address-line2", "address-line3", "city", "state", "postal-code", "country", "country-name", "cc-name", "cc-given-name", "cc-additional-name", "cc-family-name", "cc-number", "cc-exp", "cc-exp-month", "cc-exp-year", "cc-csc", "cc-type", "transaction-amount", "transaction-currency", "language", "bday", "bday-day", "bday-month", "bday-year", "sex", "gender-identity", "url", "photo", "impp", "tel", "tel-country-code", "tel-national", "tel-area-code", "tel-local", "tel-extension", "webauthn"]),
+  rel: new Set(["alternate", "author", "bookmark", "canonical", "dns-prefetch", "external", "help", "icon", "license", "manifest", "modulepreload", "next", "noopener", "noreferrer", "nofollow", "opener", "pingback", "preconnect", "prefetch", "preload", "prev", "search", "shortcut", "stylesheet", "tag", "user", "webmention"]),
+};
+
+/** Whether an allowlisted attribute's value is a fixed enum, a known
+ *  standard value or a number, never text. `autocomplete` and `rel` hold
+ *  several words: each one must be known. */
+function allowedAttributeValue(name: string, value: string): boolean {
+  const enums = ENUM_VALUES[name];
+  if (enums) return enums.includes(value);
+  const known = KNOWN_VALUES[name];
+  if (known) {
+    const tokens = value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!tokens.length) return false;
+    return tokens.every((t) => known.has(t));
+  }
+  switch (name) {
+    case "tabindex": case "start": case "aria-level": case "aria-valuenow": case "aria-valuemin": case "aria-valuemax":
+      return /^-?\d+(\.\d+)?$/.test(value);
+    default: return false;
+  }
+}
+
+/** One element from posthog-js's `$elements`, reduced to what may be sent:
+ *  its tag and position, its text only at `content`, and allowlisted
+ *  attributes only. */
+function sanitizeElement(el: Record<string, any>, content: boolean): Record<string, any> {
+  const out: Record<string, any> = { tag_name: el.tag_name };
+  if (content && typeof el.$el_text === "string") out.$el_text = el.$el_text;
+  for (const k of Object.keys(el)) {
+    if (!k.startsWith("attr__")) continue;
+    const name = k.slice(6);
+    const value = el[k];
+    if (typeof value !== "string") continue;
+    if (ALLOWED_ATTRIBUTES.has(name) && allowedAttributeValue(name, value)) out[k] = value;
+  }
+  if (typeof el.nth_child === "number") out.nth_child = el.nth_child;
+  if (typeof el.nth_of_type === "number") out.nth_of_type = el.nth_of_type;
+  return out;
+}
+
+/** The chain posthog-js builds from `$elements`, rebuilt from the reduced
+ *  elements so nothing filtered out of `$elements` can reappear here. Same
+ *  form as its `getElementsChainString`: attribute keys keep their `attr__`
+ *  prefix, pairs are sorted by name, and values are escaped only by `\"`
+ *  for a quote — backslashes are not doubled. */
+function buildElementsChain(elements: Record<string, any>[], content: boolean): string {
+  const escape = (s: string) => s.replace(/"|\\"/g, '\\"');
+  return elements.map((el) => {
+    const entries: [string, string][] = [];
+    if (content && typeof el.$el_text === "string") entries.push(["text", el.$el_text.slice(0, 400)]);
+    entries.push(["nth-child", String(el.nth_child ?? 0)], ["nth-of-type", String(el.nth_of_type ?? 0)]);
+    for (const k of Object.keys(el)) if (k.startsWith("attr__")) entries.push([k, el[k]]);
+    entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `${el.tag_name}:${entries.map(([k, v]) => `${escape(k)}="${escape(v)}"`).join("")}`;
+  }).join(";");
+}
+
+/** Read a `$elements_chain` string as posthog-js builds it (its
+ *  `getElementsChainString`): elements joined by `;`, each `tag[.class]*`
+ *  then `:`, then `key="value"` pairs with no separator between them, values
+ *  escaped only by `\"` for a quote. Semicolons, line breaks and `=` inside
+ *  a value are literal. Returns `undefined` unless the whole string parses:
+ *  a chain that does not parse completely is sent as `""`. A value ending in
+ *  a backslash is ambiguous in this format (it reads as an escaped quote),
+ *  so such a chain does not parse and is sent as `""`. */
+function parseElementsChain(chain: string): Record<string, any>[] | undefined {
+  const segments: string[] = [];
+  let inQuote = false;
+  let start = 0;
+  for (let i = 0; i < chain.length; i++) {
+    const c = chain[i];
+    if (inQuote && c === "\\" && chain[i + 1] === '"') { i++; continue; }
+    if (c === '"') inQuote = !inQuote;
+    else if (c === ";" && !inQuote) { segments.push(chain.slice(start, i)); start = i + 1; }
+  }
+  if (inQuote) return undefined;
+  segments.push(chain.slice(start));
+  const elements: Record<string, any>[] = [];
+  for (const segment of segments) {
+    const colon = segment.indexOf(":");
+    if (colon <= 0) return undefined;
+    const parts = segment.slice(0, colon).split(".");
+    if (!parts[0] || parts.slice(1).some((part) => !part)) return undefined;
+    const el: Record<string, any> = { tag_name: parts[0] };
+    const rest = segment.slice(colon + 1);
+    if (!rest) return undefined;
+    let i = 0;
+    while (i < rest.length) {
+      const eq = rest.indexOf('="', i);
+      if (eq <= i) return undefined;
+      const key = rest.slice(i, eq);
+      let value = "";
+      let j = eq + 2;
+      let closed = false;
+      while (j < rest.length) {
+        if (rest[j] === "\\" && rest[j + 1] === '"') { value += '"'; j += 2; continue; }
+        if (rest[j] === '"') { closed = true; j++; break; }
+        value += rest[j]; j++;
+      }
+      if (!closed) return undefined;
+      i = j;
+      // A pair key is a plain name or an `attr__` attribute; anything else
+      // (a class with a colon in the head, for example) is not a chain
+      // posthog-js built, so the whole chain is rejected.
+      if (!/^[A-Za-z0-9_-]+$/.test(key)) return undefined;
+      if (key === "nth-child" || key === "nth-of-type") {
+        if (!/^-?\d+$/.test(value)) return undefined;
+        el[key === "nth-child" ? "nth_child" : "nth_of_type"] = Number(value);
+      } else if (key === "text") el.$el_text = value;
+      else if (key === "href") el.attr__href = value;
+      else if (key === "attr_id") el.attr__id = value;
+      else if (key.startsWith("attr__") && key.length > 6) el[key] = value;
+      // Other names are dropped: they are not attributes posthog-js writes.
+    }
+    // posthog-js always writes both positions; without them this is not a
+    // chain it built.
+    if (typeof el.nth_child !== "number" || typeof el.nth_of_type !== "number") return undefined;
+    elements.push(el);
+  }
+  return elements;
+}
+
+/** Selector-bearing fields in a web-vitals attribution object (a CSS selector
+ *  can hold an element's id): the selector itself goes, the numbers stay. */
+function sanitizeWebVitals(properties: Record<string, any>): void {
+  for (const k of Object.keys(properties)) {
+    if (!k.startsWith("$web_vitals_") || !k.endsWith("_event")) continue;
+    const metric = properties[k];
+    if (!metric || typeof metric !== "object" || Array.isArray(metric)) continue;
+    for (const field of Object.keys(metric)) {
+      if (field === "target" || /Target$/.test(field)) delete metric[field];
+    }
+    const attribution = metric.attribution;
+    if (attribution && typeof attribution === "object" && !Array.isArray(attribution)) {
+      for (const field of Object.keys(attribution)) {
+        if (/target|selector|entry/i.test(field)) delete attribution[field];
+      }
+      if (!Object.keys(attribution).length) delete metric.attribution;
+    }
+  }
+}
+
+/** Element data posthog-js builds for clicks, rage clicks and dead clicks:
+ *  `$elements`, `$elements_chain`, `$element_selectors`, `$external_click_url`
+ *  and attributes promoted from `data-ph-capture-attribute-*` onto the event.
+ *  Surveys carry no element data, and heatmaps carry only coordinates, so
+ *  both are covered by the address walk in `sanitizeEvent`. */
+function sanitizeElementEvent(e: Record<string, any>, content: boolean): void {
+  const p = e.properties;
+  if (!p || typeof p !== "object") return;
+  if (Array.isArray(p.$elements)) {
+    const reduced = p.$elements
+      .filter((el: any) => el && typeof el === "object")
+      .map((el: Record<string, any>) => sanitizeElement(el, content));
+    p.$elements = reduced;
+    p.$elements_chain = buildElementsChain(reduced, content);
+  } else if (typeof p.$elements_chain === "string") {
+    // The server config can ask posthog-js for the chain only, with no
+    // `$elements`: the chain is then the only copy of the element data, so
+    // read it, pass it through the same reduction and build it again.
+    const parsed = parseElementsChain(p.$elements_chain);
+    p.$elements_chain = parsed ? buildElementsChain(parsed.map((el) => sanitizeElement(el, content)), content) : "";
+  }
+  if (!content) delete p.$el_text;
+  delete p.$element_selectors;
+  delete p.$external_click_url;
+  if ("$elements" in p || "$elements_chain" in p || "$event_type" in p) {
+    // Anything posthog-js promoted from `data-ph-capture-attribute-*` lands
+    // on the event as a plain property. Only `token` must stay (an event
+    // without it is refused); `distinct_id` and the app's own registered
+    // properties stay too, and every other plain property goes.
+    for (const k of Object.keys(p)) {
+      if (!k.startsWith("$") && !["token", "distinct_id", "surface", "telemetry_level"].includes(k)) delete p[k];
+    }
+  }
+  sanitizeWebVitals(p);
+}
 
 /** Whether this build can send at all: release builds carry a key, builds from source don't. */
 export const HAS_KEY = !!KEY;
@@ -151,15 +382,23 @@ function stripText(v: any): void {
 export function sanitizeEvent<T extends object>(e: T & Record<string, any>, l: TelemetryLevel = level): T {
   if (!e) return e;
   const cleaned = cleanWalk(e, l !== "content");
+  sanitizeElementEvent(cleaned, l === "content");
   return (l !== "content" ? scrubExceptionText(cleaned, false) : cleaned) as T;
 }
 
-function config(l: TelemetryLevel) {
-  const content = l === "content";
+/** posthog-js config for a level. Element attributes are allowlisted in
+ *  `sanitizeEvent` (the gate every event passes); the ignorelists here keep
+ *  the worst of them out of the elements posthog-js builds in the first
+ *  place, at both levels — dead clicks build elements the same way, and
+ *  web-vitals attribution (a selector that can hold an id) is switched off
+ *  here as well as scrubbed in `sanitizeEvent`. */
+export function analyticsConfig(l: TelemetryLevel) {
   return {
-    mask_all_text: !content,
+    mask_all_text: l !== "content",
     mask_all_element_attributes: false,
-    autocapture: { element_attribute_ignorelist: content ? [] : ATTRS_HELD_BACK },
+    autocapture: { element_attribute_ignorelist: ELEMENT_ATTRIBUTE_IGNORELIST },
+    capture_dead_clicks: { element_attribute_ignorelist: ELEMENT_ATTRIBUTE_IGNORELIST },
+    capture_performance: { web_vitals: true, web_vitals_attribution: false },
   };
 }
 
@@ -229,7 +468,7 @@ async function apply(status: TelemetryStatus | null, who?: Who) {
     started = true;
     posthog.init(key!, {
       api_host: status!.host,
-      ...config(next),
+      ...analyticsConfig(next),
       // One id for the install, shared with quarkd's events (no person profile for it), or the
       // Quark Cloud person in the console.
       bootstrap: { distinctID: who?.user ?? status!.install_id },
@@ -238,8 +477,6 @@ async function apply(status: TelemetryStatus | null, who?: Who) {
       capture_pageview: false,
       capture_pageleave: false,
       capture_exceptions: true,
-      capture_performance: true,
-      capture_dead_clicks: true,
       enable_heatmaps: true,
       disable_surveys: false,
       disable_session_recording: true,
@@ -259,7 +496,7 @@ async function apply(status: TelemetryStatus | null, who?: Who) {
     return;
   }
   posthog.opt_in_capturing();
-  posthog.set_config(config(next));
+  posthog.set_config(analyticsConfig(next));
   posthog.register({ telemetry_level: next });
 }
 

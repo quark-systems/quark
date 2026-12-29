@@ -1,5 +1,12 @@
+import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
-import { apiPattern, sanitizeEvent, urlPattern } from "./analytics";
+import { analyticsConfig, apiPattern, sanitizeEvent, urlPattern } from "./analytics";
+
+// posthog-js's own chain builder, from the transitive @posthog/browser-common
+// package, so chain tests use the real format rather than a hand-written one.
+const { getElementsChainString } = createRequire(import.meta.url)(
+  "../node_modules/@posthog/browser-common/dist/utils/autocapture-utils.js",
+) as { getElementsChainString: (elements: Record<string, any>[]) => string };
 
 const fake = "ZZSECRETVALUE123";
 describe("sanitizeEvent", () => {
@@ -74,6 +81,183 @@ describe("sanitizeEvent", () => {
     expect(JSON.stringify(e)).toContain("https://self-hosted/assets/index-Bx12Ab9Z.js:10:2222");
     const other = sanitizeEvent({ properties: { $error_stack_trace: "at go (https://example.test/v1/projects/prj_9?x=1:10:2)" } }, "content");
     expect(JSON.stringify(other)).not.toContain("prj_9");
+  });
+  it("keeps only allowlisted attributes on $elements, and rebuilds the chain from them", () => {
+    const element = {
+      tag_name: "button", $el_text: "Open", nth_child: 1, nth_of_type: 1, classes: ["btn", "prj_9"],
+      attr__type: "button", attr__role: "button", attr__id: "zz-id", attr__name: "zz-name",
+      attr__href: "https://example.test/pair/zz", attr__value: "zz-value", attr__class: "btn prj_9",
+      "attr__aria-label": "Open prj_9", "attr__aria-expanded": "true", "attr__aria-valuetext": "prj_9",
+      "attr__aria-controls": "zz-panel", "attr__data-testid": "updates-row-prj_9", "attr__data-value": "zz",
+    };
+    for (const level of ["usage", "content"] as const) {
+      const e = sanitizeEvent({ event: "$autocapture", properties: { $elements: [element], $elements_chain: `button:attr__id="zz-id"`, $el_text: "Open" } }, level);
+      const el = e.properties.$elements[0];
+      expect(el).toEqual({ tag_name: "button", ...(level === "content" ? { $el_text: "Open" } : {}), attr__type: "button", attr__role: "button", "attr__aria-expanded": "true", nth_child: 1, nth_of_type: 1 });
+      expect(e.properties.$elements_chain).toBe(level === "content"
+        ? 'button:attr__aria-expanded="true"attr__role="button"attr__type="button"nth-child="1"nth-of-type="1"text="Open"'
+        : 'button:attr__aria-expanded="true"attr__role="button"attr__type="button"nth-child="1"nth-of-type="1"');
+      if (level === "usage") expect(e.properties).not.toHaveProperty("$el_text");
+      expect(JSON.stringify(e)).not.toContain("data-testid");
+      expect(JSON.stringify(e)).not.toContain("updates-row");
+      expect(JSON.stringify(e)).not.toContain("zz-id");
+      expect(JSON.stringify(e)).not.toContain("prj_9");
+    }
+  });
+  it("drops selectors, external click urls and promoted data-ph-capture attributes, keeping token and distinct_id", () => {
+    const e = sanitizeEvent({
+      event: "$dead_click",
+      properties: {
+        $event_type: "click", $ce_version: 1,
+        $elements: [{ tag_name: "button", attr__type: "button", "attr__aria-hidden": "true", "attr__aria-hidden2": "x" }],
+        $elements_chain: 'button:attr__id="zz"',
+        $element_selectors: ["#zz-id button"], $external_click_url: "https://example.test/pair/zz",
+        "promoted-secret": "zz-value", surface: "app", telemetry_level: "usage",
+        token: "phc_test_key", distinct_id: "install-1",
+      },
+    }, "content");
+    expect(e.properties).not.toHaveProperty("$element_selectors");
+    expect(e.properties).not.toHaveProperty("$external_click_url");
+    expect(e.properties).not.toHaveProperty("promoted-secret");
+    expect(e.properties.token).toBe("phc_test_key");
+    expect(e.properties.distinct_id).toBe("install-1");
+    expect(e.properties.surface).toBe("app");
+    expect(e.properties.$elements_chain).toBe('button:attr__aria-hidden="true"attr__type="button"nth-child="0"nth-of-type="0"');
+  });
+  it("reads a chain-only event, as posthog-js builds it, and rebuilds it reduced", () => {
+    // As getElementsChainString writes it: pairs sorted, attr__id and attr_id
+    // both present, classes after the tag, text from $el_text.
+    const chain = 'button:attr__data-testid="updates-row-prj_9"attr__id="zz-id"attr__type="button"attr_id="zz-id"nth-child="1"nth-of-type="1"text="Open";div.zz-id-class:attr__id="zz-ancestor"attr_id="zz-ancestor"nth-child="3"nth-of-type="2"';
+    for (const level of ["usage", "content"] as const) {
+      const e = sanitizeEvent({ properties: { $elements_chain: chain, $el_text: "Open", token: "phc_test_key", distinct_id: "install-1" } }, level);
+      expect(e.properties.$elements_chain).toBe(level === "content"
+        ? 'button:attr__type="button"nth-child="1"nth-of-type="1"text="Open";div:nth-child="3"nth-of-type="2"'
+        : 'button:attr__type="button"nth-child="1"nth-of-type="1";div:nth-child="3"nth-of-type="2"');
+      expect(JSON.stringify(e)).not.toContain("zz-id");
+      expect(JSON.stringify(e)).not.toContain("prj_9");
+      if (level === "usage") expect(e.properties).not.toHaveProperty("$el_text");
+      expect(e.properties.token).toBe("phc_test_key");
+    }
+  });
+  it("reads chain values with quotes, backslashes, semicolons and line breaks", () => {
+    const chain = 'button:attr__type="button"attr__data-unlisted="a=\\"b; c\\\\d"aria-label="say \\"hi\\"; now"nth-child="1"nth-of-type="1"text="line1\nline2"';
+    const e = sanitizeEvent({ properties: { $elements_chain: chain } }, "content");
+    expect(e.properties.$elements_chain).toBe('button:attr__type="button"nth-child="1"nth-of-type="1"text="line1\nline2"');
+    expect(JSON.stringify(e)).not.toContain("say");
+    expect(JSON.stringify(e)).not.toContain("data-unlisted");
+  });
+  it("sends only known type, role, autocomplete and rel values, and no lang", () => {
+    const cases: { name: string; known: string; tag: string }[] = [
+      { name: "type", known: "button", tag: "button" },
+      { name: "role", known: "button", tag: "div" },
+      { name: "autocomplete", known: "email", tag: "input" },
+      { name: "rel", known: "noopener noreferrer", tag: "a" },
+    ];
+    for (const { name, known, tag } of cases) {
+      for (const value of ["old-prototype", known]) {
+        const el: Record<string, any> = { tag_name: tag, nth_child: 1, nth_of_type: 1, [`attr__${name}`]: value };
+        const fromElements = sanitizeEvent({ properties: { $elements: [el] } }, "usage");
+        const fromChain = sanitizeEvent({ properties: { $elements_chain: getElementsChainString([el]) } }, "usage");
+        if (value === known) {
+          expect(fromElements.properties.$elements[0]).toHaveProperty(`attr__${name}`, value);
+          expect(fromChain.properties.$elements_chain).toContain(`attr__${name}="${value}"`);
+        } else {
+          expect(fromElements.properties.$elements[0]).not.toHaveProperty(`attr__${name}`);
+          expect(fromChain.properties.$elements_chain).not.toContain(`attr__${name}`);
+        }
+      }
+    }
+    // A `section-*` autocomplete token is not a listed word either, even
+    // beside a listed one.
+    for (const value of ["section-old-prototype", "section-prj_9 email"]) {
+      const el: Record<string, any> = { tag_name: "input", nth_child: 1, nth_of_type: 1, attr__autocomplete: value };
+      expect(sanitizeEvent({ properties: { $elements: [el] } }, "usage").properties.$elements[0]).not.toHaveProperty("attr__autocomplete");
+      expect(sanitizeEvent({ properties: { $elements_chain: getElementsChainString([el]) } }, "usage").properties.$elements_chain).not.toContain("attr__autocomplete");
+    }
+    // A `lang` value is never sent, whatever it is.
+    const el = { tag_name: "div", nth_child: 1, nth_of_type: 1, attr__lang: "en" };
+    expect(sanitizeEvent({ properties: { $elements: [el] } }, "usage").properties.$elements[0]).not.toHaveProperty("attr__lang");
+    expect(sanitizeEvent({ properties: { $elements_chain: getElementsChainString([el]) } }, "usage").properties.$elements_chain).not.toContain("attr__lang");
+  });
+  it("sends an unparseable chain as empty", () => {
+    for (const bad of ['button:attr__id="unclosed', "button no-colon", 'button:attr__type=button', 'button:attr__type="button"trailing', "button:"]) {
+      const e = sanitizeEvent({ properties: { $elements_chain: bad } }, "usage");
+      expect(e.properties.$elements_chain).toBe("");
+    }
+  });
+  // Chains built by posthog-js's own getElementsChainString
+  // (@posthog/browser-common 0.16.15, shipped with posthog-js 1.467.3), not
+  // by hand, so the parser is checked against the real format.
+  it("round-trips an element with only allowed attributes exactly as posthog-js writes it", () => {
+    const el = { tag_name: "button", nth_child: 1, nth_of_type: 1, attr__type: "button", attr__role: "button", "attr__aria-expanded": "true" };
+    const chain = getElementsChainString([el]);
+    expect(chain).toBe('button:attr__aria-expanded="true"attr__role="button"attr__type="button"nth-child="1"nth-of-type="1"');
+    const e = sanitizeEvent({ properties: { $elements_chain: chain } }, "usage");
+    expect(e.properties.$elements_chain).toBe(chain);
+  });
+  it("reads real chains with quotes, backslashes, semicolons, line breaks and addresses", () => {
+    // Text survives at content, in posthog-js's escaping; hidden values do not.
+    const preserved: { el: Record<string, any>; want: string }[] = [
+      { el: { tag_name: "button", $el_text: 'say "hi"', nth_child: 1, nth_of_type: 1, attr__type: "button" }, want: 'text="say \\"hi\\""' },
+      { el: { tag_name: "button", $el_text: "c\\d", nth_child: 1, nth_of_type: 1, attr__type: "button" }, want: 'text="c\\d"' },
+      { el: { tag_name: "button", $el_text: "a;b\nc", nth_child: 1, nth_of_type: 1, attr__type: "button" }, want: 'text="a;b\nc"' },
+      { el: { tag_name: "button", $el_text: "open https://example.test/v1/projects/prj_9", nth_child: 1, nth_of_type: 1, attr__type: "button" }, want: 'text="open https://self-hosted/v1/projects/:id"' },
+    ];
+    for (const { el, want } of preserved) {
+      const e = sanitizeEvent({ properties: { $elements_chain: getElementsChainString([el]) } }, "content");
+      expect(e.properties.$elements_chain).toContain(want);
+      expect(e.properties.$elements_chain).toContain('attr__type="button"');
+    }
+    // An address in the text is patterned before the chain is read.
+    const addressed = sanitizeEvent({ properties: { $elements_chain: getElementsChainString([{ tag_name: "button", $el_text: "open https://example.test/v1/projects/prj_9", nth_child: 1, nth_of_type: 1, attr__type: "button" }]) } }, "content");
+    expect(JSON.stringify(addressed)).not.toContain("prj_9");
+    // A title built to look like a pair is dropped with the attribute.
+    const titled = sanitizeEvent({ properties: { $elements_chain: getElementsChainString([{ tag_name: "button", nth_child: 1, nth_of_type: 1, attr__type: "button", attr__title: 'x"type="HIDDEN"' }]) } }, "content");
+    expect(JSON.stringify(titled)).not.toContain("HIDDEN");
+    // A class with a colon is not a chain posthog-js's grammar can hold: the
+    // head and the pairs cannot be told apart, so the chain is sent as "".
+    const colonClass = sanitizeEvent({ properties: { $elements_chain: getElementsChainString([{ tag_name: "button", nth_child: 1, nth_of_type: 1, attr__class: "zz:colon", attr__type: "button" }]) } }, "usage");
+    expect(colonClass.properties.$elements_chain).toBe("");
+    // A value ending in a backslash is ambiguous in posthog-js's format (it
+    // reads as an escaped quote), so the chain does not parse and is "".
+    const trailing = sanitizeEvent({ properties: { $elements_chain: getElementsChainString([{ tag_name: "button", $el_text: "path\\", nth_child: 1, nth_of_type: 1, attr__type: "button" }]) } }, "content");
+    expect(trailing.properties.$elements_chain).toBe("");
+  });
+  it("scrubs selector fields from web vitals, keeping the numbers", () => {
+    const e = sanitizeEvent({
+      properties: {
+        $web_vitals_LCP_event: { name: "LCP", value: 123, navigationId: "nav-1", attribution: { target: "#zz-id", largestShiftTarget: "#zz-id", largestShiftValue: 0.1, url: "https://example.test/v1/projects/prj_9" } },
+        $web_vitals_LCP_value: 123,
+      },
+    }, "usage");
+    expect(e.properties.$web_vitals_LCP_event).toEqual({ name: "LCP", value: 123, navigationId: "nav-1", attribution: { largestShiftValue: 0.1, url: "https://self-hosted/v1/projects/:id" } });
+    expect(JSON.stringify(e)).not.toContain("zz-id");
+  });
+  it("leaves heatmap data with a patterned key and coordinates only", () => {
+    const e = sanitizeEvent({ event: "$$heatmap", properties: { $heatmap_data: { "https://example.test/v1/projects/prj_9?x=1": [{ x: 1, y: 2, type: "click" }] } } }, "usage");
+    expect(e.properties.$heatmap_data).toEqual({ "https://self-hosted/v1/projects/:id": [{ x: 1, y: 2, type: "click" }] });
+  });
+  it("keeps survey questions and responses with addresses cleaned, at both levels", () => {
+    for (const level of ["usage", "content"] as const) {
+      const e = sanitizeEvent({
+        event: "survey sent",
+        properties: {
+          $survey_id: "survey-1", $survey_questions: [{ id: "q1", question: "See https://example.test/v1/projects/prj_9", response: "yes" }],
+          $survey_response: "answered https://example.test/v1/projects/prj_9",
+        },
+      }, level);
+      expect(JSON.stringify(e)).not.toContain("prj_9");
+      expect(e.properties.$survey_response).toBe("answered https://self-hosted/v1/projects/:id");
+    }
+  });
+  it("holds element attributes back where posthog-js builds elements, at both levels", () => {
+    for (const level of ["usage", "content"] as const) {
+      const config = analyticsConfig(level);
+      expect(config.autocapture.element_attribute_ignorelist).toContain("id");
+      expect(config.autocapture.element_attribute_ignorelist).toContain("data-testid");
+      expect(config.capture_dead_clicks.element_attribute_ignorelist).toContain("href");
+      expect(config.capture_performance).toEqual({ web_vitals: true, web_vitals_attribution: false });
+    }
   });
   it("leaves ordinary text alone", () => {
     expect(sanitizeEvent({ properties: { screen: "work", count: 3 } }, "usage").properties).toEqual({ screen: "work", count: 3 });
