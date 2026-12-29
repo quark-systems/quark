@@ -1926,6 +1926,7 @@ const telemetryStatus = () => ({
 });
 
 function send(res, status, body, type = "application/json") {
+  if (res.destroyed || res.writableEnded) return; // Client went away: nothing to answer.
   res.writeHead(status, { "content-type": type, ...cors });
   res.end(body === undefined ? "" : type === "application/json" ? JSON.stringify(body) : body);
 }
@@ -1942,7 +1943,11 @@ const invalid = (res, message) => send(res, 400, { error: { code: "invalid_reque
 
 async function readJson(req) {
   let raw = "";
-  for await (const c of req) raw += c;
+  try {
+    for await (const c of req) raw += c;
+  } catch {
+    return null; // Client aborted while the body was awaited (e.g. a delayed answer): end quietly.
+  }
   if (!raw) return {};
   try { return JSON.parse(raw); } catch { return null; }
 }

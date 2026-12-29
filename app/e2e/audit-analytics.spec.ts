@@ -80,6 +80,9 @@ for (const level of ["usage", "content"] as const) {
     await page.getByTestId("audit-only-person").click();
     await filtered;
     await expect(page.getByTestId("audit-chip-person")).toBeVisible();
+    // The answer having arrived is not the list being drawn: wait for what
+    // is seen (the mock's first page under the limit of 3) before counting.
+    await expect(page.getByTestId("audit-entry")).toHaveCount(3);
     const beforeMore = await page.getByTestId("audit-entry").count();
     await post({ mode: "fail" });
     await page.getByTestId("audit-load-more").click();

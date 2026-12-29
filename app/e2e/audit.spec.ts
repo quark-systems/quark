@@ -1,7 +1,7 @@
 // Audit log (quark-uf9): list, order, filters, details, access states,
 // retention, and the privacy rule that sign-in ids and emails never leave
 // the page. Mock data uses invented people only.
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Response } from "@playwright/test";
 
 const DAEMON = "http://127.0.0.1:7392";
 const open = (page: Page, hash = "#/audit-log") => page.goto(`/?daemon=${DAEMON}` + hash);
@@ -23,18 +23,17 @@ const closeAppMenu = async (page: Page) => {
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("nav-about")).toHaveCount(0);
 };
-// Count 7392 audit requests still in flight; a delayed one aborted by page
-// close crashes the mock daemon (its readJson rejects). Wait for quiescence
-// instead of a fixed time or a single named response.
-function trackInFlight(page: Page) {
-  let pending = 0;
-  const isAudit = (url: string) => url.includes("7392/v1/audit-log/");
-  page.on("request", (r) => { if (isAudit(r.url())) pending++; });
-  const done = () => { pending = Math.max(0, pending - 1); };
-  page.on("response", (r) => { if (isAudit(r.url())) done(); });
-  page.on("requestfailed", (r) => { if (isAudit(r.url())) done(); });
-  return () => pending;
-}
+// waitForResponse resolves when the answer comes in, not when React has
+// worked it in and drawn it. Wait for the response to finish, then two
+// animation frames and a zero timeout after them, before checking what a
+// person would see.
+const settle = async (page: Page, response: Response) => {
+  await response.finished();
+  await page.evaluate(async () => {
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    await new Promise((r) => setTimeout(r, 0));
+  });
+};
 
 test.beforeEach(async ({ page }) => { await reset(page); });
 test.afterEach(async ({ page }) => { await reset(page); });
@@ -296,14 +295,17 @@ test("a filter change while Load more is running resets the button and drops the
   const latePage = page.waitForResponse((r) => r.url().includes("/v1/audit-log/search") && r.request().method() === "POST" && r.request().postDataJSON()?.before !== undefined);
   await page.getByTestId("audit-load-more").click();
   await expect(page.getByTestId("audit-load-more")).toBeDisabled();
+  // Fast answers from here: the replacement load lands before the late
+  // page (sent with the 1200 ms delay) arrives.
+  await setMode(page, { audit_delay_ms: 0 });
   // Change the filter while the second page is still in flight.
   await page.getByTestId("audit-order").click();
   await page.getByRole("option", { name: "Oldest first" }).click();
   await expect(page.getByTestId("audit-entry").first()).toHaveAttribute("data-seq", "41");
   await expect(page.getByTestId("audit-entry")).toHaveCount(3);
   // The late newest-first page must not add rows, and Load more must work:
-  // wait for that answer to arrive and be dropped, not for a fixed time.
-  await latePage;
+  // wait until that answer has been worked in, then check what is drawn.
+  await settle(page, await latePage);
   await expect(page.getByTestId("audit-entry")).toHaveCount(3);
   await expect(page.getByTestId("audit-load-more")).toBeEnabled();
   await page.getByTestId("audit-load-more").click();
@@ -500,11 +502,9 @@ test("the admin role removed then given back between menu openings is asked agai
 
 test("a late settings answer from a former sign-in changes nothing", async ({ page }) => {
   let settingsCalls = 0;
-  let settingsCompleted = 0;
   await page.route("**/v1/audit-log/settings", async (route) => {
     settingsCalls++;
     await new Promise((r) => setTimeout(r, 1200));
-    settingsCompleted++;
     await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ retention_days: 365 }) });
   });
   let search401 = true;
@@ -514,6 +514,7 @@ test("a late settings answer from a former sign-in changes nothing", async ({ pa
   });
   await page.goto(`/?daemon=${DAEMON}#/`); // keep the mock healthy for the app start
   await expect(page.getByTestId("connection-switcher")).toBeVisible();
+  const firstSettings = page.waitForResponse((r) => r.url().includes("/v1/audit-log/settings"));
   await openAppMenu(page);
   await expect.poll(() => settingsCalls).toBe(1);
   await closeAppMenu(page);
@@ -521,8 +522,8 @@ test("a late settings answer from a former sign-in changes nothing", async ({ pa
   await page.evaluate(() => { location.hash = "#/audit-log"; });
   await expect(page.getByTestId("auth-expired-banner")).toBeVisible();
   // The late answer arrives; it belongs to the former sign-in. Wait until
-  // it has landed (completed), or the next opening would share the probe.
-  await expect.poll(() => settingsCompleted).toBe(1);
+  // it has been worked in, or the next opening would share the probe.
+  await settle(page, await firstSettings);
   await openAppMenu(page);
   await expect(page.getByTestId("nav-audit-log")).toHaveCount(0);
   await expect.poll(() => settingsCalls).toBe(2);
@@ -543,11 +544,15 @@ test("a late page of entries from a former sign-in does not land", async ({ page
   await page.getByTestId("audit-order").click();
   await page.getByRole("option", { name: "Oldest first" }).click();
   await expect(page.getByTestId("auth-expired-banner")).toBeVisible();
-  await latePage; // the delayed page arrives and must be dropped
-  await expect(page.getByTestId("audit-entry")).toHaveCount(0);
-  // Sign in again: only the new sign-in's rows appear, nothing carried over.
+  // Sign in again first, while the delayed page is still in flight: only
+  // the new sign-in's rows appear, nothing carried over.
   await setMode(page, { mode: "ok", audit_limit_cap: 3, audit_delay_ms: 0 });
   await page.getByTestId("sign-in-again").click();
+  await expect(page.getByTestId("audit-entry")).toHaveCount(3);
+  await expect(page.getByTestId("audit-entry").first()).toHaveAttribute("data-seq", "49");
+  // The delayed page arrives as data, after the new sign-in's load: it must
+  // be dropped, not appended to the new sign-in's rows.
+  await settle(page, await latePage);
   await expect(page.getByTestId("audit-entry")).toHaveCount(3);
   await expect(page.getByTestId("audit-entry").first()).toHaveAttribute("data-seq", "49");
 });
@@ -591,7 +596,6 @@ test("a retention save answered after a connection switch sends no old filter to
       }
     });
     // First Quark: person filter set, retention save delayed.
-    await setMode(page, { audit_delay_ms: 1500 });
     await page.goto("/?daemon=http://127.0.0.1:7392#/audit-log");
     await page.getByTestId("audit-entry").filter({ hasText: "Set a secret" }).click();
     await expect(page.getByTestId("audit-details")).toBeVisible();
@@ -601,15 +605,26 @@ test("a retention save answered after a connection switch sends no old filter to
     await page.getByTestId("audit-retention-days").fill("90");
     await page.getByTestId("audit-retention-dialog").getByRole("button", { name: "Save" }).click();
     await expect(page.getByTestId("audit-retention-confirm")).toBeVisible();
-    const inFlight = trackInFlight(page);
+    // Delay only the save: the switch takes a few seconds, so the PUT must
+    // still be under way when the switch completes.
+    await setMode(page, { audit_delay_ms: 5000 });
+    const saveAnswer = page.waitForResponse((r) => r.url().includes("7392/v1/audit-log/settings") && r.request().method() === "PUT");
     await page.getByTestId("audit-retention-confirm").getByRole("button", { name: "Shorten and delete older entries" }).click();
-    // Switch before the delayed save answer arrives.
-    await page.getByTestId("connection-switcher").click();
-    await page.getByTestId("ui-menu").getByTestId("connection-daemon:http://127.0.0.1:7521").click();
+    // Switch before the delayed save answer arrives. DOM clicks, not
+    // Playwright clicks: the open retention Dialog is modal, so actionability
+    // would wait for the overlay to clear, i.e. for the save to land.
+    await page.getByTestId("connection-switcher").evaluate((el) => {
+      for (const t of ["pointerdown", "pointerup", "click"] as const) (el as HTMLElement).dispatchEvent(new PointerEvent(t, { bubbles: true, cancelable: true }));
+    });
+    const switched = page.waitForResponse((r) => r.url().includes("7521/v1/audit-log/search"));
+    await page.getByTestId("ui-menu").getByTestId("connection-daemon:http://127.0.0.1:7521").evaluate((el) => {
+      for (const t of ["pointerdown", "pointerup", "click"] as const) (el as HTMLElement).dispatchEvent(new PointerEvent(t, { bubbles: true, cancelable: true }));
+    });
+    await switched; // the new Quark really serves the page before the save lands
     await expect(page.getByTestId("audit-entry")).toHaveCount(3);
-    // The delayed save (and any reload it triggers on the old connection)
-    // must land before the page closes, or the mock daemon crashes.
-    await expect.poll(inFlight).toBe(0);
+    // Wait until the save has been worked in: only then would a forbidden
+    // reload with the old filter reach the new Quark.
+    await settle(page, await saveAnswer);
     expect(leaked).toEqual([]);
   } finally { child.kill("SIGTERM"); }
 });
@@ -630,7 +645,6 @@ test("a retention save answered after a connection switch sends no old target fi
         if (b && ("issuer" in b || "subject" in b || "target_kind" in b || "target_id" in b)) leaked.push(b);
       }
     });
-    await setMode(page, { audit_delay_ms: 1500 });
     await page.goto("/?daemon=http://127.0.0.1:7392#/audit-log");
     await page.getByTestId("audit-entry").filter({ hasText: "Set a credential" }).click();
     await expect(page.getByTestId("audit-details")).toBeVisible();
@@ -640,14 +654,25 @@ test("a retention save answered after a connection switch sends no old target fi
     await page.getByTestId("audit-retention-days").fill("90");
     await page.getByTestId("audit-retention-dialog").getByRole("button", { name: "Save" }).click();
     await expect(page.getByTestId("audit-retention-confirm")).toBeVisible();
-    const inFlight = trackInFlight(page);
+    // Delay only the save: the switch takes a few seconds, so the PUT must
+    // still be under way when the switch completes.
+    await setMode(page, { audit_delay_ms: 5000 });
+    const saveAnswer = page.waitForResponse((r) => r.url().includes("7392/v1/audit-log/settings") && r.request().method() === "PUT");
     await page.getByTestId("audit-retention-confirm").getByRole("button", { name: "Shorten and delete older entries" }).click();
-    await page.getByTestId("connection-switcher").click();
-    await page.getByTestId("ui-menu").getByTestId("connection-daemon:http://127.0.0.1:7521").click();
+    // Switch before the delayed save answer arrives (DOM clicks: the open
+    // retention Dialog is modal, see the first test).
+    await page.getByTestId("connection-switcher").evaluate((el) => {
+      for (const t of ["pointerdown", "pointerup", "click"] as const) (el as HTMLElement).dispatchEvent(new PointerEvent(t, { bubbles: true, cancelable: true }));
+    });
+    const switched = page.waitForResponse((r) => r.url().includes("7521/v1/audit-log/search"));
+    await page.getByTestId("ui-menu").getByTestId("connection-daemon:http://127.0.0.1:7521").evaluate((el) => {
+      for (const t of ["pointerdown", "pointerup", "click"] as const) (el as HTMLElement).dispatchEvent(new PointerEvent(t, { bubbles: true, cancelable: true }));
+    });
+    await switched; // the new Quark really serves the page before the save lands
     await expect(page.getByTestId("audit-entry")).toHaveCount(3);
-    // The delayed save (and any reload it triggers on the old connection)
-    // must land before the page closes, or the mock daemon crashes.
-    await expect.poll(inFlight).toBe(0);
+    // Wait until the save has been worked in: only then would a forbidden
+    // reload with the old filter reach the new Quark.
+    await settle(page, await saveAnswer);
     expect(leaked).toEqual([]);
   } finally { child.kill("SIGTERM"); }
 });
