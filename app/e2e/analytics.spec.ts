@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { enableTelemetry, eventCount, startFakePostHog, waitForEvent, waitForFlagsRequest, type FakePostHog } from "./fakePostHog";
+import { countText, enableTelemetry, installTelemetryState, startFakePostHog, waitForEvent, waitForFlagsRequest, waitForText, type FakePostHog } from "./fakePostHog";
 
 const CODE = "ZZDEVCODE42";
 const ADDRESS = "https://quark.example.test/pair/ZZADDRESS42";
@@ -95,7 +95,6 @@ for (const level of ["usage", "content"] as const) {
     await enableTelemetry(page, fake, level);
     await page.goto("/?daemon=http://127.0.0.1:7392&connection=ZZCONNECTION42#/p/prj_ZZPROJECT42/work");
     await waitForEvent(fake, "$pageview");
-    await page.waitForTimeout(500);
     const text = fake.allText();
     expect(text).not.toContain("ZZCONNECTION42");
     expect(text).not.toContain("prj_ZZPROJECT42");
@@ -122,7 +121,6 @@ for (const level of ["usage", "content"] as const) {
     await page.goto(`${fake.url}/referrer?connection=ZZREF42#/p/prj_ZZREF42/work`);
     await page.goto("/?daemon=http://127.0.0.1:7392#/p/quark");
     await waitForEvent(fake, "$pageview");
-    await page.waitForTimeout(500);
     expect(fake.allText()).not.toContain("ZZREF42");
     await expect.poll(() => page.evaluate(() => Object.values(localStorage).join("\n"))).not.toContain("ZZREF42");
   });
@@ -158,23 +156,37 @@ for (const level of ["usage", "content"] as const) {
   });
 
   test(`changing the level while the app is open keeps addresses clean at ${level}`, async ({ page }) => {
-    await enableTelemetry(page, fake, level);
-    await page.goto("/?daemon=http://127.0.0.1:7392&connection=ZZLEVEL42#/p/prj_ZZLEVEL42/work");
+    await installTelemetryState(page, fake, level);
+    await page.goto("/?daemon=http://127.0.0.1:7392&connection=ZZLEVEL42#/privacy");
+    await expect(page.getByTestId("privacy")).toBeVisible();
     await waitForEvent(fake, "$pageview");
-    const other = level === "usage" ? "content" : "usage";
-    await enableTelemetry(page, fake, other);
-    await page.goto("/?daemon=http://127.0.0.1:7392#/privacy");
+    await page.evaluate(() => { (window as any).__same = true; });
     const privacy = page.getByTestId("privacy");
-    await expect(privacy).toBeVisible();
-    await privacy.getByRole("radio", { name: other === "content" ? /^Usage and content/ : /^Usage Which/ }).click();
-    await page.waitForTimeout(800);
-    await enableTelemetry(page, fake, "off");
-    await page.goto("/?daemon=http://127.0.0.1:7392#/privacy");
-    await expect(page.getByTestId("privacy")).toBeVisible();
-    await enableTelemetry(page, fake, level);
-    await page.goto("/?daemon=http://127.0.0.1:7392#/privacy");
-    await expect(page.getByTestId("privacy")).toBeVisible();
-    await page.waitForTimeout(500);
+    const radio = (l: string) => privacy.getByRole("radio", { name: l === "content" ? /^Usage and content/ : l === "usage" ? /^Usage Which/ : /^Off/ });
+    const other = level === "usage" ? "content" : "usage";
+    // To the other sending level, through the radio only.
+    await radio(other).click();
+    await expect(radio(other)).toBeChecked();
+    let before = countText(fake, `"telemetry_level":"${other}"`);
+    await privacy.getByTestId("telemetry-refresh").click();
+    await waitForText(fake, `"telemetry_level":"${other}"`, before + 1);
+    // To off, through the radio only: after a batch interval, no new event arrives.
+    await radio("off").click();
+    await expect(radio("off")).toBeChecked();
+    // Let the batch holding anything captured before opting out flush, then snapshot.
+    await page.waitForTimeout(4000);
+    const eventsBeforeOff = countText(fake, '"event":');
+    await privacy.getByTestId("telemetry-refresh").click();
+    await page.waitForTimeout(3500);
+    expect(countText(fake, '"event":')).toBe(eventsBeforeOff);
+    // Back to the starting level, through the radio only.
+    await radio(level).click();
+    await expect(radio(level)).toBeChecked();
+    before = countText(fake, `"telemetry_level":"${level}"`);
+    await privacy.getByTestId("telemetry-refresh").click();
+    await waitForText(fake, `"telemetry_level":"${level}"`, before + 1);
+    // The page was never reloaded.
+    expect(await page.evaluate(() => (window as any).__same)).toBe(true);
     expect(fake.allText()).not.toContain("ZZLEVEL42");
     expect(fake.allText()).not.toContain("prj_ZZLEVEL42");
   });
@@ -183,18 +195,18 @@ for (const level of ["usage", "content"] as const) {
     await enableTelemetry(page, fake, level);
     await page.goto("/?daemon=http://127.0.0.1:7392&connection=ZZVISIT42#/p/prj_ZZVISIT42/work");
     await waitForEvent(fake, "$pageview");
-    // Second visit, same storage.
+    // Second visit, same storage: wait for its $pageview, not a fixed delay.
     await page.reload();
-    await page.waitForTimeout(500);
+    await waitForEvent(fake, "$pageview", 2);
     expect(fake.allText()).not.toContain("ZZVISIT42");
     // Change the level and back, same storage.
     const other = level === "usage" ? "content" : "usage";
     await enableTelemetry(page, fake, other);
     await page.reload();
-    await page.waitForTimeout(500);
+    await waitForEvent(fake, "$pageview", 3);
     await enableTelemetry(page, fake, level);
     await page.reload();
-    await page.waitForTimeout(500);
+    await waitForEvent(fake, "$pageview", 4);
     expect(fake.requests.length).toBeGreaterThan(0);
     expect(fake.allText()).not.toContain("ZZVISIT42");
     await expect.poll(() => page.evaluate(() => Object.values(localStorage).join("\n"))).not.toContain("ZZVISIT42");

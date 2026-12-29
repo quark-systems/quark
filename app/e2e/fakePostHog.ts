@@ -59,11 +59,10 @@ export async function startFakePostHog(): Promise<FakePostHog> {
   };
 }
 
-/** Turn telemetry on through the mock daemon's status, pointing at the fake host, and
- *  fail (by aborting) on any request to a real PostHog host. */
-export async function enableTelemetry(page: Page, fake: FakePostHog, level: "usage" | "content") {
-  // Present as a real browser, not an automated one: no user-agent filter override in the app.
-  await page.addInitScript(() => {
+export type TelemetryLevel = "off" | "usage" | "content";
+
+function presentAsRealBrowser(page: Page) {
+  return page.addInitScript(() => {
     Object.defineProperty(navigator, "webdriver", { get: () => false });
     Object.defineProperty(navigator, "userAgentData", {
       get: () => ({
@@ -73,6 +72,12 @@ export async function enableTelemetry(page: Page, fake: FakePostHog, level: "usa
       }),
     });
   });
+}
+
+/** Turn telemetry on through the mock daemon's status, pointing at the fake host, and
+ *  fail (by aborting) on any request to a real PostHog host. */
+export async function enableTelemetry(page: Page, fake: FakePostHog, level: TelemetryLevel) {
+  await presentAsRealBrowser(page);
   await page.route("**/*posthog.com/**", (route) => route.abort());
   await page.route("**/v1/telemetry", (route) => {
     const body = { level, effective: level, limit: null, host: fake.url, install_id: "install-test-1", key: "phc_test_key" };
@@ -80,9 +85,41 @@ export async function enableTelemetry(page: Page, fake: FakePostHog, level: "usa
   });
 }
 
+/** One telemetry state shared by GET and PATCH: the app's own PATCH changes it, so a
+ *  level picked on the Privacy screen takes effect without reloading the page. */
+export async function installTelemetryState(page: Page, fake: FakePostHog, initial: TelemetryLevel) {
+  const state = { level: initial as TelemetryLevel };
+  await presentAsRealBrowser(page);
+  await page.route("**/*posthog.com/**", (route) => route.abort());
+  await page.route("**/v1/telemetry", (route) => {
+    if (route.request().method() === "PATCH") {
+      try { const b = route.request().postDataJSON() as { level?: TelemetryLevel }; if (b.level) state.level = b.level; } catch { /* keep state */ }
+    }
+    const body = { level: state.level, effective: state.level, limit: null, host: fake.url, install_id: "install-test-1", key: "phc_test_key" };
+    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  });
+  return state;
+}
+
+/** How many times a needle appears in the unpacked bodies. */
+export function countText(fake: FakePostHog, needle: string): number {
+  return fake.text().split(needle).length - 1;
+}
+
+/** Wait until a needle appears at least `atLeast` times in the unpacked bodies. */
+export async function waitForText(fake: FakePostHog, needle: string, atLeast = 1) {
+  const start = Date.now();
+  while (countText(fake, needle) < atLeast) {
+    if (Date.now() - start > 15_000) throw new Error(`"${needle}" did not appear ${atLeast} time(s) in the fake host's bodies`);
+    await new Promise((r) => setTimeout(r, 250));
+  }
+}
+
+const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 /** How many unpacked events of a kind the fake host has received. */
 export function eventCount(fake: FakePostHog, event: string): number {
-  return (fake.text().match(new RegExp(`"event":"${event.replace(/\$/g, "\\$")}"`, "g")) ?? []).length;
+  return (fake.text().match(new RegExp(`"event":"${escapeRegExp(event)}"`, "g")) ?? []).length;
 }
 
 /** Wait until a real event of a kind reaches the fake host — not merely any request
