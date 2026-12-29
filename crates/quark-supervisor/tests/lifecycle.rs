@@ -7123,6 +7123,211 @@ async fn a_stopped_mid_worker_is_not_parked_while_a_background_command_runs() {
     assert!(parked.stopped_mid, "parked for stopping, not waiting");
 }
 
+/// Ordinary branch: a waiting worker (done, no open round) with a
+/// command still running is not parked silently. The fleet-check
+/// wake (`mid_round_woken`) plus the limit opens the gate, and the
+/// park records the command. `None` and `Unknown` park as before.
+#[tokio::test]
+async fn ordinary_park_waits_for_a_wake_when_a_background_command_runs() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::from_secs(2));
+    config.background_limit = std::time::Duration::from_millis(300);
+    config.background_cache = std::time::Duration::ZERO;
+    let db = env.dir.path().join("opencode.db");
+    config.opencode_db = Some(db.clone());
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let write_jobs = |session: &str, rows: &[(&str, i64)]| {
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch("DROP TABLE IF EXISTS job; CREATE TABLE job (notification_id TEXT PRIMARY KEY, id TEXT, session_id TEXT, child_session_id TEXT, kind TEXT, title TEXT, status TEXT, output TEXT, error TEXT, recovery TEXT, time_created INTEGER, time_updated INTEGER);").unwrap();
+        for (id, created) in rows {
+            con.execute(
+                "INSERT INTO job VALUES (?1, 'j', ?2, NULL, 'shell', 'sleep 90', 'running', NULL, NULL, NULL, ?3, ?3)",
+                rusqlite::params![id, session, created],
+            )
+            .unwrap();
+        }
+    };
+    // Running command: not parked, even past the limit, until woken.
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "oc".into();
+    req.assignment.effort = None;
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    let session = g.agent_session.clone().unwrap();
+    known.keep(&session);
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
+    eventually("in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    assert!(!sup.task(&p, &t).unwrap().1.round_open());
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    // A second row far in the future: the read cannot miss the
+    // generation's start time under load.
+    write_jobs(&session, &[("live", now_ms), ("live-future", i64::MAX / 2)]);
+    eventually("background state Running", async || {
+        sup.background_state(&p, &t).await == quark_supervisor::BackgroundState::Running
+    })
+    .await;
+    // Past park_after and the limit: still not parked, because
+    // the command runs and nobody has been told yet.
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    assert_eq!(sup.tick().await.unwrap().parked, 0);
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_none());
+    sup.record_mid_round_woken(&p, &t, &g.id).await.unwrap();
+    eventually("parked after the wake", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    let parked = sup.task(&p, &t).unwrap().1.parked.clone().unwrap();
+    assert!(!parked.stopped_mid);
+    assert_eq!(parked.background_command.as_deref(), Some("sleep 90"));
+    // No command: parks as before.
+    let (p2, t2) = ids("t2");
+    let mut req2 = env.request("t2");
+    req2.assignment.harness = "oc".into();
+    req2.assignment.effort = None;
+    let g2 = sup.spawn(req2).await.unwrap().current.unwrap();
+    known.keep(&g2.agent_session.clone().unwrap());
+    sup.steer(&p2, &t2, "ship it", None).await.unwrap();
+    eventually("t2 in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p2, &t2).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    write_jobs("", &[]);
+    eventually("t2 parked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p2, &t2).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    // Unknown (no readable OpenCode database): parks as before.
+    let (p3, t3) = ids("t3");
+    let mut req3 = env.request("t3");
+    req3.assignment.harness = "oc".into();
+    req3.assignment.effort = None;
+    let g3 = sup.spawn(req3).await.unwrap().current.unwrap();
+    known.keep(&g3.agent_session.clone().unwrap());
+    std::fs::remove_file(&db).ok();
+    sup.steer(&p3, &t3, "ship it", None).await.unwrap();
+    eventually("t3 in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p3, &t3).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    assert_eq!(
+        sup.background_state(&p3, &t3).await,
+        quark_supervisor::BackgroundState::Unknown
+    );
+    eventually("t3 parked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p3, &t3).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    let _ = g3;
+}
+
+/// The command recorded on a park is redacted: a secret in the
+/// job's title never reaches the event or the wake note.
+#[tokio::test]
+async fn a_parked_background_command_is_redacted() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.park_after = Some(std::time::Duration::ZERO);
+    config.background_limit = std::time::Duration::ZERO;
+    config.background_cache = std::time::Duration::ZERO;
+    let db = env.dir.path().join("opencode.db");
+    config.opencode_db = Some(db.clone());
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "oc".into();
+    req.assignment.effort = None;
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    let session = g.agent_session.clone().unwrap();
+    known.keep(&session);
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
+    sup.steer(&p, &t, "resume the review", None).await.unwrap();
+    eventually("both steers read", async || {
+        let got = received(&env, "t1", &g.id);
+        got.contains(&"ship it".to_string()) && got.contains(&"resume the review".to_string())
+    })
+    .await;
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "turn_end".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let con = rusqlite::Connection::open(&db).unwrap();
+    con.execute_batch("DROP TABLE IF EXISTS job; CREATE TABLE job (notification_id TEXT PRIMARY KEY, id TEXT, session_id TEXT, child_session_id TEXT, kind TEXT, title TEXT, status TEXT, output TEXT, error TEXT, recovery TEXT, time_created INTEGER, time_updated INTEGER);").unwrap();
+    con.execute(
+        "INSERT INTO job VALUES ('n1', 'j', ?1, NULL, 'shell', 'run API_KEY=supersecret123 now', 'running', NULL, NULL, NULL, ?2, ?2)",
+        rusqlite::params![session, now_ms],
+    )
+    .unwrap();
+    drop(con);
+    sup.record_mid_round_woken(&p, &t, &g.id).await.unwrap();
+    eventually("parked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    let cmd = sup
+        .task(&p, &t)
+        .unwrap()
+        .1
+        .parked
+        .clone()
+        .unwrap()
+        .background_command
+        .unwrap();
+    assert!(!cmd.contains("supersecret123"), "{cmd}");
+    assert!(cmd.contains("[redacted]"), "{cmd}");
+    // The wake note the woken worker is sent names the command,
+    // redacted the same way.
+    assert!(sup.wake_now(&p, &t, None).await.unwrap());
+    eventually("woken", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_none()
+    })
+    .await;
+    let woken = sup.task(&p, &t).unwrap().1;
+    let brief = std::fs::read_to_string(woken.current.as_ref().unwrap().dir.join("brief.md"))
+        .unwrap_or_default();
+    assert!(
+        brief.contains("A background command was still running when you were stopped"),
+        "{brief}"
+    );
+    assert!(!brief.contains("supersecret123"), "{brief}");
+    assert!(brief.contains("[redacted]"), "{brief}");
+}
+
 /// On a worker host, a background command the relay reports keeps a
 /// stopped-mid worker from parking; an older relay cannot tell, and
 /// with no command the fleet wake opens the gate.
@@ -10270,6 +10475,163 @@ async fn quiet_workers_covers_an_in_review_worker_with_an_unread_steer() {
 }
 
 #[tokio::test]
+async fn quiet_workers_running_worker_keeps_no_review_fields() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.stale_after = std::time::Duration::from_millis(800);
+    config.park_after = None;
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "carry on", None).await.unwrap();
+    eventually("the steer", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id).iter().any(|l| l == "carry on")
+    })
+    .await;
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "busy".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    let quiet = sup.quiet_workers();
+    assert_eq!(quiet.len(), 1, "{quiet:?}");
+    assert!(!quiet[0].read_round, "{quiet:?}");
+    assert!(!quiet[0].read_round_nudged, "{quiet:?}");
+    assert!(!quiet[0].stopped_read, "{quiet:?}");
+    assert_eq!(quiet[0].read_message, None);
+}
+
+#[tokio::test]
+async fn quiet_workers_covers_a_needs_decision_worker_that_read_and_ended_without_a_report() {
+    let env = Env::new();
+    let mut config = env.config();
+    config.stale_after = std::time::Duration::from_millis(800);
+    config.park_after = None;
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ask now", None).await.unwrap();
+    eventually("needs decision", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
+    })
+    .await;
+    sup.steer(&p, &t, "look again", None).await.unwrap();
+    eventually("the steer", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "look again")
+    })
+    .await;
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "busy".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "turn_end".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    let quiet = sup.quiet_workers();
+    assert_eq!(quiet.len(), 1, "{quiet:?}");
+    assert!(quiet[0].read_round, "{quiet:?}");
+    assert!(quiet[0].stopped_read, "{quiet:?}");
+}
+
+#[tokio::test]
+async fn quiet_workers_last_branch_covers_a_resumed_worker_that_read_and_ended_without_a_report() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_conversations(Arc::new(Logged));
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
+    eventually("in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.steer(&p, &t, "fix the comment", None).await.unwrap();
+    eventually("the steer delivered", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "fix the comment")
+    })
+    .await;
+    // Read (busy), then lost, resumed, then the turn ends with
+    // no report: the last quiet_workers branch must list it.
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g.id.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "busy".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    pty.kill(&g.session).await.unwrap();
+    new_generation(&sup, &p, &t, &g.id).await;
+    let g2 = sup.task(&p, &t).unwrap().1.current.unwrap().id;
+    sup.recorder()
+        .receive(quark_core::worker::WorkerEnvelope {
+            task: t.clone(),
+            generation: g2.clone(),
+            via: Transport::Hook,
+            message: WorkerMessage::Signal {
+                signal: "turn_end".into(),
+            },
+            file: None,
+        })
+        .await
+        .unwrap();
+    sup.tick().await.unwrap();
+    let quiet = sup.quiet_workers();
+    assert_eq!(quiet.len(), 1, "{quiet:?}");
+    assert!(quiet[0].read_round, "{quiet:?}");
+    assert!(quiet[0].round_open, "{quiet:?}");
+    assert_eq!(quiet[0].generation, g2);
+}
+
+#[tokio::test]
 async fn a_worker_lost_in_review_is_recovered_by_a_restarted_supervisor() {
     let env = Env::new();
     let pty = Arc::new(PtySupervisor::new());
@@ -10510,6 +10872,7 @@ async fn a_worker_parked_wrongly_with_a_round_open_is_woken_once_at_start() {
                     generation: gen.clone(),
                     idle_secs: 0,
                     stopped_mid: false,
+                    background_command: None,
                 },
             ] {
                 env.log()

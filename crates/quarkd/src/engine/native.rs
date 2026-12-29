@@ -470,6 +470,24 @@ impl EngineAdapter for NativeEngine {
         Ok(w.working_after_done())
     }
 
+    async fn worker_read_unanswered(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+    ) -> Result<Vec<TaskMessage>, EngineError> {
+        self.catch_up().await?;
+        let Some(w) = self.supervisor.fleet().get(&project(ws), &task_id(task)?) else {
+            return Err(EngineError::TaskNotFound(task.to_string()));
+        };
+        // All of them, not only the newest: pr_center applies the
+        // automatic-message and before-merge exclusions itself.
+        Ok(w.steers
+            .iter()
+            .filter(|s| s.is_read_unanswered())
+            .map(task_message)
+            .collect())
+    }
+
     async fn messages(
         &self,
         ws: &WorkspaceRef,

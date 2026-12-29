@@ -16,6 +16,7 @@ quark-harness.workspace = true
 quark-systems.workspace = true
 quark-worker.workspace = true
 quark-worktree.workspace = true
+quark-redact.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1019,6 +1019,15 @@ pub struct Quiet {
     /// never reacted to. A background command may still be running,
     /// so the fleet check's background gate applies.
     pub round_open: bool,
+    /// A read message with no closing report since (turn end does
+    /// not close it).
+    pub read_round: bool,
+    /// A fleet-check nudge was already recorded about that message.
+    pub read_round_nudged: bool,
+    /// Its turn has ended with a read message unclosed.
+    pub stopped_read: bool,
+    /// First line of the read-unanswered message, if any.
+    pub read_message: Option<String>,
     /// Its newest report, when it has one (for the wake note).
     pub last_report: Option<crate::fleet::LastReport>,
 }
@@ -5671,6 +5680,12 @@ impl Supervisor {
                             // Stopped in the middle of a new round: quiet
                             // from its last activity, like a running one.
                             (watch_idle()?, true, false)
+                        } else if w.stopped_read() {
+                            // Read a message, then ended its turn
+                            // without a report: in NeedsDecision
+                            // too, not only InReview, so the fleet
+                            // check can nudge and wake it.
+                            (watch_idle()?, false, true)
                         } else if record.state == TaskState::InReview
                             && g.in_turn
                             && w.working_after_done()
@@ -5720,6 +5735,11 @@ impl Supervisor {
                     }
                     _ => return None,
                 };
+                // The review texts (read round, nudged, stopped
+                // read) apply only in review or on a decision:
+                // a Running worker that read a message is working
+                // on it, exactly as before this change.
+                let review = matches!(record.state, TaskState::InReview | TaskState::NeedsDecision);
                 Some(Quiet {
                     project: w.project.clone(),
                     task: w.task.clone(),
@@ -5727,6 +5747,60 @@ impl Supervisor {
                     idle,
                     stopped_mid,
                     round_open,
+                    read_round: review && w.read_unanswered_round(),
+                    read_round_nudged: review && w.read_round_nudged(),
+                    stopped_read: review && w.stopped_read(),
+                    read_message: if review {
+                        w.read_unanswered_steer()
+                            .map(|s| s.text.lines().next().unwrap_or("").trim().to_string())
+                    } else {
+                        None
+                    },
+                    last_report: w.last_report().cloned(),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| (&a.project, &a.task).cmp(&(&b.project, &b.task)));
+        out
+    }
+
+    /// Live workers in review or on a decision with no open round
+    /// that have been idle past `background_limit`: the fleet check
+    /// asks whether a background command still runs for these, so a
+    /// waiting worker is not parked silently with a command alive.
+    /// `Quiet` with `stopped_mid` and `round_open` false; `idle` is
+    /// the watch's, so callers compare it with the limit themselves.
+    pub fn background_waiting(&self) -> Vec<Quiet> {
+        let states = self.ledger.states();
+        let watches = self.watches.lock().unwrap();
+        let mut out: Vec<Quiet> = self
+            .fleet
+            .all()
+            .into_iter()
+            .filter_map(|w| {
+                let g = w.current.as_ref().filter(|g| g.exited.is_none())?;
+                let record = states.get(&w.project, &w.task)?;
+                if !matches!(record.state, TaskState::InReview | TaskState::NeedsDecision)
+                    || w.round_open()
+                    || w.parked_since().is_some()
+                {
+                    return None;
+                }
+                let idle = watches
+                    .get(&(w.project.clone(), w.task.clone()))
+                    .filter(|x| x.generation == g.id)
+                    .map(|x| x.active_at.elapsed())?;
+                Some(Quiet {
+                    project: w.project.clone(),
+                    task: w.task.clone(),
+                    generation: g.id.clone(),
+                    idle,
+                    stopped_mid: false,
+                    round_open: false,
+                    read_round: false,
+                    read_round_nudged: false,
+                    stopped_read: false,
+                    read_message: None,
                     last_report: w.last_report().cloned(),
                 })
             })
@@ -5800,6 +5874,39 @@ impl Supervisor {
                 None => BackgroundState::Unknown,
             },
         }
+    }
+
+    /// The running background command for the current generation,
+    /// redacted and on one line, for telling a woken worker. Only
+    /// OpenCode's local database can say; the raw command never
+    /// reaches a log or an event.
+    async fn background_job_text(&self, project: &ProjectId, task: &TaskId) -> Option<String> {
+        let w = self.worker(project, task).ok()?;
+        let g = w.current.as_ref().filter(|g| g.exited.is_none())?;
+        if w.assignment.host.is_some() {
+            return None;
+        }
+        let session = g.agent_session.as_deref()?;
+        let since_ms = g
+            .started_at
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let (kind, title) = quark_harness::opencode::running_job_detail(
+            self.config.opencode_db.as_ref()?,
+            session,
+            since_ms,
+        )?;
+        let raw = title.filter(|t| !t.trim().is_empty()).unwrap_or(kind);
+        let redacted: String = quark_redact::redact(&raw)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(120)
+            .collect();
+        (!redacted.is_empty()).then_some(redacted)
     }
 
     /// Record that the fleet check woke the coordinator about a worker
@@ -8546,6 +8653,7 @@ impl Supervisor {
                 generation: g.id.clone(),
                 idle_secs: 0,
                 stopped_mid: false,
+                background_command: None,
             },
         )
         .await
@@ -8586,6 +8694,7 @@ impl Supervisor {
                 generation: g.id.clone(),
                 idle_secs: 0,
                 stopped_mid: true,
+                background_command: None,
             },
         )
         .await
@@ -8660,7 +8769,8 @@ impl Supervisor {
         // parked before the fleet check has nudged it and the
         // coordinator was woken, or it would be woken at once
         // again by `wake_needed` and parked again, for ever.
-        let stopped_mid = w.stopped_mid() || (state == TaskState::InReview && w.round_open());
+        let stopped_mid =
+            w.stopped_mid() || w.stopped_read() || (state == TaskState::InReview && w.round_open());
         if stopped_mid {
             if idle < after
                 || w.undelivered().next().is_some()
@@ -8716,6 +8826,23 @@ impl Supervisor {
         {
             return Ok(0);
         }
+        // Last, only when parking is otherwise decided: a command
+        // still running must not be killed silently here either.
+        // `Unknown` (every agent but OpenCode, an older relay) may
+        // park as before, or a waiting worker of another agent
+        // would never be parked. `Running` first wakes the
+        // coordinator (the fleet check, from `background_waiting`),
+        // and only then, past the background limit plus another
+        // `park_after`, may it be parked.
+        let bg = tokio::time::timeout(BACKGROUND_ASK_TIMEOUT, self.background_state(project, task))
+            .await
+            .unwrap_or(BackgroundState::Unknown);
+        if matches!(bg, BackgroundState::Running)
+            && (w.mid_round_woken.as_deref() != Some(g.id.as_str())
+                || idle < self.config.background_limit + after)
+        {
+            return Ok(0);
+        }
         self.park_now(project, task, g, idle, false).await
     }
 
@@ -8728,6 +8855,10 @@ impl Supervisor {
         stopped_mid: bool,
     ) -> Result<usize> {
         tracing::info!(%project, %task, generation = %g.id, idle_secs = idle.as_secs(), stopped_mid, "parking an idle worker");
+        // Record the command whenever one is known, not only for
+        // stopped_mid: a waiting worker parked with a command
+        // still running is told it on waking.
+        let background_command = self.background_job_text(project, task).await;
         self.record(
             project,
             task,
@@ -8735,6 +8866,7 @@ impl Supervisor {
                 generation: g.id.clone(),
                 idle_secs: idle.as_secs(),
                 stopped_mid,
+                background_command,
             },
         )
         .await?;
@@ -8903,6 +9035,12 @@ impl Supervisor {
         }
         let resume = decision.resume;
         let mut note = String::from("You were stopped while you waited, to free resources. ");
+        if let Some(cmd) = w.parked.as_ref().and_then(|p| p.background_command.clone()) {
+            note.push_str(&format!(
+                "A background command was still running when you were stopped: {cmd}. \
+                 It was stopped with you; run it again if you still need its result. "
+            ));
+        }
         if decision.unknown {
             note.push_str(
                 "Quark could not tell whether your previous conversation still exists, so this is a new session. ",
@@ -10841,6 +10979,7 @@ mod tests {
                         generation: "g1".into(),
                         idle_secs: 0,
                         stopped_mid,
+                        background_command: None,
                     },
                 ))
                 .await

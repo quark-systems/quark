@@ -2210,6 +2210,7 @@ dependencies = [
  "quark-core",
  "quark-eventlog",
  "quark-harness",
+ "quark-redact",
  "quark-sessions",
  "quark-settle",
  "quark-systems",

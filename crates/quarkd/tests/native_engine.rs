@@ -2265,6 +2265,183 @@ async fn a_stopped_mid_worker_is_nudged_woken_and_parked_across_restarts() {
     assert!(parked.stopped_mid, "parked for stopping, not waiting");
 }
 
+/// A waiting worker after `done` with a command still running:
+/// through a real fleet check, the coordinator is told once past
+/// the limit, a second check tells nothing more, and only then is
+/// it parked, with the command recorded.
+#[tokio::test]
+async fn a_waiting_worker_with_a_running_command_is_told_about_then_parked() {
+    use quarkd::fleet_check::{Act, FleetCheck};
+    let env = Env::new();
+    let mut config = env.config();
+    config.stale_after = std::time::Duration::from_millis(800);
+    config.park_after = Some(std::time::Duration::from_secs(2));
+    config.background_limit = std::time::Duration::from_millis(1200);
+    config.background_cache = std::time::Duration::ZERO;
+    let db = env.dir.path().join("opencode.db");
+    config.opencode_db = Some(db.clone());
+    struct Present;
+    impl quark_supervisor::Conversations for Present {
+        fn exists(
+            &self,
+            _: &quark_core::harness::HarnessManifest,
+            _: &std::path::Path,
+            _: &std::collections::BTreeMap<String, String>,
+            _: Option<std::time::SystemTime>,
+        ) -> bool {
+            true
+        }
+        fn session_state(
+            &self,
+            _: &quark_core::harness::HarnessManifest,
+            _: &str,
+        ) -> quark_harness::opencode::SessionState {
+            quark_harness::opencode::SessionState::Present
+        }
+    }
+    let sup = Arc::new(
+        env.supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await
+            .with_conversations(Arc::new(Present)),
+    );
+    let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
+    let mut req = env.request("t1");
+    req.assignment.harness = "oc".into();
+    req.assignment.effort = None;
+    let g = sup.spawn(req).await.unwrap().current.unwrap();
+    let session = g.agent_session.clone().unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    assert!(!sup.task(&p, &t).unwrap().1.round_open());
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let con = rusqlite::Connection::open(&db).unwrap();
+    con.execute_batch("DROP TABLE IF EXISTS job; CREATE TABLE job (notification_id TEXT PRIMARY KEY, id TEXT, session_id TEXT, child_session_id TEXT, kind TEXT, title TEXT, status TEXT, output TEXT, error TEXT, recovery TEXT, time_created INTEGER, time_updated INTEGER);").unwrap();
+    con.execute(
+        "INSERT INTO job VALUES ('n1', 'j', ?1, NULL, 'shell', 'sleep 90', 'running', NULL, NULL, NULL, ?2, ?2)",
+        rusqlite::params![session, now_ms],
+    )
+    .unwrap();
+    drop(con);
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    sup.tick().await.unwrap();
+    assert!(sup.task(&p, &t).unwrap().1.parked_since().is_none());
+    let check = FleetCheck::new(sup.clone(), None);
+    let acts = check.check().await;
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Act::Wake { .. }), "{acts:?}");
+    assert_eq!(
+        sup.task(&p, &t).unwrap().1.mid_round_woken.as_deref(),
+        Some(g.id.as_str())
+    );
+    // Told once: a second check tells nothing more.
+    assert!(check.check().await.is_empty());
+    eventually("parked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    let parked = sup.task(&p, &t).unwrap().1.parked.clone().unwrap();
+    assert!(!parked.stopped_mid);
+    assert_eq!(parked.background_command.as_deref(), Some("sleep 90"));
+}
+
+/// The whole read-round chain through a real supervisor and a real
+/// fleet check: message read, turn ended without a report, one
+/// nudge, coordinator woken, parked with `stopped_mid`, and not
+/// started again by itself. The round stays open after the park.
+#[tokio::test]
+async fn a_read_round_worker_is_nudged_woken_and_parked_stopped_mid() {
+    use quark_core::worker::Transport;
+    use quark_core::{WorkerMessage, WorkerProtocol};
+    use quarkd::fleet_check::{Act, FleetCheck};
+    let env = Env::new();
+    let mut config = env.config();
+    config.stale_after = std::time::Duration::from_millis(800);
+    config.park_after = Some(std::time::Duration::from_secs(2));
+    config.background_limit = std::time::Duration::ZERO;
+    config.background_cache = std::time::Duration::ZERO;
+    let sup = Arc::new(
+        env.supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await
+            .with_conversations(Arc::new(Logged)),
+    );
+    let (p, t) = (ProjectId::from("p"), TaskId::from("t1"));
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    let signal = |sup: &Arc<quark_supervisor::Supervisor>, signal: &str| {
+        let sup = sup.clone();
+        let t = t.clone();
+        let g = g.clone();
+        let signal = signal.to_string();
+        async move {
+            sup.recorder()
+                .receive(quark_core::worker::WorkerEnvelope {
+                    task: t,
+                    generation: g.id,
+                    via: Transport::Hook,
+                    message: WorkerMessage::Signal { signal },
+                    file: None,
+                })
+                .await
+                .unwrap();
+        }
+    };
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    sup.steer(&p, &t, "fix the comment", None).await.unwrap();
+    eventually("the steer", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "fix the comment")
+    })
+    .await;
+    signal(&sup, "busy").await;
+    signal(&sup, "turn_end").await;
+    sup.tick().await.unwrap();
+    assert!(sup.task(&p, &t).unwrap().1.read_unanswered_round());
+    assert!(!sup.task(&p, &t).unwrap().1.stopped_mid());
+    let check = FleetCheck::new(sup.clone(), None);
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    let acts = check.check().await;
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Act::Nudge(_)), "{acts:?}");
+    // The nudge about this message is recorded: no second nudge.
+    signal(&sup, "busy").await;
+    signal(&sup, "turn_end").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    sup.tick().await.unwrap();
+    let acts = check.check().await;
+    assert_eq!(acts.len(), 1, "{acts:?}");
+    assert!(matches!(&acts[0], Act::Wake { .. }), "{acts:?}");
+    eventually("parked", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_eq!(
+        w.current.clone().unwrap().id,
+        g.id,
+        "not started again by itself"
+    );
+    assert!(w.parked.clone().unwrap().stopped_mid);
+    assert!(w.round_open(), "round still open after the told park");
+}
+
 /// A stopped-mid worker's round is still unfinished while it is
 /// parked, so the merge hold stays until the next `done` — tested
 /// through the native engine on real events, not the stub.
