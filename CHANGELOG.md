@@ -13,6 +13,7 @@ page lists every merged pull request.
 - Quark Cloud: administrators now see an alarm when a runtime can't be deleted.
 - Isolation tests now end their sandboxes even when a test fails or is interrupted, so no test sandbox is left running.
 - Quark Cloud: one Cluster that doesn't answer while it is being deleted no longer holds up the deletion of other Clusters and organisations.
+- Quark's servers and both of its edges now write request addresses to their logs without the part after the question mark.
 - System health now says when a worker host has less than 10 GiB of disk space left, before new workers stop starting there (5 GiB) and before builds and saves fail.
 - Quark Cloud now says publicly which sign-in parameters it supports, so apps can ask before they sign in.
 - The agents list for a Project now shows what started each agent and who is accountable for it, newest first. Agents started before this change are not in the list, and a later change of owner does not rewrite what was recorded.

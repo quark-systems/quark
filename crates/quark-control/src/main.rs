@@ -422,13 +422,26 @@ async fn main() -> anyhow::Result<()> {
         .context("storing the sign-in rule")?;
     quark_control::updates::spawn(app.clone());
     quark_control::deletions::spawn(app.clone());
-    let router = quark_control::router(app).layer(tower_http::trace::TraceLayer::new_for_http());
+    let router = quark_control::router(app)
+        .layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(request_span));
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     tracing::info!(listen = %args.listen, "quark-control serving");
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown())
         .await?;
     Ok(())
+}
+
+/// The span a request is traced under: method, version and the path
+/// without its query, as in [`quark_redact::trace_path`].
+fn request_span<B>(request: &axum::http::Request<B>) -> tracing::Span {
+    tracing::span!(
+        tracing::Level::DEBUG,
+        "request",
+        method = %request.method(),
+        version = ?request.version(),
+        path = %quark_redact::trace_path(request.uri().path()),
+    )
 }
 
 /// ECS stops a task with SIGTERM; a person with Ctrl-C.
@@ -438,5 +451,102 @@ async fn shutdown() {
     tokio::select! {
         _ = term.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt as _;
+    use tracing_subscriber::fmt::MakeWriter;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Buf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for Buf {
+        type Writer = Buf;
+        fn make_writer(&'a self) -> Buf {
+            self.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn request_trace_shows_path_without_query_or_invite_code() {
+        // Made-up values, this test's alone.
+        let buf = Buf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .finish();
+        let app = axum::Router::new()
+            .route("/v1/trace-check", axum::routing::get(|| async { "ok" }))
+            .route("/invite/{code}", axum::routing::get(|| async { "ok" }))
+            .layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(request_span));
+        let run = async {
+            let res = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/v1/trace-check?access_token=tracequery_made-up_12345")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), axum::http::StatusCode::OK);
+            let res = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("/invite/inv_made-up-code_12345?next=/home")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), axum::http::StatusCode::OK);
+            // The whole address in the request line, as a proxy may send it.
+            let res = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri("http://quark.example/invite/inv_made-up-absolute_12345?next=/home")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), axum::http::StatusCode::OK);
+        };
+        let _guard = subscriber.set_default();
+        run.await;
+        let logs =
+            String::from_utf8(buf.0.lock().unwrap_or_else(|e| e.into_inner()).clone()).unwrap();
+        assert!(
+            logs.contains("/v1/trace-check") && logs.contains("/invite/[redacted]"),
+            "shortened paths missing from trace: {logs}"
+        );
+        assert!(
+            !logs.contains("tracequery_made-up_12345")
+                && !logs.contains("inv_made-up-code_12345")
+                && !logs.contains("inv_made-up-absolute_12345")
+                && !logs.contains("quark.example"),
+            "query value or invitation code reached the trace: {logs}"
+        );
     }
 }

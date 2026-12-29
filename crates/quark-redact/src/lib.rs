@@ -210,6 +210,17 @@ fn replace<'a>(
     }
 }
 
+/// The request address for a trace span: the path without its query,
+/// and the part after `/invite/` as [`REDACTED`]. The query can carry a
+/// sign-in token or callback code, and an invitation's code is in its path.
+pub fn trace_path(uri: &str) -> Cow<'_, str> {
+    let path = uri.split('?').next().unwrap_or(uri);
+    match path.strip_prefix("/invite/") {
+        Some(_) => Cow::Owned(format!("/invite/{REDACTED}")),
+        None => Cow::Borrowed(path),
+    }
+}
+
 /// `text` with secrets replaced by [`REDACTED`]. For logs and reports: it
 /// takes the value of anything named like a secret.
 pub fn redact(text: &str) -> Cow<'_, str> {
@@ -508,6 +519,17 @@ mod tests {
         ] {
             assert_eq!(redact(&text), want);
         }
+    }
+
+    #[test]
+    fn trace_path_drops_query_and_invite_code() {
+        assert_eq!(trace_path("/v1/events?access_token=made-up"), "/v1/events");
+        assert_eq!(trace_path("/v1/events"), "/v1/events");
+        assert_eq!(
+            trace_path("/invite/inv_made-up-code?next=/home"),
+            "/invite/[redacted]"
+        );
+        assert_eq!(trace_path("/invite"), "/invite");
     }
 
     #[test]
