@@ -33,7 +33,16 @@ export function routePattern(hash: string): string {
 }
 
 const SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i;
-const URL_TOKEN = /[a-z][a-z0-9+.-]*:\/\/[^\s"'<>\])}]+|\/v1\/[^\s"'<>\])}]*|#\/[^\s"'<>\])}]+/g;
+const URL_TOKEN = /[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+|\/v1\/[^\s"'<>]*|#\/[^\s"'<>]+/gi;
+
+/** Hosts whose name (and port) may be sent: the person's own machine and the app's own. */
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "tauri.localhost"]);
+
+/** Whether a bare host (with or without a port) is one of the person's own. */
+function isLocalHost(host: string): boolean {
+  const bare = host.startsWith("[") ? (host.slice(1).split("]")[0] ?? "") : host.split(":")[0] ?? "";
+  return LOCAL_HOSTS.has(bare.toLowerCase());
+}
 
 /** A key that is itself an address (a heatmap key, for example) is cleaned; any other key is left. */
 const isAddressKey = (k: string) => SCHEME.test(k) || k.startsWith("#/") || k.startsWith("/v1/");
@@ -51,12 +60,40 @@ function addressPattern(token: string): string {
   return apiPattern(token);
 }
 
+/** A token as its pattern, keeping a closing bracket or punctuation at the very end
+ *  (a stack line's `)`, a sentence's `.`) back in the text around it. */
+function patternWithSuffix(token: string): string {
+  let core = token;
+  let suffix = "";
+  while (core.length > 1 && ")]}>'.,;:!?".includes(core[core.length - 1])) { suffix = core[core.length - 1] + suffix; core = core.slice(0, -1); }
+  return addressPattern(core) + suffix;
+}
+
 /** Clean one string: whole addresses become patterns, and addresses inside longer text (an
  *  exception's message or stack, a link address in click data) are cleaned in place. */
 function cleanString(s: string): string {
   const trimmed = s.trim();
-  if (SCHEME.test(trimmed) || trimmed.startsWith("#/") || trimmed.startsWith("/")) return addressPattern(trimmed);
-  return s.replace(URL_TOKEN, (m) => addressPattern(m));
+  if (SCHEME.test(trimmed) || trimmed.startsWith("#/") || trimmed.startsWith("/")) return patternWithSuffix(trimmed);
+  return s.replace(URL_TOKEN, (m) => patternWithSuffix(m));
+}
+
+/** A bare host field (`$host`, `$referring_domain`, and their `$initial_` and
+ *  `$session_entry_` forms): a host cannot be told from a word, so these are the one
+ *  place a check on property names is right. */
+function isHostProperty(k: string): boolean {
+  let base = k;
+  for (const prefix of ["$initial_", "$session_entry_"]) if (base.startsWith(prefix)) base = base.slice(prefix.length);
+  return base === "$host" || base === "host" || base === "$referring_domain" || base === "referring_domain";
+}
+
+/** A bare host: kept (with its port) only for the person's own, otherwise one fixed word. */
+function cleanHost(v: string): string {
+  if (v === "$direct") return v;
+  let host = v;
+  if (SCHEME.test(v)) { try { host = new URL(v).host; } catch { return "self-hosted"; } }
+  else host = v.split(/[/?#]/)[0] ?? "";
+  if (!host) return "self-hosted";
+  return isLocalHost(host) ? host : "self-hosted";
 }
 
 /** The one walk, for events and for stored values alike: every address string and every
@@ -69,7 +106,7 @@ function cleanWalk(v: any, dropTitle: boolean): any {
     for (const k of Object.keys(v)) {
       if (k === "$title" && dropTitle) { delete v[k]; continue; }
       const nk = isAddressKey(k) ? addressPattern(k) : k;
-      const nv = cleanWalk(v[k], dropTitle);
+      const nv = isHostProperty(k) && typeof v[k] === "string" ? cleanHost(v[k]) : cleanWalk(v[k], dropTitle);
       if (nk === k) { v[k] = nv; continue; }
       if (nk in v) {
         const ex = v[nk];
@@ -85,9 +122,34 @@ function cleanWalk(v: any, dropTitle: boolean): any {
  *  and heatmap data alike. This runs in `before_send` over the whole event, so a new
  *  address-bearing field is covered by default. (The flags request's initial person
  *  properties never reach before_send; those are replaced at init, below.) */
+/** At `usage`, an automatic error event keeps its type and stack but not its message:
+ *  messages name file paths and ids. `$exception_list[].value`, `$exception_message`,
+ *  `$exception_values` and the text in `$exception_steps` go; at `content` they stay. */
+function scrubExceptionText(v: any, inException: boolean): any {
+  if (Array.isArray(v)) return v.map((x) => scrubExceptionText(x, inException));
+  if (!v || typeof v !== "object") return v;
+  for (const k of Object.keys(v)) {
+    if (k === "$exception_message" || k === "$exception_values" || k === "$sentry_exception_message") { delete v[k]; continue; }
+    if (k === "$exception_steps") { stripText(v[k]); continue; }
+    const child = inException || k === "$exception_list" || k === "$sentry_exception";
+    if (child && k === "value") { delete v[k]; continue; }
+    scrubExceptionText(v[k], child);
+  }
+  return v;
+}
+
+/** Remove every string value in a value (exception steps are breadcrumbs: keep their
+ *  shape, timestamps and counts, not their text). */
+function stripText(v: any): void {
+  if (Array.isArray(v)) { for (let i = v.length - 1; i >= 0; i--) { if (typeof v[i] === "string") v.splice(i, 1); else stripText(v[i]); } return; }
+  if (!v || typeof v !== "object") return;
+  for (const k of Object.keys(v)) { if (typeof v[k] === "string") delete v[k]; else stripText(v[k]); }
+}
+
 export function sanitizeEvent<T extends object>(e: T & Record<string, any>, l: TelemetryLevel = level): T {
   if (!e) return e;
-  return cleanWalk(e, l !== "content") as T;
+  const cleaned = cleanWalk(e, l !== "content");
+  return (l !== "content" ? scrubExceptionText(cleaned, false) : cleaned) as T;
 }
 
 function config(l: TelemetryLevel) {
@@ -108,12 +170,14 @@ export function applyTelemetry(status: TelemetryStatus | null, who?: Who) {
 /** A Quark Cloud person, for the console: events are theirs, grouped under the org (ids only). */
 export interface Who { surface: string; user: string; org: string }
 
-/** A page address with its ids hidden: the path as an API pattern, the hash as a route pattern. */
+/** A page address with its ids hidden: the path as an API pattern, the hash as a route pattern.
+ *  The host (with its port) is kept only for the person's own machine and the app's own;
+ *  every other host becomes `self-hosted`. An address that does not parse is not sent at all. */
 export function urlPattern(u: string): string {
   let url: URL;
-  try { url = new URL(u); } catch { return u; }
+  try { url = new URL(u); } catch { return "self-hosted"; }
   const path = /^\/assets\/[^/]*\.(?:js|css)$/i.test(url.pathname) ? url.pathname : apiPattern(url.pathname);
-  return `${url.protocol}//${url.host}` + path + (url.hash ? routePattern(url.hash) : "");
+  return `${url.protocol}//${isLocalHost(url.host) ? url.host : "self-hosted"}` + path + (url.hash ? routePattern(url.hash) : "");
 }
 
 /** Whether telemetry can be sent at all: this build carries a key, or the Quark Cloud it runs on
@@ -216,9 +280,14 @@ export function track(event: string, properties?: Record<string, string | number
  */
 export function apiPattern(path: string): string {
   const bare = path.split(/[?#]/)[0];
-  return bare
-    .split("/")
-    .map((s, i) => (i === 0 || s === "" || /^(v\d+|[a-z][a-z.-]{0,23})$/.test(s) ? s : ":id"))
+  const parts = bare.split("/");
+  return parts
+    .map((s, i) => {
+      // A repository, memory or archived memory is always a name, even a short lowercase word.
+      const named = i > 0 && (parts[i - 1] === "repos" || parts[i - 1] === "memories"
+        || (parts[i - 2] === "memory" && parts[i - 1] === "archive"));
+      return i === 0 || s === "" || (!named && /^(v\d+|[a-z][a-z.-]{0,23})$/.test(s)) ? s : ":id";
+    })
     .join("/");
 }
 

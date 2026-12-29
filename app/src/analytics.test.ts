@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { sanitizeEvent } from "./analytics";
+import { apiPattern, sanitizeEvent, urlPattern } from "./analytics";
 
 const fake = "ZZSECRETVALUE123";
 describe("sanitizeEvent", () => {
@@ -71,11 +71,85 @@ describe("sanitizeEvent", () => {
   });
   it("keeps a built file's name, line and column in exception text", () => {
     const e = sanitizeEvent({ properties: { $error_stack_trace: "at go (https://example.test/assets/index-Bx12Ab9Z.js:10:2222)" } }, "content");
-    expect(JSON.stringify(e)).toContain("https://example.test/assets/index-Bx12Ab9Z.js:10:2222");
+    expect(JSON.stringify(e)).toContain("https://self-hosted/assets/index-Bx12Ab9Z.js:10:2222");
     const other = sanitizeEvent({ properties: { $error_stack_trace: "at go (https://example.test/v1/projects/prj_9?x=1:10:2)" } }, "content");
     expect(JSON.stringify(other)).not.toContain("prj_9");
   });
   it("leaves ordinary text alone", () => {
     expect(sanitizeEvent({ properties: { screen: "work", count: 3 } }, "usage").properties).toEqual({ screen: "work", count: 3 });
+  });
+  it("replaces every host but the person's own, port included, in addresses", () => {
+    expect(urlPattern("https://quark.example.test:8443/v1/projects/prj_9?x=1#/p/prj_9/work"))
+      .toBe("https://self-hosted/v1/projects/:id#/p/:project/work");
+    expect(urlPattern("http://127.0.0.1:1421/#/p/prj_9/work")).toBe("http://127.0.0.1:1421/#/p/:project/work");
+    expect(urlPattern("http://[::1]:1421/#/p/prj_9/work")).toBe("http://[::1]:1421/#/p/:project/work");
+    expect(urlPattern("http://tauri.localhost:1421/#/p/prj_9/work")).toBe("http://tauri.localhost:1421/#/p/:project/work");
+    expect(urlPattern("tauri://localhost/?connection=ZZ#/p/prj_9/work")).toBe("tauri://localhost/#/p/:project/work");
+  });
+  it("replaces bare host fields, keeping $direct and local hosts", () => {
+    for (const level of ["usage", "content"] as const) {
+      const e = sanitizeEvent({
+        properties: {
+          $host: "quark.example.test:8443", $referring_domain: "$direct",
+          $initial_host: "127.0.0.1:1421", $initial_referring_domain: "quark.example.test",
+          $session_entry_host: "tauri.localhost:1421", $session_entry_referring_domain: "quark.example.test",
+        },
+      }, level);
+      expect(e.properties.$host).toBe("self-hosted");
+      expect(e.properties.$referring_domain).toBe("$direct");
+      expect(e.properties.$initial_host).toBe("127.0.0.1:1421");
+      expect(e.properties.$initial_referring_domain).toBe("self-hosted");
+      expect(e.properties.$session_entry_host).toBe("tauri.localhost:1421");
+      expect(e.properties.$session_entry_referring_domain).toBe("self-hosted");
+    }
+  });
+  it("cleans an address inside text up to a space or quote, keeping the closing bracket", () => {
+    const e = sanitizeEvent({
+      properties: { note: "open https://h.example.test/a?x=(1)&connection=ZZ done" },
+    }, "content");
+    expect(e.properties.note).toBe("open https://self-hosted/a done");
+    expect(JSON.stringify(e)).not.toContain("connection=");
+    const stack = sanitizeEvent({
+      properties: { $error_stack_trace: "at go (https://h.example.test/assets/index-Bx12Ab9Z.js:10:2)" },
+    }, "content");
+    expect(stack.properties.$error_stack_trace).toBe("at go (https://self-hosted/assets/index-Bx12Ab9Z.js:10:2)");
+  });
+  it("returns a fixed word for an address that does not parse", () => {
+    expect(urlPattern("https://[bad/x?connection=ZZ")).toBe("self-hosted");
+    const e = sanitizeEvent({ properties: { $current_url: "https://[bad/x?connection=ZZ" } }, "content");
+    expect(e.properties.$current_url).toBe("self-hosted");
+  });
+  it("patterns an upper-case scheme's address", () => {
+    expect(urlPattern("HTTPS://EXAMPLE.TEST/v1/projects/prj_9?x=1")).toBe("https://self-hosted/v1/projects/:id");
+  });
+  it("replaces what follows /repos/, /memories/ and /memory/archive/, even a short word", () => {
+    expect(apiPattern("/v1/projects/prj_1/repos/web")).toBe("/v1/projects/:id/repos/:id");
+    expect(apiPattern("/v1/projects/prj_1/memories/notes")).toBe("/v1/projects/:id/memories/:id");
+    expect(apiPattern("/v1/projects/prj_1/memories/web")).toBe("/v1/projects/:id/memories/:id");
+    expect(apiPattern("/v1/memory/archive/2026-01")).toBe("/v1/memory/archive/:id");
+    expect(apiPattern("/v1/projects/prj_1/tasks/tsk_2/messages?x=1")).toBe("/v1/projects/:id/tasks/:id/messages");
+  });
+  it("drops an exception's message at usage but keeps type and stack", () => {
+    const event = {
+      properties: {
+        $exception_list: [{ type: "Error", value: "cannot open /Users/zzfake/notes.md and no task tsk_9 in project prj_9", stacktrace: { frames: [{ filename: "x.js", lineno: 3 }] } }],
+        $exception_message: "cannot open /Users/zzfake/notes.md",
+        $exception_values: ["cannot open /Users/zzfake/notes.md"],
+        $exception_steps: [{ timestamp: "2026-01-01T00:00:00Z", text: "cannot open /Users/zzfake/notes.md" }],
+        $exception_type: "Error",
+      },
+    };
+    const usage = sanitizeEvent(JSON.parse(JSON.stringify(event)), "usage");
+    const text = JSON.stringify(usage);
+    expect(text).not.toContain("/Users/zzfake");
+    expect(text).not.toContain("tsk_9");
+    expect(usage.properties.$exception_list[0].type).toBe("Error");
+    expect(usage.properties.$exception_list[0]).not.toHaveProperty("value");
+    expect(usage.properties).not.toHaveProperty("$exception_message");
+    expect(usage.properties).not.toHaveProperty("$exception_values");
+    expect(JSON.stringify(usage.properties.$exception_steps)).not.toContain("/Users/zzfake");
+    const content = sanitizeEvent(JSON.parse(JSON.stringify(event)), "content");
+    expect(content.properties.$exception_message).toContain("/Users/zzfake/notes.md");
+    expect(content.properties.$exception_list[0].value).toContain("tsk_9");
   });
 });

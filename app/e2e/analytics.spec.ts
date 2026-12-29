@@ -191,6 +191,44 @@ for (const level of ["usage", "content"] as const) {
     expect(fake.allText()).not.toContain("prj_ZZLEVEL42");
   });
 
+  test(`an error's message is dropped at ${level === "usage" ? "usage" : "content"} but its type and stack stay`, async ({ page }) => {
+    await enableTelemetry(page, fake, level);
+    await page.goto("/?daemon=http://127.0.0.1:7392#/p/quark");
+    await waitForEvent(fake, "$pageview");
+    await page.evaluate(() => {
+      // Uncaught: posthog-js captures it as an $exception event.
+      setTimeout(() => { throw new Error("cannot open /Users/zzfake/notes.md and no task tsk_ZZEXC42 in project prj_ZZEXC42"); }, 0);
+    });
+    await waitForEvent(fake, "$exception");
+    const text = fake.allText();
+    if (level === "usage") {
+      expect(text).not.toContain("/Users/zzfake");
+      expect(text).not.toContain("tsk_ZZEXC42");
+      expect(text).not.toContain("cannot open");
+    } else {
+      expect(text).toContain("/Users/zzfake/notes.md");
+      expect(text).toContain("tsk_ZZEXC42");
+    }
+    expect(text).toContain("$exception_list");
+    expect(text).toContain('"type":"Error"');
+  });
+
+  test(`app_action routes a short repo name to :id at ${level}`, async ({ page }) => {
+    await enableTelemetry(page, fake, level);
+    const created = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Repo action", repos: [{ url: "https://github.com/acme/web.git" }], agent_config: { harness: "claude-code" } }),
+    })).json());
+    await page.goto(`/?daemon=http://127.0.0.1:7392#/p/${created.id}/settings/repositories`);
+    const repos = page.getByTestId("project-repos");
+    await expect(repos).toBeVisible();
+    await waitForEvent(fake, "$pageview");
+    await repos.getByRole("button", { name: "Remove acme/web" }).click();
+    await waitForEvent(fake, "app_action");
+    expect(fake.text()).toMatch(/"route":"\/v1\/projects\/[^"]*\/repos\/:id"/);
+    expect(fake.text()).not.toContain("/repos/web");
+  });
+
   test(`a second visit and a level change keep the stored address clean at ${level}`, async ({ page }) => {
     await enableTelemetry(page, fake, level);
     await page.goto("/?daemon=http://127.0.0.1:7392&connection=ZZVISIT42#/p/prj_ZZVISIT42/work");
