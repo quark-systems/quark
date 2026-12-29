@@ -36,10 +36,32 @@ GitHub sign-in is OAuth 2.0, not OpenID Connect, so each identity provider is an
 
 `GET /.well-known/quark-cloud.json` says which sign-in parameters the start route takes — the start parameters and the code-challenge methods — as a fixed answer that needs no sign-in and says nothing about the installation. Fields may be added under `schema` 1 and readers ignore what they don't know; a change that breaks readers gets a new number. A missing answer tells a client nothing: it can come from an older Quark Cloud, but also from a proxy or an outage, so a client must not take it for an older Quark Cloud. `start_parameters` names only the two ways to say where to return, and a client sends exactly one of them; `code_challenge` (required), `state` and `device` are not in the list.
 
-1. The app opens `GET /v1/auth/github/start?redirect_uri=…&code_challenge=…&state=…&device=…` in the browser. `redirect_uri` must be a loopback address on any port (RFC 8252) or `quark://`; the challenge must be PKCE S256. The desktop app sends `redirect_port=<port>` instead, meaning `http://127.0.0.1:<port>/signed-in`, because AWS WAF's common rule set refuses (403) a query that holds a loopback URL.
+1. The desktop app asks Quark Cloud itself for the identity provider's page: it sends `GET /v1/auth/github/start` with `redirect_port` (meaning `http://127.0.0.1:<port>/signed-in`, because AWS WAF's common rule set refuses (403) a query that holds a loopback URL), a PKCE S256 `code_challenge`, `state` and `device`, and opens the page the answer points to in the browser. `redirect_uri` must be a loopback address on any port (RFC 8252) or `quark://`. How the app decides on `redirect_port` first, and when it uses the old `redirect_uri` form instead, is in [How the desktop app starts a sign-in](#how-the-desktop-app-starts-a-sign-in) below.
+
 2. GitHub calls back to `/v1/auth/github/callback`. The control plane finds or makes the user and redirects to the app's `redirect_uri` with a one-time code that lasts two minutes.
 3. The app trades it with its PKCE verifier at `POST /v1/auth/token` for a refresh token and a 15-minute session token.
 4. `POST /v1/auth/refresh` rotates the refresh token on every use. A device can lose the answer with its new token, so for a day the last spent token still works while its replacement is unused, and the lost replacement stops working. Any other spent token revokes every token of that sign-in, so a stolen copy signs both holders out. `POST /v1/auth/logout` revokes too. Refresh tokens last 30 days unused.
+
+### How the desktop app starts a sign-in
+
+Before each browser sign-in the desktop app asks Quark Cloud what sign-in it takes: `GET /.well-known/quark-cloud.json`, at most 3 seconds per try, at most two tries (one more only when no connection could be made), no redirects followed, at most 16 KB read. The answer is fixed content — the start parameters and code-challenge methods the start route takes — with `Cache-Control: no-store`. Unknown extra fields are ignored; a change that breaks readers gets a new `schema` number.
+
+| Discovery answer | Start request | Old way |
+|---|---|---|
+| 200, valid, `redirect_port` and `S256` listed, `schema` 1 | `redirect_port`, once | never |
+| An integer `schema` above 1 (whatever else the answer holds), or a schema-1 answer without `redirect_port` or `S256` | none; "This Quark Cloud needs a newer version of Quark. Update the app and try again." | never |
+| "Not here": 404, a redirect, or a 200 with a web page (`text/html`) | `redirect_port`, once | only on the exact old refusal |
+| Anything else: 403, 429, 5xx, a timeout, no connection, broken or non-discovery JSON, a 200 with another content type | `redirect_port`, once | never; if the start gives the exact old refusal, "Couldn't check what this Quark Cloud supports. Try again in a moment." |
+
+The exact old refusal is status 400 whose whole body (at most 1 KB) is exactly:
+
+```
+Failed to deserialize query string: missing field `redirect_uri`
+```
+
+Only a Quark Cloud from before #650 gives it. A similar text, a longer body, or the text inside JSON does not match. The old way is one start request with `redirect_uri=http://127.1:<port>/signed-in` (the short spelling, because the WAF refuses the long one), with the same challenge and `state`. It is needed only for 0.5.0-beta.1, 0.5.0-beta.2 and builds up to fde1f85, and is removed once the oldest supported Quark Cloud is 0.5.0-beta.3 or later.
+
+The sign-in page's address is opened only if it is https, or http on this computer (`localhost`, `*.localhost`, or a loopback address) when Quark Cloud itself runs on this computer. All Quark Cloud requests use a client that does not follow redirects, so a redirect at token exchange, refresh, device token requests or sign-out is an error: a 301, 302, 307 or 308 there says "This Quark Cloud's address has moved", without the new address (other 3xx codes stay plain status lines). Text from a server is shown only from Quark's own JSON error (`error.message`), cleaned — each line break and tab becomes one space, control and invisible/format characters are removed (U+200C and U+200D stay), then trimmed and cut at 300 characters — and a message that cleans to nothing counts as no reason. A 403 without such a message on a sign-in request says "Quark Cloud's firewall refused the sign-in", on other requests "Quark Cloud's firewall refused the request". A success answer that can't be read shows the fixed text "Quark Cloud gave an answer Quark can't read", never the parse error, which can hold text from the server.
 
 Tokens, codes and invitations are random 256-bit values, shown once and stored only as hashes.
 

@@ -32,6 +32,9 @@ page lists every merged pull request.
 
 ### Changed
 
+- Desktop sign-in asks Quark Cloud what it supports first, and a refused sign-in shows its reason after one try. Older Quark Clouds still work.
+- Sign-in requests do not follow redirects.
+- The sign-in page must be a web address.
 - Click events sent to PostHog now carry only a short list of harmless element attributes; element ids, addresses, test labels and other attribute values are not sent.
 - The Quark Cloud console now shows a runtime that is being deleted as "Deleting", with the time of the last try once one has failed.
 - At `content`, clicks in the Quark Cloud console and on links, buttons, dropdowns and dialogs that name a person now send no element text.
