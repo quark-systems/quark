@@ -75,22 +75,22 @@ function cleanValue(v: unknown): unknown {
   return v;
 }
 
-/** Every address in an event, at any depth, becomes its pattern: properties, person
- *  properties ($initial_current_url and friends), $set/$set_once and heatmap data alike.
- *  This runs in `before_send` over the whole event, so a new address-bearing field is
- *  covered by default. */
-export function sanitizeEvent<T extends Record<string, unknown>>(e: T, l: TelemetryLevel = level): T {
+/** Every address in an event, at any depth, becomes its pattern: properties, $set/$set_once
+ *  and heatmap data alike. This runs in `before_send` over the whole event, so a new
+ *  address-bearing field is covered by default. (The flags request's initial person
+ *  properties never reach before_send; those are replaced at init, below.) */
+export function sanitizeEvent<T extends object>(e: T & Record<string, any>, l: TelemetryLevel = level): T {
   if (!e) return e;
-  const walk = (obj: Record<string, unknown>) => {
+  const walk = (obj: Record<string, any>) => {
     for (const k of Object.keys(obj)) {
       if (k === "$title" && l !== "content") { delete obj[k]; continue; }
       const cleanedKey = cleanKey(k, obj[k]);
       const cleaned = cleanValue(obj[k]);
       if (cleanedKey !== k) { delete obj[k]; obj[cleanedKey] = cleaned; } else obj[k] = cleaned;
-      if (cleaned && typeof cleaned === "object" && !Array.isArray(cleaned)) walk(cleaned as Record<string, unknown>);
+      if (cleaned && typeof cleaned === "object" && !Array.isArray(cleaned)) walk(cleaned as Record<string, any>);
     }
   };
-  walk(e as Record<string, unknown>);
+  walk(e as Record<string, any>);
   return e;
 }
 
@@ -125,6 +125,34 @@ export function canSend(status: TelemetryStatus | null): boolean {
   return !!(KEY || status?.key);
 }
 
+/** Clean every address in posthog-js's stored values (first address, session props…),
+ *  at any depth, before it starts and again after its first capture. One walk over the
+ *  stored JSON: any string that is an address becomes its pattern, no field names. */
+function cleanStoredAddresses() {
+  try {
+    const clean = (v: any): any => {
+      if (typeof v === "string") return /^https?:\/\//i.test(v) || v.startsWith("#/") || v.startsWith("/v1/") ? urlPattern(v) : v;
+      if (Array.isArray(v)) return v.map(clean);
+      if (v && typeof v === "object") for (const k of Object.keys(v)) v[k] = clean(v[k]);
+      return v;
+    };
+    for (const store of [localStorage, sessionStorage]) {
+      for (let i = 0; i < store.length; i++) {
+        const key = store.key(i);
+        if (!key?.startsWith("ph_")) continue;
+        const raw = store.getItem(key);
+        if (!raw) continue;
+        try {
+          const before = raw;
+          const parsed = clean(JSON.parse(raw));
+          const after = JSON.stringify(parsed);
+          if (after !== before) store.setItem(key, after);
+        } catch { /* not JSON: leave it */ }
+      }
+    }
+  } catch { /* storage unavailable: init still replaces the first address below */ }
+}
+
 async function apply(status: TelemetryStatus | null, who?: Who) {
   const key = KEY || status?.key || undefined;
   const next: TelemetryLevel = key && status ? status.effective : "off";
@@ -138,6 +166,9 @@ async function apply(status: TelemetryStatus | null, who?: Who) {
     if (started && posthog) posthog.opt_out_capturing();
     return;
   }
+  // An older version may have stored an address uncleaned. Clean it before the
+  // library starts, so even its first flags request cannot carry it.
+  cleanStoredAddresses();
   if (!posthog) posthog = (await import("posthog-js/no-external")).default as unknown as PostHog;
   if (!started) {
     started = true;
@@ -157,12 +188,20 @@ async function apply(status: TelemetryStatus | null, who?: Who) {
       enable_heatmaps: true,
       disable_surveys: false,
       disable_session_recording: true,
-      // Headless browsers (tests) would otherwise be filtered out entirely.
-      opt_out_useragent_filter: true,
+      mask_personal_data_properties: true,
+      disable_capture_url_hashes: true,
       before_send: (e) => sanitizeEvent(e),
     });
+    // The flags request is built from the initial person properties posthog-js stores at
+    // init, and it never passes through before_send. Replace that stored address with its
+    // pattern at once, so the flags request carries no ids or query values either.
+    posthog.register({ $initial_person_info: { r: document.referrer ? urlPattern(document.referrer) : "$direct", u: urlPattern(location.href) } });
     posthog.register({ surface: who?.surface ?? "app", telemetry_level: next });
     if (who) { posthog.group("org", who.org); posthog.capture("$pageview"); } else screen(location.hash);
+    // The first capture writes session properties from the current address; clean those too.
+    // (Its save is debounced, so clean again once it has landed.)
+    cleanStoredAddresses();
+    setTimeout(cleanStoredAddresses, 1000);
     return;
   }
   posthog.opt_in_capturing();

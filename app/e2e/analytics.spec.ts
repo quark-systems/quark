@@ -6,6 +6,8 @@ const ADDRESS = "https://quark.example.test/pair/ZZADDRESS42";
 const SECRET = "ZZHOOKSECRET42";
 const HOOK_PATH = "/v1/hooks/issues/ZZHOOKPATH42";
 
+test.use({ userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36" });
+
 let fake: FakePostHog;
 test.beforeEach(async () => { fake = await startFakePostHog(); });
 test.afterEach(async () => { await fake.close(); });
@@ -13,18 +15,18 @@ test.afterEach(async () => { await fake.close(); });
 async function openConnections(page: import("@playwright/test").Page, level: "usage" | "content") {
   await enableTelemetry(page, fake, level);
   // The mock daemon has no pairing: say it does, and answer its pairing calls with invented values.
-  await page.route("**/v1/health", async (route) => {
-    const r = await route.fetch();
-    const j = await r.json().catch(() => ({}));
-    return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ...j, capabilities: { pairing: true } }) });
+  const HERE = "http://127.0.0.1:7392";
+  await page.route(`${HERE}/v1/health`, async (route) => {
+    const res = await route.fetch();
+    return route.fulfill({ response: res, json: { ...await res.json(), capabilities: { pairing: true } } });
   });
-  await page.route("**/v1/paired-devices", (route) => route.fulfill({ status: 200, contentType: "application/json", body: "[]" }));
-  await page.route("**/v1/paired-devices/codes", (route) => route.fulfill({
+  await page.route(`${HERE}/v1/paired-devices`, (route) => route.fulfill({ status: 200, contentType: "application/json", body: "[]" }));
+  await page.route(`${HERE}/v1/paired-devices/codes`, (route) => route.fulfill({
     status: 200, contentType: "application/json",
     body: JSON.stringify({ code: CODE, address: ADDRESS, expires_at: new Date(Date.now() + 600_000).toISOString(),
       qr: { size: 21, path: `M0 0h${CODE.length}v${CODE.length}h-21z` } }),
   }));
-  await page.goto("/?daemon=http://127.0.0.1:7392#/connections/local");
+  await page.goto(`/?daemon=${HERE}#/connections/${encodeURIComponent(`daemon:${HERE}`)}`);
   await expect(page.getByTestId("signed-in-devices")).toBeVisible();
   await expectEvents(fake, page);
 }
@@ -40,10 +42,10 @@ for (const level of ["usage", "content"] as const) {
     await dialog.getByTestId("device-code-value").click();
     await dialog.getByTestId("device-qr").click();
     await dialog.getByRole("button", { name: "Copy address" }).click().catch(() => {});
-    await dialog.locator("[role=dialog]").first().click({ position: { x: 8, y: 8 } }).catch(() => {});
-    await page.keyboard.press("Escape");
+    await dialog.getByText("Sign in a device", { exact: true }).click();
+    await dialog.getByRole("button", { name: "Done" }).click();
     await page.waitForTimeout(600);
-    const text = fake.text();
+    const text = fake.allText();
     expect(text.length).toBeGreaterThan(0);
     expect(text).not.toContain(CODE);
     expect(text).not.toContain(ADDRESS);
@@ -71,7 +73,7 @@ for (const level of ["usage", "content"] as const) {
     await page.getByTestId("issue-tracking-webhook-path").click();
     await page.waitForTimeout(600);
     expect(fake.requests.length).toBeGreaterThan(0);
-    const text = fake.text();
+    const text = fake.allText();
     expect(text).not.toContain(SECRET);
     expect(text).not.toContain("ZZHOOKPATH42");
     expect(text).not.toContain("$snapshot");
@@ -82,10 +84,70 @@ for (const level of ["usage", "content"] as const) {
     await page.goto("/?daemon=http://127.0.0.1:7392&connection=ZZCONNECTION42#/p/prj_ZZPROJECT42/work");
     await expectEvents(fake, page);
     await page.waitForTimeout(500);
-    const text = fake.text();
+    const text = fake.allText();
     expect(text).not.toContain("ZZCONNECTION42");
     expect(text).not.toContain("prj_ZZPROJECT42");
     expect(text).not.toContain("connection=");
     expect(text).not.toContain("$snapshot");
+  });
+
+  test(`the very first request is clean on a fresh profile at ${level}`, async ({ page }) => {
+    await enableTelemetry(page, fake, level);
+    await page.goto("/?daemon=http://127.0.0.1:7392&connection=ZZFIRST42#/p/prj_ZZFIRST42/work");
+    await expectEvents(fake, page);
+    expect(fake.requests.length).toBeGreaterThan(0);
+    const first = `${fake.requests[0].path}\n${fake.requests[0].raw}\n${fake.requests[0].body}`;
+    expect(first).not.toContain("ZZFIRST42");
+    expect(first).not.toContain("connection=");
+    expect(fake.allText()).not.toContain("ZZFIRST42");
+    await expect.poll(() => page.evaluate(() => Object.values(localStorage).join("\n"))).not.toContain("ZZFIRST42");
+  });
+
+  test(`a referrer with an id and a query is clean at ${level}`, async ({ page }) => {
+    await enableTelemetry(page, fake, level);
+    await page.goto(`${fake.url}/referrer?connection=ZZREF42#/p/prj_ZZREF42/work`);
+    await page.goto("/?daemon=http://127.0.0.1:7392#/p/quark");
+    await expectEvents(fake, page);
+    await page.waitForTimeout(500);
+    expect(fake.allText()).not.toContain("ZZREF42");
+    await expect.poll(() => page.evaluate(() => Object.values(localStorage).join("\n"))).not.toContain("ZZREF42");
+  });
+
+  test(`a stored first address from an older version is cleaned before init at ${level}`, async ({ page }) => {
+    await page.addInitScript(() => {
+      localStorage.setItem("ph_phc_test_key_posthog", JSON.stringify({
+        $initial_person_info: { r: "https://example.test/v1/projects/prj_ZZOLD42?connection=ZZOLD42", u: "http://127.0.0.1:1421/?daemon=http://127.0.0.1:7392&connection=ZZOLD42#/p/prj_ZZOLD42/work" },
+        distinct_id: "install-test-1",
+      }));
+    });
+    await enableTelemetry(page, fake, level);
+    await page.goto("/?daemon=http://127.0.0.1:7392#/p/quark");
+    await expectEvents(fake, page);
+    expect(fake.requests.length).toBeGreaterThan(0);
+    const first = `${fake.requests[0].path}\n${fake.requests[0].raw}\n${fake.requests[0].body}`;
+    expect(first).not.toContain("ZZOLD42");
+    expect(fake.allText()).not.toContain("ZZOLD42");
+    await expect.poll(() => page.evaluate(() => Object.values(localStorage).join("\n"))).not.toContain("ZZOLD42");
+  });
+
+  test(`a second visit and a level change keep the stored address clean at ${level}`, async ({ page }) => {
+    await enableTelemetry(page, fake, level);
+    await page.goto("/?daemon=http://127.0.0.1:7392&connection=ZZVISIT42#/p/prj_ZZVISIT42/work");
+    await expectEvents(fake, page);
+    // Second visit, same storage.
+    await page.reload();
+    await page.waitForTimeout(500);
+    expect(fake.allText()).not.toContain("ZZVISIT42");
+    // Change the level and back, same storage.
+    const other = level === "usage" ? "content" : "usage";
+    await enableTelemetry(page, fake, other);
+    await page.reload();
+    await page.waitForTimeout(500);
+    await enableTelemetry(page, fake, level);
+    await page.reload();
+    await page.waitForTimeout(500);
+    expect(fake.requests.length).toBeGreaterThan(0);
+    expect(fake.allText()).not.toContain("ZZVISIT42");
+    await expect.poll(() => page.evaluate(() => Object.values(localStorage).join("\n"))).not.toContain("ZZVISIT42");
   });
 }
