@@ -29,7 +29,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use quark_systems::{Account, AuthState, HostHealthStatus, HostView, QuotaState, Task, TaskState};
+use quark_systems::{
+    Account, AuthState, HostHealthStatus, HostRuntime, HostView, QuotaState, Task, TaskState,
+};
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use time::format_description::well_known::Rfc3339;
@@ -272,6 +274,11 @@ fn fold_checks(mut checks: Vec<HealthCheck>, checked_at: &str) -> SystemHealth {
     }
 }
 
+/// Free disk under which a worker host is said to fill up: twice where it
+/// gets no new workers (`quark_dispatch::Limits::min_disk_free_bytes`), so
+/// there is time to make room.
+const HOST_DISK_LOW: u64 = 10 << 30;
+
 /// How the host doctor's reason reads (`worker_hosts::repair`).
 fn gave_up(reason: &str) -> bool {
     reason.starts_with("Quark could not repair")
@@ -386,6 +393,50 @@ fn hosts(i: &Inputs, out: &mut Vec<HealthCheck>) {
             detail: Some(detail(&degraded)),
             since: earliest(&degraded),
             projects: pinned(&degraded),
+            action: Some(HealthAction {
+                label: "Open Hosts".into(),
+                target: "hosts".into(),
+            }),
+        });
+    }
+    // This machine's own disk is Setup's to check.
+    let free = |h: &HostView| h.latest.as_ref().map(|r| r.disk_free_bytes);
+    let filling: Vec<&HostView> = i
+        .hosts
+        .iter()
+        .filter(|h| h.runtime != HostRuntime::Local && usable(h))
+        .filter(|h| free(h).is_some_and(|f| f < HOST_DISK_LOW))
+        .collect();
+    if !filling.is_empty() {
+        out.push(HealthCheck {
+            id: "worker_hosts.disk".into(),
+            area: "worker_hosts".into(),
+            state: HealthState::Watching,
+            blocks_work: false,
+            title: format!(
+                "{} running out of disk space.",
+                if filling.len() == 1 {
+                    "A worker host is".to_string()
+                } else {
+                    format!("{} worker hosts are", filling.len())
+                }
+            ),
+            summary: "Builds and saves fail there once it is full, and no new workers start \
+                      there shortly before. Clear finished tasks, or have their workers delete \
+                      build output they no longer need."
+                .into(),
+            detail: Some(
+                filling
+                    .iter()
+                    .map(|h| {
+                        let gib = free(h).unwrap_or(0) as f64 / (1u64 << 30) as f64;
+                        format!("{}: {gib:.1} GiB free", h.name)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ),
+            since: None,
+            projects: pinned(&filling),
             action: Some(HealthAction {
                 label: "Open Hosts".into(),
                 target: "hosts".into(),
@@ -1040,6 +1091,43 @@ mod tests {
         assert_eq!(c.id, "worker_hosts.lost");
         assert_eq!(c.state, HealthState::NeedsYou);
         assert!(c.summary.contains("Quark Cluster"));
+    }
+
+    #[test]
+    fn a_host_whose_disk_fills_up_is_said_before_it_is_full() {
+        let on = |free_gib: u64, status, runtime| {
+            let mut h = host("w1", status, None);
+            h.runtime = runtime;
+            h.latest = Some(quark_systems::HostReading {
+                at: "2026-12-18T15:02:00Z".into(),
+                cpu: 0.0,
+                memory_used_bytes: 0,
+                memory_total_bytes: 0,
+                memory_pressure: 0.0,
+                disk_free_bytes: free_gib << 30,
+                quark_disk: Default::default(),
+            });
+            fold(Inputs {
+                now: Some(now()),
+                hosts: vec![h],
+                ..Default::default()
+            })
+        };
+        let h = on(9, HostHealthStatus::Healthy, HostRuntime::Ssh);
+        assert_eq!(h.level, HealthLevel::Degraded);
+        let c = &h.checks[0];
+        assert_eq!(c.id, "worker_hosts.disk");
+        assert!(!c.blocks_work);
+        assert_eq!(c.detail.as_deref(), Some("w1: 9.0 GiB free"));
+        // Its disk is as full when it wakes.
+        let asleep = on(9, HostHealthStatus::Asleep, HostRuntime::Ssh);
+        assert_eq!(asleep.checks.len(), 1);
+        for fine in [
+            on(10, HostHealthStatus::Healthy, HostRuntime::Ssh),
+            on(9, HostHealthStatus::Healthy, HostRuntime::Local),
+        ] {
+            assert_eq!(fine.level, HealthLevel::Ok);
+        }
     }
 
     #[test]
