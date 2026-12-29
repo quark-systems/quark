@@ -126,6 +126,13 @@ func (c *clusters) setMemory(w http.ResponseWriter, r *http.Request, dp string) 
 		return
 	}
 	ref := clusterRef(dp)
+	if marked, err := c.marked(r.Context(), dp); err != nil {
+		clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
+		return
+	} else if marked {
+		clusterError(w, http.StatusConflict, "deleting", errClusterDeleting.Error())
+		return
+	}
 	state, err := c.g.waker.ActorState(r.Context(), ref)
 	if err != nil {
 		clusterError(w, http.StatusNotFound, "not_found", "no such Cluster")
@@ -137,7 +144,7 @@ func (c *clusters) setMemory(w http.ResponseWriter, r *http.Request, dp string) 
 		return
 	}
 	if !c.beginUpgrade(dp) {
-		clusterError(w, http.StatusConflict, "busy", "it is being upgraded; try again in a few minutes")
+		clusterError(w, http.StatusConflict, "busy", "it is being upgraded, its memory is being changed, or it is being deleted; try again in a few minutes")
 		return
 	}
 	asleep := state == ateapi.ActorState_ACTOR_STATE_SUSPENDED || state == ateapi.ActorState_ACTOR_STATE_SUSPENDING
@@ -174,7 +181,15 @@ func (c *clusters) setMemory(w http.ResponseWriter, r *http.Request, dp string) 
 func (c *clusters) startMoved(ctx context.Context, dp string, ref actorRef, moveErr error) error {
 	err := moveErr
 	if err == nil {
-		err = c.g.waker.Resume(ctx, ref)
+		if marked, gerr := c.marked(ctx, dp); gerr != nil {
+			// A failed read is not a failed resume: fall through as one, so
+			// WakeSoon below keeps the idle controller trying.
+			err = gerr
+		} else if marked {
+			return errClusterDeleting
+		} else {
+			err = c.g.waker.Resume(ctx, ref)
+		}
 	}
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
@@ -236,6 +251,6 @@ func (d *ddbCoreMemory) update(ctx context.Context, dp, expr string, vals map[st
 		vals = nil // DynamoDB refuses an empty map
 	}
 	_, err := d.ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &d.table, Key: key("CLUSTER#" + dp),
-		ConditionExpression: aws.String("attribute_exists(pk)"), UpdateExpression: &expr, ExpressionAttributeValues: vals})
+		ConditionExpression: aws.String("attribute_exists(pk) AND attribute_not_exists(deleting_at)"), UpdateExpression: &expr, ExpressionAttributeValues: vals})
 	return err
 }

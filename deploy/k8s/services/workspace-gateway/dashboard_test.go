@@ -198,6 +198,8 @@ type fakeUpgrader struct {
 	// failOn names an actor whose upgrade fails; ctxErrs is each call's context error.
 	failOn  string
 	ctxErrs []error
+	// onCall, when set, runs after a call is recorded (e.g. to mark the Cluster).
+	onCall func(ref actorRef)
 }
 
 func (f *fakeUpgrader) Upgrade(ctx context.Context, ref actorRef, persona string, _ egressOptions, step func(string)) error {
@@ -205,7 +207,11 @@ func (f *fakeUpgrader) Upgrade(ctx context.Context, ref actorRef, persona string
 	f.mu.Lock()
 	f.calls = append(f.calls, ref.atespace+"/"+ref.name+" "+persona)
 	f.ctxErrs = append(f.ctxErrs, ctx.Err())
+	hook := f.onCall
 	f.mu.Unlock()
+	if hook != nil {
+		hook(ref)
+	}
 	defer func() { f.done <- struct{}{} }()
 	if ref.name == f.failOn {
 		return errors.New("actor is SUSPENDING")

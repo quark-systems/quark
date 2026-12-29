@@ -129,6 +129,9 @@ type projectSecretStore interface {
 	// Policy is the org's custom secrets policy for dp; defaultSecretPolicy when none was set.
 	Policy(ctx context.Context, dp string) (secretPolicy, error)
 	SetPolicy(ctx context.Context, dp string, p secretPolicy) error
+	// ForgetCluster removes every project's secrets of dp, and nothing else.
+	// Any error stops it; a second call finishes what is left.
+	ForgetCluster(ctx context.Context, dp string) error
 }
 
 // secretPolicy is an org's rule for custom secrets, as Quark Cloud's console sets it. Hosts nil allows any host; a
@@ -188,13 +191,29 @@ func (p secretPolicy) apply(secrets []projectSecretMeta) []projectSecretMeta {
 
 var errNoSecretValue = errors.New("a new secret needs its value")
 
+// errNoClusterEntry: the Cluster's own CLUSTER# entry is gone, so it is being deleted or never was made.
+var errNoClusterEntry = errors.New("no such Cluster")
+
+// projectSecretDDB is orgAgentDDB plus a Scan and a transaction, for ForgetCluster and SaveSecret: the users
+// table's only key is pk, so there is no index or Query to find a dp's PSECRETS# items by prefix.
+type projectSecretDDB interface {
+	orgAgentDDB
+	Scan(context.Context, *dynamodb.ScanInput, ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error)
+	TransactWriteItems(context.Context, *dynamodb.TransactWriteItemsInput, ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error)
+}
+
 // awsProjectSecrets keeps PSECRETS#<dp>#<project> {ct_<id>: ciphertext, meta_<id>: JSON} and CLUSTER#<dp>
 // {machine_<name>: project} in the users table.
 type awsProjectSecrets struct {
-	ddb          orgAgentDDB
+	ddb          projectSecretDDB
 	kms          clusterKMS
 	table, keyID string
 }
+
+const (
+	saveSecretRetries    = 3
+	saveSecretRetryPause = 50 * time.Millisecond
+)
 
 func projectSecretsPK(dp, project string) string { return "PSECRETS#" + dp + "#" + project }
 
@@ -209,28 +228,168 @@ func (a *awsProjectSecrets) SaveSecret(ctx context.Context, dp, project string, 
 	if err != nil {
 		return err
 	}
-	names := map[string]string{"#m": "meta_" + meta.ID, "#c": "ct_" + meta.ID}
-	vals := map[string]types.AttributeValue{":m": &types.AttributeValueMemberS{Value: string(m)}}
-	in := &dynamodb.UpdateItemInput{TableName: &a.table, Key: pkValue(projectSecretsPK(dp, project)),
-		ExpressionAttributeNames: names, ExpressionAttributeValues: vals}
+	// Encrypt before the transaction, as before: sealing is not part of it.
+	var ct []byte
 	if value != nil {
 		out, err := a.kms.Encrypt(ctx, &kms.EncryptInput{KeyId: &a.keyID, Plaintext: []byte(*value),
 			EncryptionContext: projectSecretContext(dp, project, meta.ID)})
 		if err != nil {
 			return err
 		}
-		vals[":c"] = &types.AttributeValueMemberB{Value: out.CiphertextBlob}
-		in.UpdateExpression = aws.String("SET #m = :m, #c = :c")
+		ct = out.CiphertextBlob
+	}
+	names := map[string]string{"#m": "meta_" + meta.ID, "#c": "ct_" + meta.ID}
+	vals := map[string]types.AttributeValue{":m": &types.AttributeValueMemberS{Value: string(m)}}
+	update := types.TransactWriteItem{
+		Update: &types.Update{
+			TableName: aws.String(a.table), Key: pkValue(projectSecretsPK(dp, project)),
+			ExpressionAttributeNames: names, ExpressionAttributeValues: vals,
+		},
+	}
+	if value != nil {
+		vals[":c"] = &types.AttributeValueMemberB{Value: ct}
+		update.Update.UpdateExpression = aws.String("SET #m = :m, #c = :c")
 	} else {
-		in.UpdateExpression = aws.String("SET #m = :m")
-		in.ConditionExpression = aws.String("attribute_exists(#c)")
+		update.Update.UpdateExpression = aws.String("SET #m = :m")
+		update.Update.ConditionExpression = aws.String("attribute_exists(#c)")
 	}
-	_, err = a.ddb.UpdateItem(ctx, in)
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return errNoSecretValue
+	// One transaction: the Cluster's entry must be live and unmarked, and the
+	// secret's own condition, together. A save is then either finished before
+	// the mark, and the deletion's Scan finds it, or refused.
+	in := &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
+		{ConditionCheck: &types.ConditionCheck{
+			TableName:           aws.String(a.table),
+			Key:                 pkValue("CLUSTER#" + dp),
+			ConditionExpression: aws.String("attribute_exists(key_ct) AND attribute_not_exists(deleting_at)"),
+		}},
+		update,
+	}}
+	// A conflict (another write touched the entry: an idle time, a pin) cancels
+	// the whole transaction though nothing was wrong: try again a few times.
+	// A mark arriving between tries is refused by the condition, as it must be.
+	for try := 0; ; try++ {
+		_, err = a.ddb.TransactWriteItems(ctx, in)
+		var tc *types.TransactionCanceledException
+		if !errors.As(err, &tc) {
+			return err
+		}
+		failed := func(i int) bool {
+			return i < len(tc.CancellationReasons) && aws.ToString(tc.CancellationReasons[i].Code) == "ConditionalCheckFailed"
+		}
+		conflict := slices.ContainsFunc(tc.CancellationReasons, func(r types.CancellationReason) bool {
+			return aws.ToString(r.Code) == "TransactionConflict"
+		})
+		switch {
+		case failed(0):
+			return errNoClusterEntry
+		case failed(1):
+			return errNoSecretValue
+		case conflict && try < saveSecretRetries:
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(saveSecretRetryPause):
+			}
+		default:
+			// Any other cancellation (including a conflict out of retries)
+			// goes back as it came, reason and all.
+			return err
+		}
 	}
-	return err
+}
+
+// ForgetCluster removes every PSECRETS#<dp>#<project> item, and nothing else. The users table has only the pk key,
+// so a Scan with a begins_with filter on pk is the only way to find them; only pk is read, never the sealed values.
+// Keys are gathered first, then deleted one by one: any error stops it and a second call finishes the rest.
+func (a *awsProjectSecrets) ForgetCluster(ctx context.Context, dp string) error {
+	if !dataPlaneID.MatchString(dp) {
+		return errors.New("not a data plane id")
+	}
+	prefix := "PSECRETS#" + dp + "#"
+	var keys []string
+	var start map[string]types.AttributeValue
+	for {
+		in := &dynamodb.ScanInput{TableName: &a.table, ConsistentRead: aws.Bool(true),
+			ProjectionExpression: aws.String("pk"),
+			FilterExpression:     aws.String("begins_with(pk, :p)"),
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":p": &types.AttributeValueMemberS{Value: prefix},
+			}}
+		if start != nil {
+			in.ExclusiveStartKey = start
+		}
+		out, err := a.ddb.Scan(ctx, in)
+		if err != nil {
+			return err
+		}
+		for _, it := range out.Items {
+			v, ok := it["pk"].(*types.AttributeValueMemberS)
+			if !ok || !strings.HasPrefix(v.Value, prefix) {
+				continue
+			}
+			keys = append(keys, v.Value)
+		}
+		if len(out.LastEvaluatedKey) == 0 {
+			break
+		}
+		start = out.LastEvaluatedKey
+	}
+	for _, k := range keys {
+		if _, err := a.ddb.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &a.table, Key: pkValue(k)}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CountOrphans counts PSECRETS# items of Clusters whose CLUSTER# entry is
+// missing, by data plane id. It reads only pk and deletes nothing: a missing
+// entry is no proof of a deletion. The sweep reports these at most once a day.
+func (a *awsProjectSecrets) CountOrphans(ctx context.Context) (map[string]int, error) {
+	counts := map[string]int{}
+	var start map[string]types.AttributeValue
+	for {
+		in := &dynamodb.ScanInput{TableName: &a.table, ConsistentRead: aws.Bool(true),
+			ProjectionExpression: aws.String("pk"),
+			FilterExpression:     aws.String("begins_with(pk, :p)"),
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":p": &types.AttributeValueMemberS{Value: "PSECRETS#"},
+			}}
+		if start != nil {
+			in.ExclusiveStartKey = start
+		}
+		out, err := a.ddb.Scan(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		for _, it := range out.Items {
+			rest, ok := strings.CutPrefix(str(it, "pk"), "PSECRETS#")
+			if !ok {
+				continue
+			}
+			dp, _, found := strings.Cut(rest, "#")
+			if !found || !dataPlaneID.MatchString(dp) {
+				continue
+			}
+			counts[dp]++
+		}
+		if len(out.LastEvaluatedKey) == 0 {
+			break
+		}
+		start = out.LastEvaluatedKey
+	}
+	for dp := range counts {
+		// One GetItem per distinct Cluster: the sweep calls this rarely.
+		got, err := a.ddb.GetItem(ctx, &dynamodb.GetItemInput{TableName: &a.table, Key: pkValue("CLUSTER#" + dp),
+			ProjectionExpression: aws.String("pk"), ConsistentRead: aws.Bool(true)})
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := got.Item["pk"]; ok {
+			delete(counts, dp) // the Cluster has an entry: not an orphan
+		}
+	}
+	return counts, nil
 }
 
 func (a *awsProjectSecrets) DeleteSecret(ctx context.Context, dp, project, id string) error {
@@ -267,7 +426,7 @@ func (a *awsProjectSecrets) Secrets(ctx context.Context, dp, project string) ([]
 
 func (a *awsProjectSecrets) PinMachine(ctx context.Context, dp, machine, project string) error {
 	in := &dynamodb.UpdateItemInput{TableName: &a.table, Key: pkValue("CLUSTER#" + dp),
-		ConditionExpression:      aws.String("attribute_exists(pk)"),
+		ConditionExpression:      aws.String("attribute_exists(pk) AND attribute_not_exists(deleting_at)"),
 		ExpressionAttributeNames: map[string]string{"#p": "machine_" + machine}}
 	if project == "" {
 		in.UpdateExpression = aws.String("REMOVE #p")
@@ -314,7 +473,7 @@ func (a *awsProjectSecrets) SetPolicy(ctx context.Context, dp string, p secretPo
 		return err
 	}
 	_, err = a.ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &a.table, Key: pkValue("CLUSTER#" + dp),
-		ConditionExpression: aws.String("attribute_exists(pk)"), UpdateExpression: aws.String("SET secret_policy = :p"),
+		ConditionExpression: aws.String("attribute_exists(pk) AND attribute_not_exists(deleting_at)"), UpdateExpression: aws.String("SET secret_policy = :p"),
 		ExpressionAttributeValues: map[string]types.AttributeValue{":p": &types.AttributeValueMemberS{Value: string(b)}}})
 	return err
 }
@@ -444,6 +603,10 @@ func (c *clusters) serveProjectSecrets(w http.ResponseWriter, r *http.Request, d
 		err = c.secrets.SaveSecret(r.Context(), dp, project, meta, body.Value)
 		if errors.Is(err, errNoSecretValue) {
 			clusterError(w, http.StatusUnprocessableEntity, "no_value", err.Error())
+			return
+		}
+		if errors.Is(err, errNoClusterEntry) {
+			clusterError(w, http.StatusNotFound, "not_found", err.Error())
 			return
 		}
 	case http.MethodDelete:

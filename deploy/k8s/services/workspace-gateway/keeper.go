@@ -145,8 +145,8 @@ func (k *keeper) tick(ctx context.Context) {
 	sem := make(chan struct{}, keeperWorkers)
 	var wg sync.WaitGroup
 	for _, w := range all {
-		if !w.Cluster || k.busy(w.User) {
-			continue
+		if !w.Cluster || k.busy(w.User) || !w.Deleting.IsZero() {
+			continue // a marked Cluster is being deleted: never restart it
 		}
 		wg.Add(1)
 		sem <- struct{}{}

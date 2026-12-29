@@ -197,7 +197,8 @@ func TestClusterMachineLifecycle(t *testing.T) {
 	if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != 204 {
 		t.Fatalf("delete: %d", w.Code)
 	}
-	if got := f.prov.deleted; len(got) != 2 || got[0] != (actorRef{"dp-abc", "w-w1"}) || got[1] != (actorRef{"dp-abc", "core"}) {
+	// The core goes first, then its worker hosts.
+	if got := f.prov.deleted; len(got) != 2 || got[0] != (actorRef{"dp-abc", "core"}) || got[1] != (actorRef{"dp-abc", "w-w1"}) {
 		t.Fatalf("deleted %v", got)
 	}
 }

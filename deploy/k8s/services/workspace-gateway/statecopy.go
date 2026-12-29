@@ -134,17 +134,22 @@ type stateLeases interface {
 	Lease(ctx context.Context, holder string, until time.Time) (bool, error)
 	Release(ctx context.Context, holder string) error
 	Workspaces(ctx context.Context) ([]idleWorkspace, error)
+	// Entry reads a Cluster's own entry: exists, and marked (deleting_at set).
+	Entry(ctx context.Context, dp string) (bool, bool, error)
 }
 
 // stateCopy is what this replica knows of one Cluster's copy.
 type stateCopy struct {
-	busy   sync.Mutex // one copy or restore of it at a time here; the core allows one too
-	known  bool       // last, first and later are what the bucket has
-	last   *statePart // nil: there is no copy
-	first  int64      // size of the generation's first part
-	later  int64      // of the others together
-	next   time.Time
-	failed int // restores the core refused in a row
+	busy  sync.Mutex // one copy or restore of it at a time here; the core allows one too
+	known bool       // last, first and later are what the bucket has
+	// noEntryLogged: the missing-entry note for this Cluster was already
+	// written, so every part after the first stays quiet.
+	noEntryLogged bool
+	last          *statePart // nil: there is no copy
+	first         int64      // size of the generation's first part
+	later         int64      // of the others together
+	next          time.Time
+	failed        int // restores the core refused in a row
 	// unasked: since when a core that wants its settings could not be asked whether it is behind.
 	unasked time.Time
 
@@ -253,8 +258,8 @@ func (s *stateCopies) tick(ctx context.Context, held bool) bool {
 		return true
 	}
 	for _, w := range all {
-		if !w.Cluster || s.busy(w.User) {
-			continue
+		if !w.Cluster || s.busy(w.User) || !w.Deleting.IsZero() {
+			continue // a marked Cluster is being deleted: no new copy of it
 		}
 		c := s.cluster(w.User)
 		if !c.busy.TryLock() {
@@ -322,6 +327,11 @@ func (s *stateCopies) copy(ctx context.Context, dp string, ref actorRef, c *stat
 			if err != nil && !errors.Is(err, errStateExists) {
 				return false, fmt.Errorf("marking the copy the core refused: %w", err)
 			}
+			if removed, err := s.afterPut(ctx, dp, c); err != nil {
+				return false, err
+			} else if removed {
+				return false, nil
+			}
 		}
 	case c.last != nil && (c.later > max(c.first, stateMinGrowth) || c.last.part+1 >= stateMaxParts):
 		what = stateWhole
@@ -347,6 +357,11 @@ func (s *stateCopies) copy(ctx context.Context, dp string, ref actorRef, c *stat
 	if err != nil {
 		c.known = false // another replica's part, or one whose answer was lost
 		return false, fmt.Errorf("storing part %s: %w", at, err)
+	}
+	if removed, err := s.afterPut(ctx, dp, c); err != nil {
+		return false, err
+	} else if removed {
+		return false, nil
 	}
 	c.last = &at
 	if next {
@@ -435,6 +450,11 @@ func (s *stateCopies) prune(ctx context.Context, dp string, generation uint64) e
 
 // restore sends the core the last generation. c is locked.
 func (s *stateCopies) restore(ctx context.Context, dp string, ref actorRef, c *stateCopy) error {
+	if marked, err := s.marked(ctx, dp); err != nil {
+		return err
+	} else if marked {
+		return errClusterDeleting
+	}
 	parts, err := s.latest(ctx, dp)
 	if err != nil {
 		return err
@@ -476,6 +496,11 @@ func (s *stateCopies) restore(ctx context.Context, dp string, ref actorRef, c *s
 // BringBack makes sure that a core about to get its settings, with which Quark starts there, has the state it should:
 // nil when it does. errStateRestoring: it is getting it, and its settings after that.
 func (s *stateCopies) BringBack(ctx context.Context, dp string, ref actorRef) error {
+	if marked, err := s.marked(ctx, dp); err != nil {
+		return err
+	} else if marked {
+		return errClusterDeleting
+	}
 	c := s.cluster(dp)
 	if !c.busy.TryLock() {
 		// Whoever pushes the settings tries again. A core that needs them runs no Quark: a copy of it is of no use, and
@@ -528,11 +553,34 @@ func (s *stateCopies) behind(ctx context.Context, dp string, ref actorRef, c *st
 	return behind, err
 }
 
-// Forget deletes the copy of a Cluster that is being deleted.
+// Forget deletes the copy of a Cluster that is being deleted. The wait for
+// a copy or restore of it to end ends with the context: a stuck copy must
+// not hold the caller (and the sweep's tick) for good.
 func (s *stateCopies) Forget(ctx context.Context, dp string) error {
 	c := s.cluster(dp)
-	c.busy.Lock()
+	if !lockCopy(ctx, c) {
+		return ctx.Err()
+	}
 	defer c.busy.Unlock()
+	return s.forgetCopy(ctx, dp, c)
+}
+
+// lockCopy takes c.busy, or false when ctx ends first.
+func lockCopy(ctx context.Context, c *stateCopy) bool {
+	for {
+		if c.busy.TryLock() {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// forgetCopy deletes the copy, without taking c's lock: callers hold it.
+func (s *stateCopies) forgetCopy(ctx context.Context, dp string, c *stateCopy) error {
 	c.known = false
 	all, err := s.store.List(ctx, statePrefix(dp))
 	if err != nil || len(all) == 0 {
@@ -543,6 +591,37 @@ func (s *stateCopies) Forget(ctx context.Context, dp string) error {
 		keys[i] = o.key
 	}
 	return s.store.Delete(ctx, keys)
+}
+
+// afterPut re-reads the Cluster's entry after a Put landed: only a mark
+// means a deletion on another replica has passed its list, so this copy
+// removes itself again. A missing entry is a live Cluster made or changed
+// by older code: the copy is kept, logged once per Cluster. A failed read
+// removes nothing and is logged.
+func (s *stateCopies) afterPut(ctx context.Context, dp string, c *stateCopy) (bool, error) {
+	exists, marked, err := s.leases.Entry(ctx, dp)
+	if err != nil {
+		slog.Warn("state copy: reading its entry after storing a part", "dp", dp, "err", err)
+		return false, nil
+	}
+	if marked {
+		if err := s.forgetCopy(ctx, dp, c); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if !exists && !c.noEntryLogged {
+		c.noEntryLogged = true
+		slog.Warn("state copy: no entry for a Cluster, keeping its copy", "dp", dp)
+	}
+	return false, nil
+}
+
+// marked stops giving a copy back: only the mark. A missing entry is a
+// live Cluster made or changed by older code, and its copy is kept.
+func (s *stateCopies) marked(ctx context.Context, dp string) (bool, error) {
+	_, marked, err := s.leases.Entry(ctx, dp)
+	return marked, err
 }
 
 // read is the parts one after the other, some of them opened ahead: a generation can have many small ones.
