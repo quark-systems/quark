@@ -255,6 +255,101 @@ async fn killing_one_scope_leaves_the_other_session_running() {
     sup.kill(&survivor.id).await.unwrap();
 }
 
+/// Runs `argv` through a real scoped start, with the first
+/// argument replaced by a program that writes the arguments it
+/// received to a file, separated by NUL bytes. Returns them as
+/// read back.
+async fn scoped_start_arguments(
+    dir: &std::path::Path,
+    argv: &[String],
+    env: std::collections::BTreeMap<String, String>,
+    want: usize,
+) -> Vec<String> {
+    let program = dir.join("print-args");
+    crate::test_helpers::write_script(
+        &program,
+        "#!/bin/sh\nout=$1; shift\nfor a in \"$@\"; do printf '%s\\0' \"$a\" >> \"$out\"; done\nsleep 600\n",
+    );
+    let out = dir.join("printed-args");
+    let _ = std::fs::remove_file(&out);
+    let mut full = vec![
+        program.to_string_lossy().into_owned(),
+        out.to_string_lossy().into_owned(),
+    ];
+    full.extend(argv.iter().cloned());
+    let sup = PtySupervisor::new();
+    let info = sup
+        .create(&SessionSpec {
+            task: Some("t-1".into()),
+            name: "w".into(),
+            cwd: std::env::temp_dir(),
+            argv: full,
+            env,
+            size: TermSize { cols: 40, rows: 10 },
+            host: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(bytes) = std::fs::read(&out) {
+                let parts: Vec<String> = bytes
+                    .split(|b| *b == 0)
+                    .filter(|part| !part.is_empty())
+                    .map(|part| String::from_utf8_lossy(part).into_owned())
+                    .collect();
+                if parts.len() == want {
+                    sup.kill(&info.id).await.unwrap();
+                    return parts;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the program to write its arguments")
+}
+
+/// A program started in a systemd scope receives its arguments
+/// exactly as written. Skipped where systemd user scopes cannot
+/// be made.
+#[tokio::test]
+async fn scoped_program_receives_its_arguments_as_written() {
+    if !scope::available() {
+        eprintln!(
+            "SKIPPED scoped_program_receives_its_arguments_as_written: no systemd user scopes"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut env: std::collections::BTreeMap<String, String> =
+        [("QUARK_ARGV_NAME".to_string(), "made-up-value".to_string())].into();
+    let argv: Vec<String> = [
+        "${QUARK_ARGV_NAME}",
+        "a${QUARK_ARGV_NAME}b",
+        "$QUARK_ARGV_NAME",
+        "x $QUARK_ARGV_NAME y",
+        "$$",
+        "a $$ b",
+        "a${QUARK_ARGV_UNSET}b",
+        "\\${X}",
+        "say \"hi\"",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let got = scoped_start_arguments(dir.path(), &argv, env.clone(), argv.len()).await;
+    assert_eq!(got, argv);
+    // With the name unset, the arguments still arrive as written.
+    env.remove("QUARK_ARGV_NAME");
+    let argv = vec![
+        "${QUARK_ARGV_NAME}".to_string(),
+        "a${QUARK_ARGV_UNSET}b".to_string(),
+    ];
+    let got = scoped_start_arguments(dir.path(), &argv, env, argv.len()).await;
+    assert_eq!(got, argv);
+}
+
 /// A viewer that leaves a quiet session is let go at the next heartbeat; a
 /// [`PtyClient`] that stays (with its side shut down, as every client's is)
 /// keeps streaming and never sees a heartbeat.

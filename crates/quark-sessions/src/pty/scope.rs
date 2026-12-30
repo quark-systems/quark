@@ -46,31 +46,40 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(3);
 /// no unit. Sessions that exit before the unit appears do not wait.
 pub(crate) const UNIT_TIMEOUT: Duration = Duration::from_secs(2);
 
-static AVAILABLE: OnceLock<(bool, Option<String>)> = OnceLock::new();
+static AVAILABLE: OnceLock<(bool, bool, Option<String>)> = OnceLock::new();
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Whether systemd user scopes can be made here, probed once per process.
 /// Logs the reason once when they cannot.
 pub fn available() -> bool {
-    let (ok, _reason) = AVAILABLE.get_or_init(|| {
-        let decision = decide();
-        if decision.is_ok() {
-            tracing::info!("systemd user scopes available: sessions and quark-ptyd run in their own scopes");
+    AVAILABLE.get_or_init(init).0
+}
+
+/// Whether scope starts pass `--expand-environment=no`, as found by
+/// the availability probe. `scope_args` reads this itself.
+fn stored_expand_flag() -> bool {
+    AVAILABLE.get_or_init(init).1
+}
+
+fn init() -> (bool, bool, Option<String>) {
+    match decide() {
+        Ok(use_flag) => {
+            tracing::info!(
+                "systemd user scopes available: sessions and quark-ptyd run in their own scopes"
+            );
+            (true, use_flag, None)
         }
-        match decision {
-            Ok(()) => (true, None),
-            Err(reason) => {
-                tracing::warn!(reason = %reason, "systemd user scopes unavailable: starting sessions without isolation");
-                (false, Some(reason))
-            }
+        Err(reason) => {
+            tracing::warn!(reason = %reason, "systemd user scopes unavailable: starting sessions without isolation");
+            (false, false, Some(reason))
         }
-    });
-    *ok
+    }
 }
 
 /// Pure decision over the environment facts, so the `disabled:` case is
-/// testable on machines without systemd.
-fn decide() -> Result<(), String> {
+/// testable on machines without systemd. On success, whether scope
+/// starts pass `--expand-environment=no`.
+fn decide() -> Result<bool, String> {
     if !cfg!(target_os = "linux") {
         return Err("not Linux".into());
     }
@@ -83,10 +92,52 @@ fn decide() -> Result<(), String> {
     ) {
         return Err("no user systemd manager is reachable".into());
     }
-    if !probe() {
-        return Err("systemd-run could not start a probe scope".into());
+    probe_scope_arguments(std::path::Path::new("systemd-run"), PROBE_TIMEOUT)
+}
+
+/// Whether a scope start passes the program's arguments on as
+/// written, whatever this systemd-run does by default, found by
+/// behaviour: a throwaway scope prints one literal argument,
+/// first with `--expand-environment=no`, then without it. The
+/// first try that arrives as written decides; a run that fails,
+/// times out or prints something else counts as not as written.
+fn probe_scope_arguments(runner: &std::path::Path, timeout: Duration) -> Result<bool, String> {
+    const LITERAL: &str = "${QUARK_PROBE}";
+    if probe_argument(runner, true, timeout) == Some(LITERAL.to_string()) {
+        return Ok(true);
     }
-    Ok(())
+    if probe_argument(runner, false, timeout) == Some(LITERAL.to_string()) {
+        return Ok(false);
+    }
+    Err("a scoped start does not leave the program's arguments as written".into())
+}
+
+/// One probe run: a program in a throwaway scope prints its one
+/// argument. Returns what it printed, or `None` when it did not
+/// succeed in time.
+fn probe_argument(
+    runner: &std::path::Path,
+    expand_flag: bool,
+    timeout: Duration,
+) -> Option<String> {
+    let unit = format!(
+        "quark-scope-probe-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut args = scope_args_with(&unit, "Quark scope probe", expand_flag);
+    args.extend([
+        "sh".into(),
+        "-c".into(),
+        "printf %s \"$1\"".into(),
+        "sh".into(),
+        "${QUARK_PROBE}".into(),
+    ]);
+    let out = run_with_timeout_capture(runner, &args, timeout)?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
 }
 
 /// A user manager is reachable when its private socket exists (the way
@@ -111,37 +162,34 @@ pub fn has_program(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Runs the one-time probe: a trivial program in a throwaway scope.
-/// The probe unit name is unique per process and counter.
-fn probe() -> bool {
-    let unit = format!(
-        "quark-scope-probe-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    let mut args = scope_args(&unit, "Quark scope probe");
-    args.push("/bin/true".into());
-    run_with_timeout("systemd-run", &args, PROBE_TIMEOUT)
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
 /// The argv after `systemd-run` for running a program in a scope.
 /// `--quiet` keeps "Running scope as unit: ..." off the worker's screen.
 /// `description` is fixed text with nothing from the program's
 /// arguments: without it systemd uses the whole command line as the
 /// unit's description and writes it to the journal, and a worker's
 /// argv holds its complete instructions and a generation id that is
-/// also its access token.
+/// also its access token. When this `systemd-run` knows it,
+/// `--expand-environment=no` passes the program's arguments on as
+/// written, whatever this systemd-run does by default.
 pub fn scope_args(unit: &str, description: &str) -> Vec<String> {
-    vec![
+    scope_args_with(unit, description, stored_expand_flag())
+}
+
+/// `scope_args` with the choice made by the caller, used by the
+/// availability probe and by tests.
+fn scope_args_with(unit: &str, description: &str, expand_flag: bool) -> Vec<String> {
+    let mut argv = vec![
         "--user".into(),
         "--scope".into(),
         "--collect".into(),
         "--quiet".into(),
-        format!("--unit={unit}"),
-        format!("--description={description}"),
-    ]
+    ];
+    if expand_flag {
+        argv.push("--expand-environment=no".into());
+    }
+    argv.push(format!("--unit={unit}"));
+    argv.push(format!("--description={description}"));
+    argv
 }
 
 /// The full argv for `systemd-run` running `program <args...>` in `unit`.
@@ -213,7 +261,7 @@ pub fn wait_for_scope(unit: &str, child: &mut std::process::Child, timeout: Dura
     let deadline = Instant::now() + timeout;
     loop {
         if run_with_timeout(
-            "systemctl",
+            std::path::Path::new("systemctl"),
             &[
                 "--user".to_string(),
                 "is-active".to_string(),
@@ -249,7 +297,11 @@ pub fn kill_scope_args(unit: &str, signal: &str) -> Vec<String> {
 /// Signals every process in `unit`'s scope. Best effort and
 /// time-limited: the caller falls back to its own kill on failure.
 pub fn kill_scope(unit: &str, signal: &str) {
-    let _ = run_with_timeout("systemctl", &kill_scope_args(unit, signal), KILL_TIMEOUT);
+    let _ = run_with_timeout(
+        std::path::Path::new("systemctl"),
+        &kill_scope_args(unit, signal),
+        KILL_TIMEOUT,
+    );
 }
 
 /// The pids of `parent`'s children, from `/proc` (Linux only).
@@ -304,10 +356,47 @@ pub fn kill_scoped_program(wrapper: rustix::process::Pid, signal: rustix::proces
         .any(|child| kill_process_group(child, signal).is_ok())
 }
 
+/// Like `run_with_timeout`, but keeps the program's standard output.
+/// Returns `None` when it cannot start or times out.
+fn run_with_timeout_capture(
+    program: &std::path::Path,
+    args: &[String],
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    use std::io::Read as _;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().ok()? {
+            let mut stdout = Vec::new();
+            if let Some(mut pipe) = child.stdout.take() {
+                let _ = pipe.read_to_end(&mut stdout);
+            }
+            return Some(std::process::Output {
+                status,
+                stdout,
+                stderr: Vec::new(),
+            });
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Spawns `program` with `args`, waiting at most `timeout`. Returns the
 /// exit status, or `Err` when it cannot start or times out (killed then).
 fn run_with_timeout(
-    program: &str,
+    program: &std::path::Path,
     args: &[String],
     timeout: Duration,
 ) -> std::io::Result<std::process::ExitStatus> {
@@ -341,14 +430,42 @@ mod tests {
 
     #[test]
     fn scope_command_wraps_the_program_and_quietly() {
+        // Built from `scope_args` itself, so the test holds
+        // whichever answer this machine's probe gave.
+        let mut expected = scope_args("quark-session-1-2", "Quark worker session");
+        expected.extend([
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "echo hi".to_string(),
+        ]);
         let argv = scope_command(
             "quark-session-1-2",
             "Quark worker session",
             std::path::Path::new("/bin/sh"),
             &["-c".to_string(), "echo hi".to_string()],
         );
+        assert_eq!(argv, expected);
+        assert!(argv.iter().any(|a| a == "--quiet"));
+    }
+
+    #[test]
+    fn scope_args_with_puts_the_option_in_only_when_chosen() {
+        let with = scope_args_with("quark-session-1-2", "Quark worker session", true);
         assert_eq!(
-            argv,
+            with,
+            [
+                "--user",
+                "--scope",
+                "--collect",
+                "--quiet",
+                "--expand-environment=no",
+                "--unit=quark-session-1-2",
+                "--description=Quark worker session",
+            ]
+        );
+        let without = scope_args_with("quark-session-1-2", "Quark worker session", false);
+        assert_eq!(
+            without,
             [
                 "--user",
                 "--scope",
@@ -356,11 +473,48 @@ mod tests {
                 "--quiet",
                 "--unit=quark-session-1-2",
                 "--description=Quark worker session",
-                "/bin/sh",
-                "-c",
-                "echo hi"
             ]
         );
+        // The program's arguments come after the option, untouched.
+        let argv = scope_command(
+            "quark-session-1-2",
+            "Quark worker session",
+            std::path::Path::new("/bin/sh"),
+            &["-c".to_string(), "echo ${HOME} $$".to_string()],
+        );
+        assert_eq!(argv[argv.len() - 1], "echo ${HOME} $$");
+    }
+
+    #[test]
+    fn probe_scope_arguments_with_a_stand_in_runner() {
+        use crate::test_helpers::write_script;
+        let dir = tempfile::tempdir().unwrap();
+        let runner = dir.path().join("systemd-run");
+        // The stand-ins print the last argument they were given.
+        let fast = Duration::from_secs(10);
+        // Knows the option: with it, the literal arrives as written.
+        write_script(
+            &runner,
+            "#!/bin/sh\nlast=\"\"; for a in \"$@\"; do last=$a; done\nfor a in \"$@\"; do case \"$a\" in --expand-environment=no) printf %s \"$last\"; exit 0;; esac; done\nprintf %s \"$last\"\n",
+        );
+        assert_eq!(probe_scope_arguments(&runner, fast), Ok(true));
+        // Does not know the option (exit 1 with it) and passes
+        // arguments on: without it, the literal arrives as written.
+        write_script(
+            &runner,
+            "#!/bin/sh\nlast=\"\"; for a in \"$@\"; do last=$a; done\nfor a in \"$@\"; do case \"$a\" in --expand-environment=no) exit 1;; esac; done\nprintf %s \"$last\"\n",
+        );
+        assert_eq!(probe_scope_arguments(&runner, fast), Ok(false));
+        // Does not know the option and changes the argument: no
+        // try arrives as written, so scopes are not used.
+        write_script(
+            &runner,
+            "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --expand-environment=no) exit 1;; esac; done\nprintf %s 'rewritten'\n",
+        );
+        assert!(probe_scope_arguments(&runner, fast).is_err());
+        // Hangs: no try answers in time, so scopes are not used.
+        write_script(&runner, "#!/bin/sh\nsleep 30\n");
+        assert!(probe_scope_arguments(&runner, Duration::from_millis(200)).is_err());
     }
 
     #[test]
@@ -479,7 +633,7 @@ mod tests {
     #[test]
     fn probe_does_not_fail_without_systemd() {
         // On machines without systemd this returns false; on a systemd
-        // host it runs /bin/true in a scope. Either way it must not panic.
-        let _ = probe();
+        // host it probes a real scope. Either way it must not panic.
+        let _ = available();
     }
 }
