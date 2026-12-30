@@ -45,8 +45,10 @@ CI (`.github/workflows/ios.yml`) runs them on an iPhone and an iPad and keeps th
   app's `components/transcript` does; a new kind of engine message needs both.
 - **Sending.** `Outbox` keeps answers and messages on disk until they arrive, sending each with an
   `Idempotency-Key`. What can't be delivered stays, with the reason.
-- **Notifications** come from Quark Cloud, or from a Quark at its own address that has a push key. The app registers this device's push token and public key with each (`Notifications`).
-  `QuarkNotifications`, an extension, opens what a Quark sealed to that key and sets its buttons; the two share the key
+- **Notifications** come from Quark Cloud, or from a Quark at its own address that has a push key. The app registers
+  this device's push token with one public key per sign-in (`Notifications`), and the key that opens a notification
+  names the sign-in it belongs to, so an answer goes only there.
+  `QuarkNotifications`, an extension, opens what a Quark sealed to that key and sets its buttons; the two share the keys
   through a Keychain group, so only a build your team signed shows more than "Quark needs you". An answer that could not
   be sent in the time iOS gives waits in the app, and a notification says so. See
   [Notifications on iPhone and iPad](../docs/engine/push.md).

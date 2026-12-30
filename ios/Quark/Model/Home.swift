@@ -18,6 +18,10 @@ struct Home: Codable, Equatable, Identifiable {
 
     /// Whether the app reaches this Quark itself, with no Quark Cloud.
     var isDirect: Bool { org == nil }
+
+    /// The sign-in its notifications belong to: one per Quark Cloud address,
+    /// shared by its organizations, or one per Quark at its own address.
+    var signIn: PushSignIn { isDirect ? .direct(control: control) : .cloud(control: control) }
     var id: String { org.map { "\(control)|\($0.id)" } ?? "daemon:\(control)" }
     var name: String { label ?? org?.name ?? host }
 

@@ -20,4 +20,43 @@ final class PushNoteTests: XCTestCase {
         XCTAssertThrowsError(try PushNote.open("AAAA", with: Curve25519.KeyAgreement.PrivateKey()))
         XCTAssertNil(PushNote(userInfo: ["quark": sealed]))
     }
+
+    func testUserInfoNamesTheSignInBesideTheNote() throws {
+        let note = try PushNote.open(sealed, with: Curve25519.KeyAgreement.PrivateKey(rawRepresentation: XCTUnwrap(Data(base64url: key))))
+        let signIn = PushSignIn.cloud(control: "https://cloud.example")
+        let info = note.userInfo(signIn: signIn)
+        XCTAssertEqual(PushNote(userInfo: info), note)
+        XCTAssertEqual(PushNote.signIn(in: info), signIn)
+        // Beside the note, not in it.
+        XCTAssertFalse((info["quark-note"] as? String ?? "").contains("cloud.example"))
+        XCTAssertNil(PushNote.signIn(in: note.userInfo))
+    }
+
+    func testOpenNamesTheSignInOfTheKeyThatOpenedIt() throws {
+        // The known test key, saved as a sign-in's and as the old shared key.
+        let raw = try XCTUnwrap(Data(base64url: key))
+        let signIn = PushSignIn.direct(control: "https://quark-pxg-test.example")
+        defer {
+            PushKey.forget(for: signIn)
+            PushKey.forgetLegacy()
+        }
+        try SharedKeychain.save(raw, service: PushKey.service, account: PushKey.account(for: signIn))
+        let opened = try XCTUnwrap(PushKey.open(sealed))
+        XCTAssertEqual(opened.note.id, "dec_1")
+        XCTAssertEqual(opened.signIn, signIn)
+        // The same key as the old shared one opens with no sign-in.
+        PushKey.forget(for: signIn)
+        try SharedKeychain.save(raw, service: PushKey.service, account: PushKey.legacyAccount)
+        XCTAssertNil(PushKey.open(sealed)?.signIn)
+    }
+
+    func testOwnMakesOneKeyPerSignInAndForgetsIt() throws {
+        let signIn = PushSignIn.direct(control: "https://quark-pxg-own.example")
+        defer { PushKey.forget(for: signIn) }
+        let first = try PushKey.own(for: signIn)
+        XCTAssertEqual(try PushKey.own(for: signIn).rawRepresentation, first.rawRepresentation)
+        XCTAssertEqual(PushKey.saved(for: signIn)?.rawRepresentation, first.rawRepresentation)
+        PushKey.forget(for: signIn)
+        XCTAssertNil(PushKey.saved(for: signIn))
+    }
 }

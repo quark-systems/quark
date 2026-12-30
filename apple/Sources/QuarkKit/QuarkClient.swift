@@ -182,6 +182,12 @@ public enum QuarkError: Error, Equatable, LocalizedError {
         self = .status(http.statusCode, detail?.message ?? String(decoding: data.prefix(300), as: UTF8.self))
     }
 
+    /// The HTTP status it answered with, when it answered.
+    public var statusCode: Int? {
+        if case let .status(code, _) = self { return code }
+        return nil
+    }
+
     /// Whether the same request can succeed later with nothing changed.
     public var isTemporary: Bool {
         switch self {

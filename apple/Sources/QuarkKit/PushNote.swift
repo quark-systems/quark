@@ -27,6 +27,9 @@ public struct PushNote: Codable, Equatable, Sendable {
     /// Where a push carries it, and where the opened one is kept on the notification.
     public static let sealedKey = "quark"
     public static let openedKey = "quark-note"
+    /// Beside the opened note: the sign-in of the key that opened it. Never in
+    /// the sealed text, which the sender cannot name.
+    public static let signInKey = "quark-sign-in"
 
     static let info = Data("quark push v1".utf8)
 
@@ -41,8 +44,12 @@ public struct PushNote: Codable, Equatable, Sendable {
 
 extension PushNote {
     /// Itself on a notification's `userInfo`, and back.
-    public var userInfo: [String: Any] {
-        [Self.openedKey: (try? JSONEncoder().encode(self)).map { String(decoding: $0, as: UTF8.self) } ?? ""]
+    public var userInfo: [String: Any] { userInfo(signIn: nil) }
+
+    public func userInfo(signIn: PushSignIn?) -> [String: Any] {
+        var info: [String: Any] = [Self.openedKey: (try? JSONEncoder().encode(self)).map { String(decoding: $0, as: UTF8.self) } ?? ""]
+        if let signIn { info[Self.signInKey] = signIn.id }
+        return info
     }
 
     public init?(userInfo: [AnyHashable: Any]) {
@@ -50,27 +57,72 @@ extension PushNote {
               let note = try? JSONDecoder().decode(PushNote.self, from: Data(text.utf8)) else { return nil }
         self = note
     }
+
+    /// The sign-in of the key that opened what `userInfo` holds, if any.
+    public static func signIn(in userInfo: [AnyHashable: Any]) -> PushSignIn? {
+        userInfo[Self.signInKey].flatMap { $0 as? String }.map(PushSignIn.init(id:))
+    }
 }
 
-/// This device's own key, which the app makes and its notification extension reads.
+/// This device's keys, one per sign-in, which the app makes and its notification
+/// extension reads. The old shared key stays until every sign-in has registered
+/// with its own: a Quark out of reach still seals to it.
 public enum PushKey {
     static let service = "Quark notifications"
-    static let account = "device key"
+    static let legacyAccount = "device key"
+    static let signInPrefix = "sign-in:"
 
-    /// The key, made on first use.
-    public static func own() throws -> Curve25519.KeyAgreement.PrivateKey {
-        if let key = saved() { return key }
+    static func account(for signIn: PushSignIn) -> String { signInPrefix + signIn.id }
+
+    /// The sign-in's key, made on first use. A new key is made only when the
+    /// Keychain says there is none; any other failure makes no key and
+    /// overwrites none, so a later pass can try again.
+    public static func own(for signIn: PushSignIn) throws -> Curve25519.KeyAgreement.PrivateKey {
+        if let key = saved(for: signIn) { return key }
         let key = Curve25519.KeyAgreement.PrivateKey()
-        try SharedKeychain.save(key.rawRepresentation, service: service, account: account)
-        return key
+        switch SharedKeychain.add(key.rawRepresentation, service: service, account: account(for: signIn)) {
+        case errSecSuccess: return key
+        case errSecDuplicateItem: guard let saved = saved(for: signIn) else { throw CocoaError(.coderReadCorrupt) }; return saved
+        default: throw ConnectionStoreError.io("Keychain write failed")
+        }
     }
 
-    public static func saved() -> Curve25519.KeyAgreement.PrivateKey? {
-        SharedKeychain.read(service: service, account: account).flatMap { try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0) }
+    public static func saved(for signIn: PushSignIn) -> Curve25519.KeyAgreement.PrivateKey? {
+        SharedKeychain.read(service: service, account: account(for: signIn))
+            .flatMap { try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0) }
     }
 
-    /// Forgets it: what was sealed to it can't be opened any more.
-    public static func forget() { SharedKeychain.remove(service: service, account: account) }
+    public static func forget(for signIn: PushSignIn) { SharedKeychain.remove(service: service, account: account(for: signIn)) }
+
+    /// The sign-ins with a key saved.
+    public static func signIns() -> [PushSignIn] {
+        SharedKeychain.accounts(service: service).compactMap {
+            $0.hasPrefix(signInPrefix) ? PushSignIn(id: String($0.dropFirst(signInPrefix.count))) : nil
+        }
+    }
+
+    /// Every key, each with the sign-in it belongs to; the old shared key last,
+    /// with no sign-in.
+    public static func all() -> [(signIn: PushSignIn?, key: Curve25519.KeyAgreement.PrivateKey)] {
+        signIns().compactMap { signIn in saved(for: signIn).map { (signIn: signIn, key: $0) } }
+            + (savedLegacy().map { [(signIn: nil, key: $0)] } ?? [])
+    }
+
+    /// Opens what was sealed to any of this device's keys, with the sign-in of
+    /// the key that opened it. Nil when no key opens it.
+    public static func open(_ sealed: String) -> (note: PushNote, signIn: PushSignIn?)? {
+        for entry in all() {
+            if let note = try? PushNote.open(sealed, with: entry.key) { return (note, entry.signIn) }
+        }
+        return nil
+    }
+
+    public static func savedLegacy() -> Curve25519.KeyAgreement.PrivateKey? {
+        SharedKeychain.read(service: service, account: legacyAccount)
+            .flatMap { try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0) }
+    }
+
+    public static func forgetLegacy() { SharedKeychain.remove(service: service, account: legacyAccount) }
 }
 
 extension Data {

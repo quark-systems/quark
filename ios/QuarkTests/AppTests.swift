@@ -45,7 +45,7 @@ final class NotificationTests: XCTestCase {
 
     func testADecisionsOptionsAreItsButtons() throws {
         let n = try note(#"{"about":"decision","id":"dec_1","project":"prj_1","title":"Orchard","body":"Ship it?","options":["Ship","Wait"],"recommended":true}"#)
-        let c = try XCTUnwrap(n.category)
+        let c = try XCTUnwrap(n.category(for: .cloud(control: "https://cloud.example")))
         XCTAssertEqual(c.actions.map(\.title), ["Ship", "Wait", "Discuss"])
         // A locked phone answers nothing.
         XCTAssertTrue(c.actions.dropLast().allSatisfy { $0.options.contains(.authenticationRequired) })
@@ -54,7 +54,7 @@ final class NotificationTests: XCTestCase {
         XCTAssertEqual(PushAction(UNNotificationDefaultActionIdentifier, written: nil, note: n), .open)
         XCTAssertNil(PushAction("option-7", written: nil, note: n))
         XCTAssertEqual(Place(n), .decision("dec_1"))
-        XCTAssertNotEqual(c.identifier, try note(#"{"about":"decision","id":"dec_1","project":"p","options":["Ship"]}"#).category?.identifier)
+        XCTAssertNotEqual(c.identifier, try note(#"{"about":"decision","id":"dec_1","project":"p","options":["Ship"]}"#).category(for: .cloud(control: "https://cloud.example"))?.identifier)
 
         let content = UNMutableNotificationContent()
         n.fill(content)
@@ -64,15 +64,25 @@ final class NotificationTests: XCTestCase {
 
     func testAnOpenQuestionTakesTheirOwnWords() throws {
         let n = try note(#"{"about":"decision","id":"dec_1","project":"prj_1","body":"Which name?"}"#)
-        let write = try XCTUnwrap(n.category?.actions.first as? UNTextInputNotificationAction)
+        let write = try XCTUnwrap(n.category(for: .cloud(control: "https://cloud.example"))?.actions.first as? UNTextInputNotificationAction)
         XCTAssertEqual(PushAction(write.identifier, written: " Fern ", note: n), .answer("Fern"))
         XCTAssertNil(PushAction(write.identifier, written: "  ", note: n))
     }
 
+    func testANoteWithoutASignInOffersNoButtons() throws {
+        // Opened with the old shared key: shown, but it answers nothing.
+        let n = try note(#"{"about":"decision","id":"dec_1","project":"prj_1","body":"Ship it?","options":["Ship","Wait"]}"#)
+        XCTAssertNil(n.category(for: nil))
+        let failed = try note(#"{"about":"worker","id":"tsk_1","project":"prj_1","failed":true}"#)
+        XCTAssertNil(failed.category(for: nil))
+        // With a sign-in it comes with its buttons as before.
+        XCTAssertNotNil(n.category(for: .cloud(control: "https://cloud.example")))
+    }
+
     func testOnlyAFailedWorkerCanBeRelaunched() throws {
         let failed = try note(#"{"about":"worker","id":"tsk_1","project":"prj_1","failed":true}"#)
-        XCTAssertEqual(try PushAction(XCTUnwrap(failed.category?.actions.first?.identifier), written: nil, note: failed), .relaunch)
-        XCTAssertNil(try note(#"{"about":"worker","id":"tsk_1","project":"prj_1"}"#).category)
+        XCTAssertEqual(try PushAction(XCTUnwrap(failed.category(for: .cloud(control: "https://cloud.example"))?.actions.first?.identifier), written: nil, note: failed), .relaunch)
+        XCTAssertNil(try note(#"{"about":"worker","id":"tsk_1","project":"prj_1"}"#).category(for: .cloud(control: "https://cloud.example")))
         XCTAssertEqual(Place(try note(#"{"about":"digest","project":"prj_1"}"#)), .project("prj_1"))
     }
 }
@@ -104,6 +114,86 @@ final class LockedStartTests: XCTestCase {
         let model = AppModel(files: Files(dir: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)))
         XCTAssertTrue(model.isLoaded)
         XCTAssertTrue(model.homes.isEmpty)
+    }
+
+    /// Both connections know prj_1 and the first is open: asking for it under
+    /// the second sign-in shows the second and makes it the open one, and an
+    /// unknown sign-in shows nothing. The cache JSON carries every required
+    /// field: `Cache`'s decoding does not fall back to property defaults, so
+    /// `states`, `decisions` and `activity` must be there too, and every
+    /// Project needs `id`, `name` and `status`.
+    func testShowAsksOnlyTheSignInsHomes() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let homes = #"{"homes":[{"control":"https://one.example"},{"control":"https://two.example"}],"current":"daemon:https://one.example"}"#
+        try Data(homes.utf8).write(to: dir.appending(path: "homes.json"))
+        let cache = #"{"projects":[{"id":"prj_1","name":"Orchard","status":"ready"}],"states":[],"decisions":[],"activity":[]}"#
+        for control in ["https://one.example", "https://two.example"] {
+            try Data(cache.utf8).write(to: dir.appending(path: Files.name("cache", Home(control: control))))
+        }
+        let model = AppModel(files: Files(dir: dir))
+        XCTAssertTrue(model.isLoaded)
+        XCTAssertEqual(model.live?.home.id, "daemon:https://one.example")
+        let second = await model.show(project: "prj_1", opening: nil, signIn: .direct(control: "https://two.example"))
+        XCTAssertNotNil(second)
+        XCTAssertEqual(second?.home.id, "daemon:https://two.example")
+        XCTAssertEqual(model.live?.home.id, "daemon:https://two.example")
+        let unknown = await model.show(project: "prj_1", opening: nil, signIn: .cloud(control: "https://cloud.example"))
+        XCTAssertNil(unknown)
+    }
+
+    /// After `forget`, before any network, `homes.json` on disk no longer has
+    /// the removed connection, even with a device id on it and an address out
+    /// of reach.
+    func testForgetWritesTheRemovalBeforeAnyNetwork() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let homes = #"{"homes":[{"control":"https://unreachable.example","device":"dev_1"},{"control":"https://two.example"}],"current":"daemon:https://unreachable.example"}"#
+        try Data(homes.utf8).write(to: dir.appending(path: "homes.json"))
+        let model = AppModel(files: Files(dir: dir))
+        XCTAssertTrue(model.isLoaded)
+        model.forget([model.homes[0]])
+        let onDisk = try String(contentsOf: dir.appending(path: "homes.json"), encoding: .utf8)
+        XCTAssertFalse(onDisk.contains("unreachable.example"))
+        XCTAssertFalse(onDisk.contains("dev_1"))
+        XCTAssertTrue(onDisk.contains("two.example"))
+    }
+
+    /// Signing out of a Quark Cloud whose address fails at once deletes the
+    /// sign-in's key and leaves the other connection as the open one.
+    func testSignOutWithoutANetworkDeletesTheKey() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // A closed port on this machine: the logout fails at once.
+        let homes = #"{"homes":[{"control":"http://127.0.0.1:9","org":{"id":"org_1","name":"Org"},"user":{"id":"usr_1","name":"Dana"}},{"control":"https://two.example"}],"current":"http://127.0.0.1:9|org_1"}"#
+        try Data(homes.utf8).write(to: dir.appending(path: "homes.json"))
+        let model = AppModel(files: Files(dir: dir))
+        XCTAssertTrue(model.isLoaded)
+        let gone = PushSignIn.cloud(control: "http://127.0.0.1:9")
+        _ = try PushKey.own(for: gone)
+        await model.signOut("http://127.0.0.1:9")
+        XCTAssertNil(PushKey.saved(for: gone))
+        XCTAssertEqual(model.homes.map(\.host), ["two.example"])
+        XCTAssertEqual(model.live?.home.id, "daemon:https://two.example")
+    }
+
+    /// One home of the sign-in, an empty cache, another connection open:
+    /// it is shown without looking for the Project.
+    func testShowWithOneHomeOfTheSignInShowsIt() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let homes = #"{"homes":[{"control":"https://one.example"},{"control":"https://other.example"}],"current":"daemon:https://other.example"}"#
+        try Data(homes.utf8).write(to: dir.appending(path: "homes.json"))
+        let model = AppModel(files: Files(dir: dir))
+        XCTAssertTrue(model.isLoaded)
+        XCTAssertEqual(model.live?.home.id, "daemon:https://other.example")
+        let shown = await model.show(project: "prj_new", opening: nil, signIn: .direct(control: "https://one.example"))
+        XCTAssertEqual(shown?.home.id, "daemon:https://one.example")
+        XCTAssertEqual(model.live?.home.id, "daemon:https://one.example")
     }
 }
 
