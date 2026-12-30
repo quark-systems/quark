@@ -14,8 +14,21 @@ final class Notifications: NSObject {
 
     @ObservationIgnored weak var model: AppModel?
     @ObservationIgnored private var token: Data?
+    /// The sign-ins that send, worked out anew each pass; `sends` asks whether
+    /// one of the current ones is among them.
+    @ObservationIgnored private var sendingSignIns: Set<PushSignIn> = []
+    /// The Quark Clouds asked to notify this device since the app started.
+    /// One that was out of reach is asked when its connection is next read.
+    @ObservationIgnored private var askedCloud: Set<String> = []
     @ObservationIgnored private var sends = false
     @ObservationIgnored private let center = UNUserNotificationCenter.current()
+    @ObservationIgnored private lazy var registration = PushRegistration(
+        signIns: { [weak self] in self?.model?.homes.map(\.signIn) ?? [] },
+        knownKeys: { PushKey.signIns() },
+        register: { [weak self] signIn in await self?.registerOne(signIn) ?? .unreachable },
+        forgetKey: { PushKey.forget(for: $0) },
+        forgetLegacy: { PushKey.forgetLegacy() },
+        isLoaded: { [weak self] in self?.model?.isLoaded ?? false })
     private static let declined = "notifications-declined"
 
     #if DEBUG
@@ -35,11 +48,85 @@ final class Notifications: NSObject {
         Task { await register() }
     }
 
-    /// Tells every Quark Cloud signed in to, and every Quark at its own address, where this device is. Safe to repeat.
+    /// Tells every Quark Cloud signed in to, and every Quark at its own address, where this device is. Safe to
+    /// repeat. One pass at a time: a call during a pass asks for one more pass.
     func register() async {
-        guard let token, let model, let key = try? PushKey.own() else { return }
-        sends = await model.register(token: token, sandbox: isSandbox, key: key.publicKey)
+        guard let model, token != nil else { return }
+        await registration.run()
+        sends = !sendingSignIns.isDisjoint(with: Set(model.homes.map(\.signIn)))
         await look()
+    }
+
+    /// Whether this Quark Cloud has been asked since the app started.
+    func askedCloud(_ control: String) -> Bool { askedCloud.contains(control) }
+
+    /// One sign-in, with its own key. A Keychain failure makes no key and
+    /// counts as unreachable, so a later pass tries again.
+    private func registerOne(_ signIn: PushSignIn) async -> RegistrationOutcome {
+        guard let token, let model, let key = try? PushKey.own(for: signIn) else { return .unreachable }
+        if signIn.isCloud {
+            guard let registered = try? await model.registerCloud(control: signIn.control, token: token, sandbox: isSandbox, key: key.publicKey) else {
+                askedCloud.remove(signIn.control)
+                sendingSignIns.remove(signIn)
+                return .unreachable
+            }
+            askedCloud.insert(signIn.control)
+            if registered { sendingSignIns.insert(signIn) } else { sendingSignIns.remove(signIn) }
+            return .registered
+        }
+        var outcome: RegistrationOutcome = .unreachable
+        for home in model.homes where home.signIn == signIn {
+            guard model.homes.contains(where: { $0.id == home.id }) else { continue }
+            switch await model.registerDirect(home: home, token: token, sandbox: isSandbox, key: key.publicKey) {
+            case let .registered(registeredSends):
+                if registeredSends { sendingSignIns.insert(signIn) } else { sendingSignIns.remove(signIn) }
+                outcome = .registered
+            case .finalAnswer:
+                sendingSignIns.remove(signIn)
+                outcome = outcome == .registered ? outcome : .finalAnswer
+            case .unreachable: sendingSignIns.remove(signIn)
+            }
+        }
+        return outcome
+    }
+
+    /// Deletes keys no home uses, and the old shared key once every sign-in
+    /// has registered with its own. Never while homes could not be read.
+    func cleanUpKeys() { registration.cleanUp() }
+
+    /// A sign-in whose key must not carry over: another person at the same
+    /// Quark Cloud address. The key goes now; the next registration makes a
+    /// new one, and its delivered notifications go with it, as do unsigned
+    /// ones whose Project the replaced homes knew.
+    func replaceSignIn(_ signIn: PushSignIn, knownProjects: Set<String>) {
+        registration.forget(signIn)
+        removeDelivered { userInfo in
+            guard let note = PushNote(userInfo: userInfo) else { return false }
+            return PushCleanup.removalMatches(signIn: PushNote.signIn(in: userInfo), project: note.project,
+                                              removed: [signIn], knownProjects: knownProjects, allGone: false)
+        }
+    }
+
+    /// A sign-in ended on this device: its key goes, and its delivered
+    /// notifications with it, with no network. With no homes left, the old
+    /// shared key and every delivered notification go too.
+    func forgot(removed: [PushSignIn], remaining: [PushSignIn], knownProjects: Set<String>, isLoaded: Bool) {
+        let gone = PushCleanup.signInsToForget(removed: removed, remaining: remaining)
+        for signIn in gone { registration.forget(signIn) }
+        let allGone = remaining.isEmpty
+        removeDelivered { userInfo in
+            guard let note = PushNote(userInfo: userInfo) else { return false }
+            return PushCleanup.removalMatches(signIn: PushNote.signIn(in: userInfo), project: note.project,
+                                              removed: Set(gone), knownProjects: knownProjects, allGone: allGone)
+        }
+        if allGone, isLoaded { PushKey.forgetLegacy() }
+    }
+
+    private func removeDelivered(_ matches: @escaping @Sendable ([AnyHashable: Any]) -> Bool) {
+        Task {
+            let old = await center.deliveredNotifications().filter { matches($0.request.content.userInfo) }
+            center.removeDeliveredNotifications(withIdentifiers: old.map(\.request.identifier))
+        }
     }
 
     private func look() async {
@@ -58,36 +145,45 @@ final class Notifications: NSObject {
     }
 
     /// Takes away what is settled: a silent notification that would have may never arrive.
-    func keep(decisions open: Set<String>, projects: Set<String>) async {
+    func keep(decisions open: Set<String>, projects: Set<String>, signIn: PushSignIn) async {
         let old = await center.deliveredNotifications().filter {
-            guard let note = PushNote(userInfo: $0.request.content.userInfo), note.about == .decision, let id = note.id else { return false }
-            // One of another connection's is not this one's to judge.
-            return projects.contains(note.project) && !open.contains(id)
+            guard let note = PushNote(userInfo: $0.request.content.userInfo), note.about == .decision, let id = note.id,
+                  PushCleanup.keepMatches(signIn: PushNote.signIn(in: $0.request.content.userInfo), asked: signIn,
+                                          project: note.project, projects: projects, id: id, open: open) else { return false }
+            return true
         }
         center.removeDeliveredNotifications(withIdentifiers: old.map(\.request.identifier))
     }
 
     /// A silent one came: it names what to take away.
     func cleared(by userInfo: [AnyHashable: Any]) async {
-        guard let sealed = userInfo[PushNote.sealedKey] as? String, let key = PushKey.saved(),
-              let note = try? PushNote.open(sealed, with: key), note.about == .clear, let id = note.id else { return }
+        guard let sealed = userInfo[PushNote.sealedKey] as? String, let opened = PushKey.open(sealed),
+              opened.note.about == .clear, let id = opened.note.id else { return }
         if var glance = Glance.saved() {
             glance.settle(id)
             if glance.save() { WidgetCenter.shared.reloadAllTimelines() }
         }
-        let old = await center.deliveredNotifications().filter { PushNote(userInfo: $0.request.content.userInfo)?.id == id }
+        let old = await center.deliveredNotifications().filter {
+            PushCleanup.clearedMatches(signIn: PushNote.signIn(in: $0.request.content.userInfo), openedWith: opened.signIn,
+                                       id: PushNote(userInfo: $0.request.content.userInfo)?.id, openedId: id)
+        }
         center.removeDeliveredNotifications(withIdentifiers: old.map(\.request.identifier))
     }
 
-    private func act(_ action: PushAction, on note: PushNote) async {
+    private func act(_ action: PushAction, on note: PushNote, signIn: PushSignIn?) async {
+        // No sign-in: nothing was sent, and the person is told at once,
+        // without waiting for the network or changing the open connection.
+        if action != .open, signIn == nil { await sayUnsigned(action, note); return }
         guard let model else { return }
         // iOS gives about 30 seconds; this Quark may need longer to wake.
         let until = Date().addingTimeInterval(22)
         let place = action == .open ? Place(note) : nil
         await model.inBackground {
-            let live = await Self.within(until) { await model.show(project: note.project, opening: place) } ?? nil
+            let live = await Self.within(until) { await model.show(project: note.project, opening: place, signIn: signIn) } ?? nil
+            // No sign-in: it opens the app only. An answer or a Relaunch goes
+            // only to the sign-in it came from, so the person is told.
             guard action != .open, let id = note.id else { return }
-            guard let live else { return await sayUnsent(action, note, isKept: false) }
+            guard let live else { return await sayUnsent(action, note, signIn: signIn, isKept: false) }
             var arrived = false
             switch action {
             case let .answer(text):
@@ -97,7 +193,7 @@ final class Notifications: NSObject {
                 arrived = await Self.within(until) { try await live.client.relaunch(worker: id) } != nil
             case .open: return
             }
-            if !arrived { await sayUnsent(action, note, isKept: action != .relaunch) }
+            if !arrived { await sayUnsent(action, note, signIn: signIn, isKept: action != .relaunch) }
         }
     }
 
@@ -120,15 +216,27 @@ final class Notifications: NSObject {
         }
     }
 
-    /// Tells the person that it did not arrive. `isKept`: it waits in the app, and goes when that opens.
-    private func sayUnsent(_ action: PushAction, _ note: PushNote, isKept: Bool) async {
+    /// A note without a sign-in: nothing was sent. The person is told, and
+    /// tapping it opens the app at the decision or worker, as `.open` does.
+    private func sayUnsigned(_ action: PushAction, _ note: PushNote) async {
         let content = UNMutableNotificationContent()
         note.fill(content)
+        content.categoryIdentifier = ""
+        content.title = action == .relaunch ? "Not relaunched" : "Your answer is not sent"
+        content.body = action == .relaunch ? "Open the app to try again." : "Open the app to answer."
+        content.sound = .default
+        try? await center.add(UNNotificationRequest(identifier: PushCleanup.unsentIdentifier(id: note.id, project: note.project, signIn: nil), content: content, trigger: nil))
+    }
+
+    /// Tells the person that it did not arrive. `isKept`: it waits in the app, and goes when that opens.
+    private func sayUnsent(_ action: PushAction, _ note: PushNote, signIn: PushSignIn?, isKept: Bool) async {
+        let content = UNMutableNotificationContent()
+        note.fill(content, signIn: signIn)
         content.categoryIdentifier = ""
         content.title = action == .relaunch ? "Not relaunched yet" : "Your answer is not sent yet"
         content.body = "Quark did not answer in time. Open the app to \(isKept ? "send it" : "try again")."
         content.sound = .default
-        try? await center.add(UNNotificationRequest(identifier: "unsent-\(note.id ?? note.project)", content: content, trigger: nil))
+        try? await center.add(UNNotificationRequest(identifier: PushCleanup.unsentIdentifier(id: note.id, project: note.project, signIn: signIn), content: content, trigger: nil))
     }
 }
 
@@ -141,7 +249,7 @@ extension Notifications: UNUserNotificationCenterDelegate {
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         guard let note = PushNote(userInfo: response.notification.request.content.userInfo),
               let action = PushAction(response.actionIdentifier, written: (response as? UNTextInputNotificationResponse)?.userText, note: note) else { return }
-        await act(action, on: note)
+        await act(action, on: note, signIn: PushNote.signIn(in: response.notification.request.content.userInfo))
     }
 }
 

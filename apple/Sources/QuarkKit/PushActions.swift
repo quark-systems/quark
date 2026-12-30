@@ -30,9 +30,11 @@ public enum PushAction: Equatable, Sendable {
 }
 
 extension PushNote {
-    /// The buttons it comes with; nil for none. Each needs the device unlocked: a locked phone
-    /// in someone else's hand answers nothing.
-    public var category: UNNotificationCategory? {
+    /// The buttons it comes with; nil for none. A note with no sign-in offers
+    /// none: it opens the app, and answers nothing. Each needs the device
+    /// unlocked: a locked phone in someone else's hand answers nothing.
+    public func category(for signIn: PushSignIn?) -> UNNotificationCategory? {
+        guard signIn != nil else { return nil }
         let discuss = UNNotificationAction(identifier: PushAction.discuss, title: "Discuss", options: [.foreground])
         var actions: [UNNotificationAction]
         switch about {
@@ -58,12 +60,12 @@ extension PushNote {
     }
 
     /// Puts what it says on a notification.
-    public func fill(_ content: UNMutableNotificationContent) {
+    public func fill(_ content: UNMutableNotificationContent, signIn: PushSignIn? = nil) {
         content.title = title ?? "Quark"
         content.body = body ?? ""
         content.threadIdentifier = project
-        content.userInfo = userInfo
-        if let category { content.categoryIdentifier = category.identifier }
+        content.userInfo = userInfo(signIn: signIn)
+        if let category = category(for: signIn) { content.categoryIdentifier = category.identifier }
     }
 }
 #endif

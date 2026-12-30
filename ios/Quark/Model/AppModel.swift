@@ -69,6 +69,7 @@ final class AppModel {
         guard !isLoaded, let saved = try? files.load(Saved.self, "homes.json") ?? Saved(homes: []) else { return }
         isLoaded = true
         homes = saved.homes
+        notifications.cleanUpKeys()
         guard let h = homes.first(where: { $0.id == saved.current }) ?? homes.first else { return }
         open(h)
         // Apple may have said where this device is before there was anyone to tell.
@@ -94,14 +95,25 @@ final class AppModel {
         if acting == 0, !isActive { live?.stop() }
     }
 
-    /// The connection a Project is on, shown from now on; `place` opens in it. Nil when none here
-    /// is known to have it: another one must not get what was meant for it.
-    func show(project: String, opening place: Place?) async -> LiveQuark? {
+    /// The connection a Project is on, shown from now on; `place` opens in it. Nil when none
+    /// here is known to have it: another one must not get what was meant for it. With a
+    /// sign-in, only homes of that sign-in count, even when the open one knows the Project.
+    func show(project: String, opening place: Place?, signIn: PushSignIn? = nil) async -> LiveQuark? {
         load()
-        if live?.project(project) == nil {
-            guard let home = await owner(of: project) else { return nil }
+        // One home of the sign-in: it is the one, whether the Project is new
+        // or the cache is empty.
+        if let signIn, let only = homes.filter({ $0.signIn == signIn }).first,
+           homes.filter({ $0.signIn == signIn }).count == 1 {
+            if only.id != live?.home.id { open(only) }
+            if let place { opening = place }
+            return live
+        }
+        if signIn != nil && (live?.home.signIn != signIn || live?.project(project) == nil)
+            || signIn == nil && live?.project(project) == nil {
+            guard let home = await owner(of: project, signIn: signIn) else { return nil }
             if home.id != live?.home.id { open(home) }
         }
+        guard PushCleanup.shownMatches(liveSignIn: live?.home.signIn, asked: signIn) else { return nil }
         if let place { opening = place }
         return live
     }
@@ -122,43 +134,66 @@ final class AppModel {
 
     /// Looks in what was read on this device, then asks each Quark Cloud: a Project may be new,
     /// or on a connection not opened here yet.
-    private func owner(of project: String) async -> Home? {
-        if let home = homes.first(where: { LiveQuark.knows(project, in: $0, files: files) }) { return home }
-        for home in homes {
+    private func owner(of project: String, signIn: PushSignIn? = nil) async -> Home? {
+        let candidates = signIn.map { s in homes.filter { $0.signIn == s } } ?? homes
+        if let home = candidates.first(where: { LiveQuark.knows(project, in: $0, files: files) }) { return home }
+        for home in candidates {
             if let client = home.directClient(signIns) {
-                if let there = try? await client.projects(), there.contains(where: { $0.id == project }) { return home }
+                if let there = try? await client.projects(), there.contains(where: { $0.id == project }) {
+                    return self.homes.first { $0.id == home.id }
+                }
                 continue
             }
             guard let org = home.org, let user = home.user else { continue }
             var runtime = home.runtime
             if runtime == nil { runtime = try? await cloud.runtime(home.control, org: org.id, of: user.id) }
             guard let runtime, let there = try? await cloud.projects(home.control, org: org.id, runtime: runtime.id) else { continue }
-            if there.contains(where: { $0.id == project }) { return homes.first { $0.id == home.id } }
+            if there.contains(where: { $0.id == project }) { return self.homes.first { $0.id == home.id } }
         }
         return nil
     }
 
-    /// Whether any Quark here sends notifications to `token`.
-    func register(token: Data, sandbox: Bool, key: Curve25519.KeyAgreement.PublicKey) async -> Bool {
-        var sends = false
-        for control in Set(homes.filter { !$0.isDirect }.map(\.control)) {
-            if (try? await cloud.register(control, token: token, sandbox: sandbox, key: key)) == true { sends = true }
+    /// Has this Quark Cloud send this device notifications, with the sign-in's key.
+    /// Whether it sends any. Throws when it could not be told.
+    func registerCloud(control: String, token: Data, sandbox: Bool, key: Curve25519.KeyAgreement.PublicKey) async throws -> Bool {
+        try await cloud.register(control, token: token, sandbox: sandbox, key: key)
+    }
+
+    enum DirectRegistration {
+        case registered(sends: Bool)
+        case finalAnswer
+        case unreachable
+    }
+
+    /// Has this Quark at its own address send this device notifications, with
+    /// the sign-in's key. A final answer counts as registered: an older one
+    /// sends none, and one that no longer knows this sign-in keeps none either.
+    func registerDirect(home: Home, token: Data, sandbox: Bool, key: Curve25519.KeyAgreement.PublicKey) async -> DirectRegistration {
+        guard let client = home.directClient(signIns) else { return .unreachable }
+        asked.insert(home.id)
+        do {
+            let said = try await client.register(token: token, sandbox: sandbox, key: key, name: UIDevice.current.name)
+            guard let i = homes.firstIndex(where: { $0.id == home.id }) else {
+                // Removed while registering: end what was just registered,
+                // and write nothing into `homes`.
+                if let id = said.id { try? await client.unregister(device: id) }
+                return .registered(sends: said.notifications)
+            }
+            if homes[i].device != said.id {
+                homes[i].device = said.id
+                save()
+            }
+            return .registered(sends: said.notifications)
+        } catch let error as QuarkError {
+            if (error.statusCode.map(PushCleanup.isFinalAnswer) ?? false) || error == .needsCode {
+                return .finalAnswer
+            }
+            asked.remove(home.id)
+            return .unreachable
+        } catch {
+            asked.remove(home.id)
+            return .unreachable
         }
-        for home in homes where home.isDirect {
-            guard let client = home.directClient(signIns) else { continue }
-            asked.insert(home.id)
-            do {
-                let said = try await client.register(token: token, sandbox: sandbox, key: key, name: UIDevice.current.name)
-                sends = sends || said.notifications
-                if let i = homes.firstIndex(where: { $0.id == home.id }), homes[i].device != said.id {
-                    homes[i].device = said.id
-                    save()
-                }
-            } catch let error as QuarkError where !error.isTemporary {
-                // It answered: an older one, which sends none.
-            } catch { asked.remove(home.id) }
-        }
-        return sends
     }
 
     func touched() { live?.touched() }
@@ -184,6 +219,13 @@ final class AppModel {
         }
         guard let first = found.first(where: { $0.runtime != nil }) ?? found.first else {
             throw CloudError.status(404, "you are not in any organization yet. Open Quark Cloud in a browser first")
+        }
+        // Another person at this address: the former person's key must not
+        // carry over. A new sign-in after a sign-out gets a new key by itself.
+        let replaced = homes.filter { !$0.isDirect && $0.control == control }
+        if !replaced.isEmpty, replaced.first?.user?.id != account.user.id {
+            let knownProjects = Set(replaced.flatMap { LiveQuark.knowsProjects(in: $0, files: files) })
+            notifications.replaceSignIn(.cloud(control: control), knownProjects: knownProjects)
         }
         homes = homes.filter { $0.isDirect || $0.control != control } + found
         open(found.first { $0.id == live?.home.id } ?? first)
@@ -228,8 +270,10 @@ final class AppModel {
         next.onRead = { [weak self] open, projects in
             guard let self else { return }
             Task {
-                await self.notifications.keep(decisions: open, projects: projects)
-                if home.isDirect, !self.asked.contains(home.id) { await self.notifications.register() }
+                await self.notifications.keep(decisions: open, projects: projects, signIn: home.signIn)
+                if home.isDirect ? !self.asked.contains(home.id) : !self.notifications.askedCloud(home.control) {
+                    await self.notifications.register()
+                }
             }
         }
         live = next
@@ -239,13 +283,31 @@ final class AppModel {
     }
 
     /// Signs this device out of a Quark Cloud and forgets what it showed.
+    /// Everything on this device goes first, the stored token included; the
+    /// servers are told next, and the remaining connections register again
+    /// only after that logout.
     func signOut(_ control: String) async {
-        forget(homes.filter { !$0.isDirect && $0.control == control })
+        let ending = forget(homes.filter { !$0.isDirect && $0.control == control }, serverWork: false)
         await cloud.signOut(control)
+        Task {
+            await endServers(ending)
+            if !homes.isEmpty { await notifications.register() }
+        }
+    }
+
+    /// A direct connection still to be ended at its server.
+    struct Ending {
+        var client: QuarkClient
+        var device: String?
     }
 
     /// Takes connections off this device, with what was read from them. Their Projects stay as they are.
-    func forget(_ gone: [Home]) {
+    /// Everything on this device is finished before the first await; telling
+    /// the servers and registering the remaining ones happen in a Task after
+    /// that, so the person is never left looking at nothing. Returns what
+    /// still has to be ended there, when `serverWork` is false.
+    @discardableResult
+    func forget(_ gone: [Home], serverWork: Bool = true) -> [Ending] {
         let ids = Set(gone.map(\.id))
         if let id = live?.home.id, ids.contains(id) {
             live?.stop()
@@ -253,16 +315,19 @@ final class AppModel {
         }
         // As kept here: the open connection's copy may be from before this device registered.
         let kept = homes.filter { ids.contains($0.id) }
+        // Before their cache files go: which Projects they knew, for what was
+        // sealed to the old key.
+        let knownProjects = Set(kept.flatMap { LiveQuark.knowsProjects(in: $0, files: files) })
         homes.removeAll { ids.contains($0.id) }
+        notifications.forgot(removed: kept.map(\.signIn), remaining: homes.map(\.signIn),
+                             knownProjects: knownProjects, isLoaded: isLoaded)
+        var ending: [Ending] = []
         for h in kept {
             asked.remove(h.id)
             if let address = URL(string: h.control), let client = h.directClient(signIns) {
                 // Its client keeps the token, to end the sign-in there as well.
                 try? signIns.forget(address)
-                Task {
-                    if let device = h.device { try? await client.unregister(device: device) }
-                    if client.bearer != nil { try? await client.endSignIn() }
-                }
+                ending.append(Ending(client: client, device: h.device))
             }
             files.remove(Files.name("cache", h))
             files.remove(Files.name("outbox", h))
@@ -271,6 +336,23 @@ final class AppModel {
         if homes.isEmpty {
             Glance.forget()
             WidgetCenter.shared.reloadAllTimelines()
+        }
+        if serverWork {
+            let ending = ending
+            Task {
+                await endServers(ending)
+                // Register again only after the removals have ended, or the
+                // late removal could end the new registration.
+                if !homes.isEmpty { await notifications.register() }
+            }
+        }
+        return ending
+    }
+
+    private func endServers(_ ending: [Ending]) async {
+        for entry in ending {
+            if let device = entry.device { try? await entry.client.unregister(device: device) }
+            if entry.client.bearer != nil { try? await entry.client.endSignIn() }
         }
     }
 

@@ -177,7 +177,12 @@ final class LiveQuark {
 
     /// Whether a connection had this Project when it was last read.
     static func knows(_ project: String, in home: Home, files: Files) -> Bool {
-        files.read(Cache.self, Files.name("cache", home))?.projects.contains { $0.id == project } ?? false
+        knowsProjects(in: home, files: files).contains(project)
+    }
+
+    /// The Projects a connection had when it was last read.
+    static func knowsProjects(in home: Home, files: Files) -> Set<String> {
+        Set(files.read(Cache.self, Files.name("cache", home))?.projects.map(\.id) ?? [])
     }
 
     /// Leaves what the widgets show for them.

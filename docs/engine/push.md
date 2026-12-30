@@ -2,11 +2,13 @@
 
 The app (`ios/`) is told what needs its person even while it is closed. A runtime decides what to tell, seals it for each device, and Quark Cloud passes it to Apple. Neither Quark Cloud nor Apple can read it. A Quark reached at its own address can do the same without Quark Cloud ([below](#a-quark-at-its-own-address)).
 
-1. **The phone registers.** It makes an X25519 key pair, keeps the private key, and sends Quark Cloud its push token and public key: `POST /v1/me/devices` with the refresh token it holds. There is one device per sign-in. Signing out, or having a sign-in revoked, ends its notifications.
+1. **The phone registers.** It makes one X25519 key pair per sign-in, keeps the private keys in the shared Keychain, and sends each Quark Cloud its push token and public key: `POST /v1/me/devices` with the refresh token it holds. A Quark Cloud has one key per address, shared by its organizations, because the server keeps one device per sign-in; a Quark at its own address has one key per connection. Signing out, or having a sign-in revoked, ends its notifications and deletes its key.
 2. **The runtime decides.** `quarkd` (`crates/quarkd/src/push.rs`) follows its own event stream. What the [away policy](triggers.md) says to tell the person now goes to their devices; what it holds or silences doesn't.
 3. **The runtime seals.** Each notification is encrypted to one device with HPKE (RFC 9180: X25519, HKDF-SHA256, ChaCha20-Poly1305, `info` = `quark push v1`), as `one-time key ‖ ciphertext` in base64url. `GET /v1/data-planes/{dp}/devices` lists its owner's devices and `POST /v1/data-planes/{dp}/push` takes the sealed messages, both with the runtime's own token.
 4. **Quark Cloud sends** (`crates/quark-control/src/push.rs`, `crates/quark-apns`), with the deployment's push key.
 5. **The phone opens it.** If it can't, it shows "Quark needs you" and nothing more.
+
+The key earlier versions shared between connections stays until every sign-in has registered with its own, then the app deletes it. Registering again with the same push token replaces the key the server held, so a Quark out of reach still seals to that key until the app registers with it again. A note opened with it names no sign-in, so it offers no answer. One Quark reached at two addresses gets the answers through the one registered last. When the server could not be told of a sign-out, "Quark needs you" can still appear, without any text, until it learns of it.
 
 | What happened | How it arrives |
 |---|---|
@@ -40,6 +42,7 @@ Whoever is signed in to that Quark's [hosted listener](hosted-listener.md) can r
 
 - The text, the options and the ids are sealed. Quark Cloud and Apple see how urgent a notification is, when it was sent and how long it is. The id that lets a later one replace an earlier one is a hash.
 - The push key and push tokens are secrets. The key stays with Quark Cloud's other secrets, or in the file you gave `quarkd`; tokens are kept in its database. Agents run as the same user as `quarkd` and can read what it can. Neither is logged.
+- A notification belongs to the connection it came from: the key that opens it names the sign-in, and an answer or a Relaunch goes only to homes of that sign-in, the Project id deciding among the organizations of one Quark Cloud. A sign-in's notifications go with it when the sign-in ends on this device.
 - Sealing doesn't protect against whoever controls your Quark Cloud: they could register a device of their own.
 
 ## Turning it on
