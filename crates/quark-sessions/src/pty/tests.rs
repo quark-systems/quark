@@ -26,15 +26,17 @@ pub(crate) async fn read_until(
         while !screen.screen().contents().contains(want) {
             match stream.next().await {
                 Some(Output::Bytes { data }) => screen.process(&data),
-                Some(Output::Exited { .. }) => {
-                    panic!("the session exited before {want:?} showed up")
-                }
-                None => panic!("the stream ended before {want:?} showed up"),
+                other => panic!("stream ended before {want:?}: {other:?}"),
             }
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {want:?} to show up"));
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for {want:?}: {:?}",
+            screen.screen().contents()
+        )
+    });
 }
 
 #[tokio::test]

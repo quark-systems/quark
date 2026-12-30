@@ -365,10 +365,6 @@ mod tests {
     fn assert_kind_only(r: Response, kind: &str) {
         let err = unexpected(r);
         let text = err.to_string();
-        assert!(
-            text.ends_with(&format!("unexpected reply from the PTY supervisor: {kind}")),
-            "unexpected error text: {text}"
-        );
         assert!(!text.contains(MARKER), "marker in error: {text}");
         assert!(
             !text.contains(&encode(MARKER.as_bytes())),
@@ -382,11 +378,14 @@ mod tests {
             !text.contains(&format!("{:?}", MARKER)),
             "quoted marker in error: {text}"
         );
+        assert!(
+            text.ends_with(&format!("unexpected reply from the PTY supervisor: {kind}")),
+            "unexpected error text: {text}"
+        );
     }
 
     #[test]
     fn unexpected_names_only_the_kind_of_each_reply() {
-        assert_kind_only(Response::Done, "done");
         assert_kind_only(Response::Session(info_with_marker()), "session");
         assert_kind_only(Response::Sessions(vec![info_with_marker()]), "sessions");
         assert_kind_only(
@@ -411,5 +410,6 @@ mod tests {
             },
             "error",
         );
+        assert_kind_only(Response::Done, "done");
     }
 }
