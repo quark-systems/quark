@@ -338,7 +338,10 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
          Never print or search the environment of processes (`/proc/*/environ`, `ps e`, a bare \
          `env` or `printenv`), because it holds access tokens; to check one variable, test only \
          whether it is set. `ps -eo pid,ppid,etime,comm` lists processes without environment or \
-         arguments.\n",
+         arguments.\n\
+         Never use `git stash`, nor `--autostash`: all workers of this repository share one \
+          stash, so you could take or drop another worker's work. Commit to your branch \
+          instead; a work-in-progress commit is squashed or amended later.\n",
     );
     if i.task.is_review() {
         out.push_str(&review_report(status, i.urls.is_some()));
@@ -943,6 +946,21 @@ mod tests {
                 );
                 assert!(
                     brief.contains("`ps -eo pid,ppid,etime,comm` lists processes without environment or arguments"),
+                    "{} resume={resume}:\n{brief}",
+                    m.id
+                );
+                assert!(
+                    brief.contains("Never use `git stash`, nor `--autostash`"),
+                    "{} resume={resume}:\n{brief}",
+                    m.id
+                );
+                assert!(
+                    brief.contains("all workers of this repository share one stash"),
+                    "{} resume={resume}:\n{brief}",
+                    m.id
+                );
+                assert!(
+                    brief.contains("Commit to your branch instead"),
                     "{} resume={resume}:\n{brief}",
                     m.id
                 );

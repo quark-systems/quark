@@ -4,6 +4,33 @@
 `TreehouseProvider` owns the safety rules (the isolation assertion, the tangle check, the landed-work check before a return) and leases worktrees from a `Pool` underneath it.
 `NativePool` is that pool: a Rust port of treehouse 3.1.2 on treehouse's own pools. Treehouse itself (`TreehouseCli`) remains as a fallback, and `ShadowPool` can still compare the two.
 
+## One clone, many worktrees: what is shared
+
+Every worktree of a Project's repository is a linked worktree of one clone, so the clone's
+state is shared between workers. Checked in a throwaway repository (git 2.34.1), with two
+worktrees:
+
+- **The stash** is one `refs/stash` for the whole clone: a stash made in one worktree lists in
+  the other, and a `pop` or `drop` there takes it away. A `rebase --autostash` whose autostash
+  does not apply again leaves the entry in the shared stash. Workers never use `git stash` or
+  `--autostash` (see `compose_brief` in `crates/quark-supervisor/src/launch.rs`).
+- **Branches**: checking out or deleting a branch another worktree has checked out is refused,
+  but `git branch -f` and `git update-ref` on it run and move that worktree's `HEAD`.
+- **Tags and remotes**: a tag made in one worktree is visible in the others, and a `git fetch`
+  in one updates the `origin/*` refs for all.
+- **`git config`**: writes the shared config, so every worktree reads it, unless
+  `extensions.worktreeConfig` is set and the value is written with `--worktree`.
+- **Hooks**: hook files live in the common directory (`.git/hooks`), so one worktree's hooks
+  run in the others.
+- **Objects**: `git gc --prune=now` or `git prune` in one worktree still keeps objects
+  reachable only from another worktree's `HEAD`, index or reflog.
+- **`git worktree prune`**: run in one worktree, it drops the administrative entries for
+  worktrees whose directories are gone, for every worktree.
+- **rerere**: the cache is in the common directory, so a resolution committed in one worktree
+  auto-applies to the same conflict in another.
+- Per worktree, not shared: `HEAD`, the index, the working files, and in-progress state such
+  as `MERGE_HEAD` and rebase state.
+
 ## Choosing the pool
 
 quarkd makes one pool for the daemon (`crates/quarkd/src/native_worktrees.rs`), chosen by `QUARK_WORKTREE_POOL`:
