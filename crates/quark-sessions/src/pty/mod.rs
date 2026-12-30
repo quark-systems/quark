@@ -282,7 +282,15 @@ impl SessionBackend for PtySupervisor {
     async fn input(&self, id: &SessionId, bytes: &[u8]) -> Result<()> {
         let s = self.get(id)?;
         if !s.info.lock().unwrap().alive {
-            return Err(CoreError::Refused("the program has exited".into()));
+            // The kind stays `Refused`, as callers decide by it.
+            // Only the exit code is named here; the last screen
+            // lines belong to the caller, which redacts them.
+            let code = s.info.lock().unwrap().exit_code;
+            return Err(CoreError::Refused(format!(
+                "the program has exited (exit code {})",
+                code.map(|c| c.to_string())
+                    .unwrap_or_else(|| "unknown".into())
+            )));
         }
         let bytes = bytes.to_vec();
         tokio::task::spawn_blocking(move || {

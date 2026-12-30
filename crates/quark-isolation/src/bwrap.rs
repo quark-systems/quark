@@ -178,6 +178,15 @@ pub fn process_only_argv(exe: &Path, cwd: &Path, opts: ProcessOnlyOptions) -> Ve
     a
 }
 
+/// The process-only flags, running `true`: the first probe of
+/// [`check_process_only`](crate::check_process_only), asking only
+/// for the namespaces and mounts `process_only_argv` itself uses.
+pub(crate) fn process_only_probe_command(exe: &Path) -> Vec<String> {
+    let mut a = process_only_argv(exe, Path::new("/"), ProcessOnlyOptions::default());
+    a.push("/bin/true".into());
+    a
+}
+
 /// The process-only flags, running a check that the PID namespace
 /// is new: inside, `readlink /proc/self/ns/pid` must differ from
 /// the host's (passed as `$1`), and `/proc/1/ns/pid` inside must be

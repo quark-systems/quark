@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 regex = "1"
+vt100 = "0.16"
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

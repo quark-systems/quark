@@ -11613,6 +11613,716 @@ async fn process_only_fake_wrap_failure_falls_back_with_the_reason() {
     );
 }
 
+/// A stand-in `bwrap` for the wrapped start: it fails in bwrap
+/// itself (the mount-list race) on agent invocations, per `mode`,
+/// and otherwise runs the command after `--`, like a real bwrap
+/// that made no namespace. The real wrapper (outer script, start
+/// start token) is used, so the retry and the fallback are exercised.
+#[cfg(target_os = "linux")]
+struct FakeBwrapIsolation {
+    exe: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait::async_trait]
+impl quark_core::Isolation for FakeBwrapIsolation {
+    fn modes(&self) -> Vec<quark_core::IsolationMode> {
+        vec![quark_core::IsolationMode::Native]
+    }
+    async fn wrap(
+        &self,
+        spec: &quark_core::isolation::ProcessSpec,
+    ) -> quark_core::Result<(Vec<String>, std::collections::BTreeMap<String, String>)> {
+        Ok((spec.argv.clone(), spec.env.clone()))
+    }
+    async fn wrap_process_only_at(
+        &self,
+        spec: &quark_core::isolation::ProcessSpec,
+        _exe: &std::path::Path,
+    ) -> quark_core::Result<(Vec<String>, std::collections::BTreeMap<String, String>)> {
+        let iso = quark_isolation::HostIsolation::new(quark_isolation::Sandbox::Bubblewrap(
+            self.exe.clone(),
+        ));
+        <quark_isolation::HostIsolation as quark_core::Isolation>::wrap_process_only_at(
+            &iso, spec, &self.exe,
+        )
+        .await
+    }
+    async fn process_only_exe(&self) -> Result<PathBuf, String> {
+        Ok(self.exe.clone())
+    }
+    async fn check_process_only(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Write a stand-in script through a child process, so the file
+/// is closed (and executable) before any test runs it: writing
+/// it from this process and running it at once races with
+/// another thread's child still holding it open ("Text file busy").
+fn write_script(path: &std::path::Path, script: impl AsRef<str>) {
+    use std::io::Write;
+    let mut sh = std::process::Command::new("sh")
+        .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = sh.stdin.take().unwrap();
+    stdin.write_all(script.as_ref().as_bytes()).unwrap();
+    drop(stdin);
+    assert!(sh.wait().unwrap().success(), "writing {}", path.display());
+}
+
+#[cfg(target_os = "linux")]
+async fn fake_bwrap_supervisor(env: &Env, mode: &str) -> (Supervisor, PathBuf) {
+    let mut config = env.config();
+    let file = env.dir.path().join("process-only.json");
+    config.process_only_file = Some(file.clone());
+    quark_supervisor::process_only::write(&file, true).unwrap();
+    let count = env.dir.path().join("bwrap-count");
+    let exe = env.dir.path().join("fake-bwrap");
+    let body = match mode {
+        "bwrap_line" => format!(
+            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\nn=$(cat {count} 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > {count}\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec sh -c \"$5\" sh \"$7\" sh -c 'echo \"bwrap: agent says so\"; echo ran >> {dir}/fake-ran; exit 1'\n",
+            count = count.display(),
+            dir = env.dir.path().display(),
+        ),
+        "ssh_once" => format!(
+            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\nn=$(cat {count} 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > {count}\nfor fd in 3 4 5 6 7 8 9; do if [ -r /dev/fd/$fd ]; then c=$(wc -c <&$fd 2>/dev/null || echo 0); echo \"fd$fd:$c\" >> {dir}/ssh-fds-$n; fi; done\nif [ \"$n\" -eq 1 ]; then echo 'bwrap: Cannot bind mount /oldroot/ on /newroot/' >&2; exit 1; fi\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec \"$@\"\n",
+            count = count.display(),
+            dir = env.dir.path().display(),
+        ),
+        "exit_now" => format!(
+            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\nn=$(cat {count} 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > {count}\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec sh -c \"$5\" sh \"$7\" sh -c 'echo ran >> {dir}/fake-ran; exit 1'\n",
+            count = count.display(),
+            dir = env.dir.path().display(),
+        ),
+        "no_claim" => format!(
+            "#!/bin/sh\nn=$(cat {count} 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > {count}\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexit 1\n",
+            count = count.display(),
+        ),
+        "dir_token" => format!(
+            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\nn=$(cat {count} 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > {count}\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nrm -f \"$7\"; mkdir \"$7\"\nexec \"$@\"\n",
+            count = count.display(),
+        ),
+        _ => format!(
+            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\nn=$(cat {count} 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > {count}\nfor a in \"$@\"; do case \"$a\" in */agent.sh) agent=1;; esac; done\nif [ -n \"$agent\" ]; then\n  if [ \"{mode}\" = \"always\" ] || {{ [ \"{mode}\" = \"once\" ] && [ \"$n\" -eq 1 ]; }}; then echo 'bwrap: Cannot bind mount /oldroot/ on /newroot/: Unable to remount recursively with correct flags: Invalid argument' >&2; exit 1; fi\nfi\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec \"$@\"\n",
+            count = count.display(),
+            mode = mode,
+        ),
+    };
+    write_script(&exe, body);
+    let sup = env
+        .supervisor_with_isolation(
+            Arc::new(PtySupervisor::new()),
+            config,
+            Arc::new(FakeBwrapIsolation { exe }),
+        )
+        .await;
+    (sup, file)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_only_wrapped_start_retried_once_runs_the_agent_once() {
+    let env = Env::new();
+    let (sup, _file) = fake_bwrap_supervisor(&env, "once").await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    let g = w.current.unwrap();
+    assert_eq!(g.process_only, Some(true));
+    // The agent logged exactly one start, despite two bwrap tries.
+    eventually("the agent to log its start", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l.starts_with("args:"))
+    })
+    .await;
+    let starts = received(&env, "t1", &g.id)
+        .iter()
+        .filter(|l| l.starts_with("args:"))
+        .count();
+    assert_eq!(starts, 1, "agent started {starts} times");
+    assert!(
+        !process_only_warning(&sup, &p, &t)
+            .iter()
+            .any(|r| r.contains("process-only")),
+        "warnings: {:?}",
+        process_only_warning(&sup, &p, &t)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_only_wrapped_start_always_failing_falls_back_unwrapped_once() {
+    let env = Env::new();
+    let (sup, _file) = fake_bwrap_supervisor(&env, "always").await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    let g = w.current.unwrap();
+    assert_eq!(g.process_only, Some(false));
+    let warnings = process_only_warning(&sup, &p, &t);
+    let warning = warnings
+        .iter()
+        .find(|r| r.contains("could not start the wrapper after 3 tries"))
+        .unwrap_or_else(|| panic!("warnings: {warnings:?}"));
+    // The warning carries bwrap's own last line, as plain text:
+    // no terminal control codes from the screen.
+    assert!(warning.contains("Cannot bind mount"), "warning: {warning}");
+    assert!(
+        !warning.chars().any(|c| c.is_control() && c != '\n'),
+        "warning has control codes: {warning:?}"
+    );
+    // Three wrapped tries (the PTY scope may re-run a command
+    // that ends before its scope is active; the token stops it
+    // running the agent again), then one unwrapped start.
+    let tries: usize = std::fs::read_to_string(env.dir.path().join("bwrap-count"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(tries >= 3, "wrapped tries: {tries}");
+    eventually("the unwrapped agent to log its start", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l.starts_with("args:"))
+    })
+    .await;
+    let starts = received(&env, "t1", &g.id)
+        .iter()
+        .filter(|l| l.starts_with("args:"))
+        .count();
+    assert_eq!(starts, 1, "agent started {starts} times");
+    // No token file or directory is left behind.
+    assert!(
+        !std::fs::read_dir(&g.dir).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("start-token-")),
+        "token left in {}",
+        g.dir.display()
+    );
+}
+
+fn agent_starts(env: &Env, generation: &str) -> usize {
+    received(env, "t1", generation)
+        .iter()
+        .filter(|l| l.starts_with("args:"))
+        .count()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_only_wrapped_agent_that_ends_by_itself_starts_once_even_after_waiting() {
+    let env = Env::new();
+    let (sup, _file) = fake_bwrap_supervisor(&env, "never").await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    let g = w.current.unwrap();
+    assert_eq!(g.process_only, Some(true));
+    eventually("the agent to log its start", async || {
+        agent_starts(&env, &g.id) == 1
+    })
+    .await;
+    sup.steer(&p, &t, "/exit", None).await.unwrap();
+    eventually("the generation ended", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .is_some_and(|g| g.exited.is_some())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        agent_starts(&env, &g.id),
+        1,
+        "agent started again after ending"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_only_wrapped_agent_that_ends_after_a_stop_starts_once() {
+    let env = Env::new();
+    let (sup, _file) = fake_bwrap_supervisor(&env, "never").await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    let g = w.current.unwrap();
+    assert_eq!(g.process_only, Some(true));
+    eventually("the agent to log its start", async || {
+        agent_starts(&env, &g.id) == 1
+    })
+    .await;
+    sup.cancel(&p, &t).await.unwrap();
+    eventually("the generation ended", async || {
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .is_some_and(|g| g.exited.is_some())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        agent_starts(&env, &g.id),
+        1,
+        "agent started again after a stop"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_only_agent_printing_bwrap_and_exiting_1_is_not_started_again() {
+    let env = Env::new();
+    let (sup, _file) = fake_bwrap_supervisor(&env, "bwrap_line").await;
+    // The agent runs once, prints a `bwrap:` line and exits 1:
+    // spawn fails at the brief, but the wrapped start itself
+    // must not be tried again.
+    let _ = sup.spawn(env.request("t1")).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    // The agent ran exactly once, however many times the start
+    // command itself was invoked (the PTY scope's direct restart
+    // re-runs the same command with the same token; the token
+    // stops the agent from running again).
+    let ran = std::fs::read_to_string(env.dir.path().join("fake-ran")).unwrap_or_default();
+    assert_eq!(ran.lines().count(), 1, "agent ran {ran:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_only_agent_that_ends_at_once_is_not_started_again() {
+    // The agent claims its token, then ends at once on its own,
+    // before the PTY scope is active. A direct re-run of the same
+    // command (the scope's fallback, or a supervisor retry) must
+    // not run the agent again: the token is already claimed.
+    let env = Env::new();
+    let (sup, _file) = fake_bwrap_supervisor(&env, "exit_now").await;
+    let _ = sup.spawn(env.request("t1")).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let ran = std::fs::read_to_string(env.dir.path().join("fake-ran")).unwrap_or_default();
+    assert_eq!(ran.lines().count(), 1, "agent ran {ran:?}");
+}
+
+/// A session whose program has already ended: `input` answers
+/// with the service's text (which carries the value on the
+/// screen), `list` names the exit code, and `snapshot` replays
+/// the screen. The supervisor must rebuild the reason from
+/// those, not pass the service's text on.
+struct EarlyExitBackend {
+    screen: Vec<u8>,
+    size: quark_core::session::TermSize,
+    exit_code: Option<i32>,
+    fail_snapshot: bool,
+    fail_list: bool,
+    alive: bool,
+    info: std::sync::Mutex<Option<quark_core::session::SessionInfo>>,
+}
+
+struct EmptyStream;
+#[async_trait::async_trait]
+impl quark_core::session::OutputStream for EmptyStream {
+    async fn next(&mut self) -> Option<quark_core::session::Output> {
+        None
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionBackend for EarlyExitBackend {
+    fn name(&self) -> &'static str {
+        "early-exit"
+    }
+    async fn create(
+        &self,
+        spec: &SessionSpec,
+    ) -> quark_core::Result<quark_core::session::SessionInfo> {
+        let info = quark_core::session::SessionInfo {
+            id: quark_core::session::SessionId("early-1".into()),
+            name: spec.name.clone(),
+            task: spec.task.clone(),
+            alive: self.alive,
+            exit_code: self.exit_code,
+            pid: None,
+        };
+        *self.info.lock().unwrap() = Some(info.clone());
+        Ok(info)
+    }
+    async fn attach(
+        &self,
+        _id: &quark_core::session::SessionId,
+    ) -> quark_core::Result<Box<dyn quark_core::session::OutputStream>> {
+        Ok(Box::new(EmptyStream))
+    }
+    async fn input(
+        &self,
+        _id: &quark_core::session::SessionId,
+        _bytes: &[u8],
+    ) -> quark_core::Result<()> {
+        // The service's own text, with the screen's value in it.
+        let text = String::from_utf8_lossy(&self.screen).into_owned();
+        Err(CoreError::Refused(format!(
+            "the program has exited (exit code {}): {text}",
+            self.exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "unknown".into())
+        )))
+    }
+    async fn resize(
+        &self,
+        _id: &quark_core::session::SessionId,
+        _size: quark_core::session::TermSize,
+    ) -> quark_core::Result<()> {
+        Ok(())
+    }
+    async fn snapshot(
+        &self,
+        _id: &quark_core::session::SessionId,
+    ) -> quark_core::Result<quark_core::session::Snapshot> {
+        if self.fail_snapshot {
+            return Err(CoreError::Backend("no snapshot".into()));
+        }
+        Ok(quark_core::session::Snapshot {
+            size: self.size,
+            bytes: self.screen.clone(),
+        })
+    }
+    async fn kill(&self, _id: &quark_core::session::SessionId) -> quark_core::Result<()> {
+        Ok(())
+    }
+    async fn list(&self) -> quark_core::Result<Vec<quark_core::session::SessionInfo>> {
+        if self.fail_list {
+            return Err(CoreError::Backend("host out of reach".into()));
+        }
+        Ok(self.info.lock().unwrap().clone().into_iter().collect())
+    }
+}
+
+fn early_exit_backend(
+    screen: &str,
+    cols: u16,
+    exit_code: Option<i32>,
+    fail_snapshot: bool,
+) -> EarlyExitBackend {
+    EarlyExitBackend {
+        screen: screen.as_bytes().to_vec(),
+        size: quark_core::session::TermSize { cols, rows: 24 },
+        exit_code,
+        fail_snapshot,
+        fail_list: false,
+        alive: false,
+        info: std::sync::Mutex::new(None),
+    }
+}
+
+async fn spawn_early_exit(env: &Env, backend: EarlyExitBackend) -> CoreError {
+    let sup = env.supervisor(Arc::new(backend)).await;
+    sup.spawn(env.request("t1")).await.unwrap_err()
+}
+
+#[tokio::test]
+async fn early_exit_reason_names_the_code_and_harmless_line_not_the_value() {
+    quark_redact::remember("plainvalue-Kq83zt-1");
+    let env = Env::new();
+    let err = spawn_early_exit(
+        &env,
+        early_exit_backend(
+            "plainvalue-Kq83zt-1\nlast harmless line\n",
+            80,
+            Some(3),
+            false,
+        ),
+    )
+    .await;
+    let msg = err.to_string();
+    assert!(matches!(err, CoreError::Refused(_)), "{err:?}");
+    assert!(msg.contains("exit code 3"), "{msg}");
+    assert!(msg.contains("last harmless line"), "{msg}");
+    assert!(!msg.contains("plainvalue-Kq83zt-1"), "{msg}");
+    // The service's text is not passed on, twice or at all.
+    assert_eq!(msg.matches("the program has exited").count(), 1, "{msg}");
+}
+
+#[tokio::test]
+async fn early_exit_reason_strikes_a_value_wider_than_the_row() {
+    let value = "plainvalue-Kq83zt-1-AAAAAAAAAAAAAAAAAAAA";
+    quark_redact::remember(value);
+    let env = Env::new();
+    let err = spawn_early_exit(
+        &env,
+        early_exit_backend(
+            &format!("{value}\nlast harmless line\n"),
+            20,
+            Some(3),
+            false,
+        ),
+    )
+    .await;
+    let msg = err.to_string();
+    assert!(msg.contains("exit code 3"), "{msg}");
+    assert!(msg.contains("last harmless line"), "{msg}");
+    assert!(!msg.contains(value), "{msg}");
+    // Neither in one piece nor in parts: no row of the wrapped
+    // value survives.
+    for part in [
+        "plainvalue-Kq83zt-1",
+        "AAAAAAAAAAAAAAAAAAAA",
+        "plainvalue",
+        "Kq83zt",
+    ] {
+        assert!(!msg.contains(part), "part {part} in {msg}");
+    }
+}
+
+#[tokio::test]
+async fn early_exit_reason_redacts_a_key_over_several_lines() {
+    let env = Env::new();
+    let err = spawn_early_exit(
+        &env,
+        early_exit_backend(
+            "-----BEGIN PRIVATE KEY-----\nsecret-middle-line-xyz\n-----END PRIVATE KEY-----\nlast harmless line\n",
+            80,
+            Some(2),
+            false,
+        ),
+    )
+    .await;
+    let msg = err.to_string();
+    assert!(msg.contains("exit code 2"), "{msg}");
+    assert!(msg.contains("last harmless line"), "{msg}");
+    assert!(!msg.contains("secret-middle-line-xyz"), "{msg}");
+    assert!(!msg.contains("BEGIN PRIVATE KEY"), "{msg}");
+}
+
+#[tokio::test]
+async fn early_exit_reason_without_a_snapshot_is_the_plain_sentence() {
+    quark_redact::remember("plainvalue-Kq83zt-1");
+    let env = Env::new();
+    let err = spawn_early_exit(
+        &env,
+        early_exit_backend(
+            "plainvalue-Kq83zt-1\nlast harmless line\n",
+            80,
+            Some(3),
+            true,
+        ),
+    )
+    .await;
+    // Only the plain sentence: no screen lines, no value, and
+    // not the service's text.
+    let msg = err.to_string();
+    assert!(
+        msg.contains("the program has exited (exit code 3)"),
+        "{msg}"
+    );
+    assert!(!msg.contains("last harmless line"), "{msg}");
+    assert!(!msg.contains("plainvalue-Kq83zt-1"), "{msg}");
+    assert_eq!(msg.matches("the program has exited").count(), 1, "{msg}");
+}
+
+#[tokio::test]
+async fn early_exit_reason_with_an_unreadable_list_redacts_the_service_text_once() {
+    quark_redact::remember("plainvalue-Kq83zt-1");
+    let env = Env::new();
+    let mut backend = early_exit_backend(
+        "plainvalue-Kq83zt-1\nlast harmless line\n",
+        80,
+        Some(3),
+        false,
+    );
+    backend.fail_list = true;
+    let err = spawn_early_exit(&env, backend).await;
+    let msg = err.to_string();
+    // Whether the program ended cannot be told: the service's
+    // text is passed on, redacted, with its kind named once.
+    assert_eq!(msg.matches("refused:").count(), 1, "{msg}");
+    assert!(!msg.contains("plainvalue-Kq83zt-1"), "{msg}");
+    assert!(
+        msg.contains("the program has exited (exit code 3)"),
+        "{msg}"
+    );
+}
+
+#[tokio::test]
+async fn early_exit_reason_for_a_live_session_redacts_the_service_text_once() {
+    quark_redact::remember("plainvalue-Kq83zt-1");
+    let env = Env::new();
+    let mut backend = early_exit_backend(
+        "plainvalue-Kq83zt-1\nlast harmless line\n",
+        80,
+        Some(3),
+        false,
+    );
+    backend.alive = true;
+    let err = spawn_early_exit(&env, backend).await;
+    let msg = err.to_string();
+    assert_eq!(msg.matches("refused:").count(), 1, "{msg}");
+    assert!(!msg.contains("plainvalue-Kq83zt-1"), "{msg}");
+    assert!(
+        msg.contains("the program has exited (exit code 3)"),
+        "{msg}"
+    );
+}
+
+#[tokio::test]
+async fn early_exit_reason_from_a_real_pty_strikes_a_value_that_wraps() {
+    // Through the real PTY service: the snapshot is a repaint of
+    // the screen, and a value wider than the row wraps there.
+    let value = "plainvalue-Kq83zt-1-AAAAAAAAAAAAAAAAAAAA";
+    quark_redact::remember(value);
+    let env = Env::new();
+    write_script(
+        &env.agent,
+        format!("#!/bin/sh\necho '{value}'\necho 'last harmless line'\nexit 3\n"),
+    );
+    let mut config = env.config();
+    config.size = quark_core::session::TermSize { cols: 20, rows: 10 };
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await;
+    let err = sup.spawn(env.request("t1")).await.unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("exit code 3"), "{msg}");
+    assert!(msg.contains("last harmless line"), "{msg}");
+    assert!(!msg.contains(value), "{msg}");
+    for part in [
+        "plainvalue-Kq83zt-1",
+        "AAAAAAAAAAAAAAAAAAAA",
+        "plainvalue",
+        "Kq83zt",
+    ] {
+        assert!(!msg.contains(part), "part {part} in {msg}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_only_token_replaced_by_a_directory_fails_the_launch() {
+    // The claim answers Unknown (a directory, not a missing
+    // file): end the session, start nothing more, fail the
+    // launch with a plain reason.
+    let env = Env::new();
+    let (sup, _file) = fake_bwrap_supervisor(&env, "dir_token").await;
+    let err = sup.spawn(env.request("t1")).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("could not tell whether the wrapped start ran its agent"),
+        "err: {err}"
+    );
+    // The agent never ran: no generation dir got a received log.
+    let mut found = Vec::new();
+    let mut stack = vec![env.dir.path().join("state")];
+    while let Some(d) = stack.pop() {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push(e.path());
+                } else if e.file_name() == "received" {
+                    found.push(e.path());
+                }
+            }
+        }
+    }
+    assert!(found.is_empty(), "agent ran: {found:?}");
+    // The claim failed, so the supervisor started nothing more:
+    // at most the one try, plus a PTY-scope re-run of that same
+    // command (which the token stops from running the agent).
+    let tries: usize = std::fs::read_to_string(env.dir.path().join("bwrap-count"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!((1..=2).contains(&tries), "wrapped tries: {tries}");
+    // No token file or folder of ours is left behind except the
+    // directory that replaced the token (product code never
+    // removes a directory).
+    let mut leftovers = Vec::new();
+    let mut stack = vec![env.dir.path().join("state")];
+    while let Some(d) = stack.pop() {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    if e.file_name().to_string_lossy().starts_with("start-token-") {
+                        leftovers.push((e.path(), true));
+                    }
+                    stack.push(e.path());
+                } else if e.file_name().to_string_lossy().starts_with("start-token-") {
+                    leftovers.push((e.path(), false));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        leftovers.len(),
+        1,
+        "token leftovers: {leftovers:?} (expected only the directory)"
+    );
+    assert!(
+        leftovers[0].1,
+        "leftover is not the directory: {leftovers:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_only_inner_shell_that_never_claims_is_tried_again_then_unwrapped() {
+    // The wrapper ends without the inner shell removing the
+    // token: the supervisor claims it (the agent did not run),
+    // tries again, and after 3 tries starts unwrapped.
+    let env = Env::new();
+    let (sup, _file) = fake_bwrap_supervisor(&env, "no_claim").await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    let g = w.current.unwrap();
+    assert_eq!(g.process_only, Some(false));
+    let warnings = process_only_warning(&sup, &p, &t);
+    assert!(
+        warnings
+            .iter()
+            .any(|r| r.contains("could not start the wrapper after 3 tries")),
+        "warnings: {warnings:?}"
+    );
+    eventually("the unwrapped agent to log its start", async || {
+        agent_starts(&env, &g.id) == 1
+    })
+    .await;
+    assert_eq!(agent_starts(&env, &g.id), 1);
+    // Three wrapped tries in all before the unwrapped start (a
+    // PTY-scope re-run of a try can add to the count).
+    let tries: usize = std::fs::read_to_string(env.dir.path().join("bwrap-count"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(tries >= 3, "wrapped tries: {tries}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_only_retried_start_reopens_the_ssh_files() {
+    let env = Env::new();
+    let (sup, _file) = fake_bwrap_supervisor(&env, "ssh_once").await;
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    let g = w.current.unwrap();
+    assert_eq!(g.process_only, Some(true));
+    eventually("the agent to log its start", async || {
+        agent_starts(&env, &g.id) == 1
+    })
+    .await;
+    let second = env.dir.path().join("ssh-fds-2");
+    let Some(second_text) = std::fs::read_to_string(&second).ok() else {
+        eprintln!("SKIPPED process_only_retried_start_reopens_the_ssh_files: no ssh files opened on this host");
+        return;
+    };
+    let first_text = std::fs::read_to_string(env.dir.path().join("ssh-fds-1")).unwrap_or_default();
+    // The second try opened the ssh files afresh: same fds, same
+    // byte counts as the first (which consumed its copies).
+    assert_eq!(first_text, second_text, "ssh files not reopened complete");
+    assert!(second_text.contains(':'));
+}
+
 #[tokio::test]
 async fn process_only_broken_setting_file_starts_unwrapped_with_a_warning_naming_it() {
     let env = Env::new();

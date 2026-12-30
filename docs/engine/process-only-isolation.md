@@ -157,6 +157,46 @@ included files are re-presented as described above, and the test
 in `crates/quark-isolation/tests/ssh_push.rs` pushes to a bare
 repository over an sshd the test starts itself.
 
+## When a start fails in the wrapper
+
+`bwrap` copies the machine's mount list and remounts every entry
+when it sets up. If a disk, a container or a snap is mounted or
+unmounted at that moment, the start can end in `bwrap` itself
+before the agent runs, with an error about a mount that will not
+remount. That is a passing change, not a machine that cannot do
+the mode, so the supervisor tries again: at most 3 tries in all,
+waiting 200 ms after the first try and 1 second after the second,
+and the same pauses for the check.
+
+A try is repeated only when the agent provably did not run. The
+supervisor gives each try a start token: a file in the
+generation's own private directory. The agent's command is
+wrapped, before the wrapper wraps it, in a small shell that
+removes the token and execs the agent only if it removed it.
+Removing the file succeeds for exactly one of the two, the
+supervisor claiming it or the agent's shell claiming it. If the
+supervisor claims it, that try can never run the agent, now or
+later, so another try is safe; if the token is gone, the agent
+ran and it is never tried again. An exit code, or a line on the
+screen starting with `bwrap:`, decides nothing on its own: an
+agent can print that and exit 1. The shell tries nothing again
+itself; the supervisor does, and each new try opens the ssh
+files afresh. If every try is claimed, or the wait runs past
+30 seconds, the worker starts without the wrapper, by the same
+path as when the check says no: a launch warning naming the
+tries and the wrapper's last line when a try ended, or that
+the wrapper did not get ready within 30 seconds when the wait
+ran out, and `process_only: false` in the start record, so the
+record always says how the agent really runs. No token file is left behind on any way out, except
+that if a token's place has become a directory the claim answers
+"unknown": the launch fails, nothing more is started, and the
+directory is left alone.
+
+The check's first probe asks only for what the wrapper uses (a
+new user and PID namespace, the root and `/dev` binds, a fresh
+`/proc`). It does not ask for network, IPC or UTS namespaces, so
+a machine that forbids only those is still reported available.
+
 ## The check
 
 `check_process_only` does not accept "`true` exits 0". It runs the
