@@ -11739,6 +11739,204 @@ async fn access_works(sup: &Supervisor, gen: &quark_supervisor::Generation) {
     assert_eq!(text, "Run the gates.");
 }
 
+/// A session backend that, once `hold` is set, starts the session
+/// for real and then holds `create` until the test lets it go, so
+/// `Launched` is recorded late while the agent is already up.
+struct HeldCreate {
+    inner: Arc<PtySupervisor>,
+    hold: Arc<std::sync::atomic::AtomicBool>,
+    release: tokio::sync::watch::Sender<bool>,
+}
+
+impl HeldCreate {
+    fn release(&self) {
+        self.release.send_replace(true);
+    }
+}
+
+#[async_trait::async_trait]
+impl quark_core::session::SessionBackend for HeldCreate {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    async fn create(
+        &self,
+        spec: &quark_core::session::SessionSpec,
+    ) -> quark_core::Result<quark_core::session::SessionInfo> {
+        let info = self.inner.create(spec).await?;
+        if self.hold.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut released = self.release.subscribe();
+            let _ = released.wait_for(|released| *released).await;
+        }
+        Ok(info)
+    }
+    async fn attach(
+        &self,
+        id: &quark_core::session::SessionId,
+    ) -> quark_core::Result<Box<dyn quark_core::session::OutputStream>> {
+        self.inner.attach(id).await
+    }
+    async fn input(
+        &self,
+        id: &quark_core::session::SessionId,
+        bytes: &[u8],
+    ) -> quark_core::Result<()> {
+        self.inner.input(id, bytes).await
+    }
+    async fn resize(
+        &self,
+        id: &quark_core::session::SessionId,
+        size: quark_core::session::TermSize,
+    ) -> quark_core::Result<()> {
+        self.inner.resize(id, size).await
+    }
+    async fn snapshot(
+        &self,
+        id: &quark_core::session::SessionId,
+    ) -> quark_core::Result<quark_core::session::Snapshot> {
+        self.inner.snapshot(id).await
+    }
+    async fn kill(&self, id: &quark_core::session::SessionId) -> quark_core::Result<()> {
+        self.inner.kill(id).await
+    }
+    fn unknown(&self, id: &quark_core::session::SessionId) -> bool {
+        self.inner.unknown(id)
+    }
+    async fn list(&self) -> quark_core::Result<Vec<quark_core::session::SessionInfo>> {
+        self.inner.list().await
+    }
+}
+
+/// The newest generation directory (other than `except`) whose agent
+/// has written its token file.
+fn token_dir(env: &Env, except: &str) -> Option<(String, String)> {
+    let root = env.dir.path().join("state/p/t1");
+    for entry in std::fs::read_dir(&root).ok()?.flatten() {
+        let gen = entry.file_name().to_string_lossy().into_owned();
+        if gen == except {
+            continue;
+        }
+        let token = entry.path().join("token");
+        if let Ok(text) = std::fs::read_to_string(&token) {
+            if !text.trim().is_empty() {
+                return Some((gen, text.trim().to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// A call from a generation whose session is up but whose `Launched`
+/// has not been recorded yet (a slow host) is refused and records
+/// nothing; once the launch lands, the same token works and the
+/// brief is typed.
+#[tokio::test]
+async fn a_call_before_its_launch_is_recorded_is_refused_then_works() {
+    use std::sync::atomic::Ordering;
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let (release, _) = tokio::sync::watch::channel(false);
+    let held = Arc::new(HeldCreate {
+        inner: pty,
+        hold: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        release,
+    });
+    let mut config = env.config();
+    // So launches hand the worker its access token.
+    config.worker_urls = Some(quark_supervisor::WorkerUrls {
+        base: "http://127.0.0.1:9/worker".into(),
+    });
+    let sup = Arc::new(
+        env.supervisor_with(held.clone(), config)
+            .await
+            .with_memory(Arc::new(FixedMemory))
+            .with_launch_grace(std::time::Duration::from_millis(200)),
+    );
+    let (p, t) = ids("t1");
+    let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the first brief", async || {
+        received(&env, "t1", &first.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    // Hold the next `create` after the session is up: the agent
+    // writes its token, but `Launched` is not recorded until release.
+    held.hold.store(true, Ordering::SeqCst);
+    let sup2 = sup.clone();
+    let p2 = p.clone();
+    let t2 = t.clone();
+    let relaunching =
+        tokio::spawn(async move { sup2.relaunch(&p2, &t2, Relaunch::default()).await });
+    // The session is up: a new generation has written its token.
+    let (gen_id, token) = eventually_result("the new worker's token", async || {
+        token_dir(&env, &first.id)
+    })
+    .await;
+    let app = worker_app(&sup);
+    // Both early calls are answered while `create` is still held,
+    // so the refusals cannot be a race with the launch landing.
+    for event in ["ready", "turn_end"] {
+        let (s, b, _) = http_call(
+            &app,
+            axum::http::Method::POST,
+            &format!("/hooks/t1/{gen_id}/{event}"),
+            Some(&token),
+            "",
+        )
+        .await;
+        assert_eq!(s, axum::http::StatusCode::CONFLICT, "early {event}: {b}");
+        assert!(
+            b["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("does not know")),
+            "early {event}: {b}"
+        );
+    }
+    // Nothing from the new generation was recorded.
+    let events = env.log().read(Seq::ZERO, 1000).await.unwrap();
+    let recorded: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind.as_str() == quark_core::event::kinds::WORKER)
+        .filter_map(|e| e.decode::<quark_core::worker::WorkerEnvelope>().ok())
+        .filter(|e| e.generation == gen_id)
+        .collect();
+    assert!(recorded.is_empty(), "early calls recorded: {recorded:?}");
+    held.release();
+    relaunching.await.unwrap().unwrap();
+    // `Launched` is recorded before the later calls.
+    eventually("the new generation", async || {
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .is_some_and(|g| g.id == gen_id)
+    })
+    .await;
+    let gen = sup.task(&p, &t).unwrap().1.current.unwrap();
+    access_works(&sup, &gen).await;
+    eventually("the brief", async || {
+        received(&env, "t1", &gen.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+}
+
+/// `eventually` that returns what it waited for.
+async fn eventually_result<T: Send + 'static>(
+    what: &str,
+    mut f: impl AsyncFnMut() -> Option<T> + Send,
+) -> T {
+    for _ in 0..100 {
+        if let Some(v) = f().await {
+            return v;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}")
+}
+
 /// Park the first generation in review, then wake it by a message.
 /// Returns the first and woken generations.
 async fn park_and_wake(

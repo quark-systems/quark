@@ -237,6 +237,8 @@ pub struct Recorder {
     pending_form_cancels: Mutex<HashMap<(TaskId, String, String), String>>,
     /// The clock `END_GRACE` is measured against; injectable for tests.
     now: Arc<dyn Fn() -> SystemTime + Send + Sync>,
+    /// How long `binding_of` waits for a launch to be recorded.
+    launch_grace: Duration,
 }
 
 impl Recorder {
@@ -251,12 +253,19 @@ impl Recorder {
             pending_form_answers: Mutex::new(HashMap::new()),
             pending_form_cancels: Mutex::new(HashMap::new()),
             now: Arc::new(SystemTime::now),
+            launch_grace: LAUNCH_GRACE,
         }
     }
 
     /// Replaces the clock the end grace is measured against.
     pub fn with_clock(mut self, now: Arc<dyn Fn() -> SystemTime + Send + Sync>) -> Self {
         self.now = now;
+        self
+    }
+
+    /// Replaces the launch grace. For tests.
+    pub fn with_launch_grace(mut self, grace: Duration) -> Self {
+        self.launch_grace = grace;
         self
     }
 
@@ -540,7 +549,7 @@ impl Recorder {
     /// host a round trip away, so a generation not bound yet is given
     /// [`LAUNCH_GRACE`] to appear before the binding is taken as it stands.
     pub async fn binding_of(&self, task: &TaskId, generation: &str) -> Result<Binding> {
-        let deadline = tokio::time::Instant::now() + LAUNCH_GRACE;
+        let deadline = tokio::time::Instant::now() + self.launch_grace;
         loop {
             let found = self.tasks.binding(task).await?;
             let bound = found.as_ref().is_some_and(|b| b.generation == generation);
@@ -579,7 +588,7 @@ impl Recorder {
             (prev.token_hash.clone(), prev.ended_at)
         } else {
             return Err(CoreError::Refused(format!(
-                "worker generation {} on task {} was never launched; stop working on it",
+                "Quark does not know worker generation {} on task {} yet; try again shortly, and stop if this goes on",
                 who.generation, who.task
             )));
         };
@@ -1032,14 +1041,18 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn never_launched_and_legacy_previous_generations() {
         let (rec, _, _) = rec_at(1000, Binding::live("p", "g2", Some(hash_token("tok-g2"))));
-        assert!(matches!(
-            rec.authorize(
+        // Still refused, but the words do not tell an early worker to
+        // stop: it may be a launch not yet recorded.
+        let err = rec
+            .authorize(
                 &WorkerIdentity::new("t1", "ghost").with_token("tok-g2"),
-                Access::Report
+                Access::Report,
             )
-            .await,
-            Err(CoreError::Refused(_))
-        ));
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Refused(_)), "{err}");
+        assert!(err.to_string().contains("does not know"), "{err}");
+        assert!(!err.to_string().contains("stop working"), "{err}");
         // A previous generation launched before tokens: generation id
         // alone passes the gate, as before.
         let mut b = Binding::live("p", "g2", Some(hash_token("tok-g2")));
