@@ -11625,9 +11625,9 @@ async fn process_only_wrapped_worker_lives_past_the_spawning_thread() {
     let (sup, _file) = real_supervisor(&env, Arc::new(PtySupervisor::new()), Some(true)).await;
     let w = sup.spawn(env.request("t1")).await.unwrap();
     assert_eq!(w.current.unwrap().process_only, Some(true));
-    // The PTY supervisor starts sessions on a blocking thread that
-    // ends after about 10 seconds idle; --die-with-parent would kill
-    // the worker with it. Wait past that and confirm it is alive.
+    // Sessions are started on a thread that lives as long as the
+    // program, so a wrapped worker should live past the old
+    // 10-second mark. Wait past that and confirm it is alive.
     tokio::time::sleep(Duration::from_secs(11)).await;
     let (p, t) = ids("t1");
     assert!(

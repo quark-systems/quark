@@ -170,29 +170,102 @@ fn check_size(size: TermSize) -> Result<()> {
     Ok(())
 }
 
+/// Locks `m`, taking over the guard from a poisoned lock instead of
+/// panicking: a panic while holding it must not lose the exit record.
+fn lock_poisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Ends a program whose session never came into being (the caller went
+/// away, or `create` failed after the program started), the way `kill`
+/// ends one but without the grace period: the whole process group or
+/// scope, then reaped.
+fn end_abandoned(child: &mut std::process::Child, pid: Pid, scope: Option<String>) {
+    match scope {
+        Some(unit) => {
+            if !scope::kill_scoped_program(pid, Signal::KILL) {
+                scope::kill_scope(&unit, "KILL");
+            }
+        }
+        None => {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+    }
+    // The group or scope kill can find nothing when the child is not
+    // the leader of its process group yet (a scoped start that timed
+    // out still waiting for its scope): kill the child itself too, so
+    // `wait` cannot block while the program goes on to start.
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Reads a session's output until its program is gone, then records the
-/// exit.
-fn pump(session: Weak<Session>, mut master: std::fs::File, mut child: std::process::Child) {
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        // EIO is how Linux reports that every program-side descriptor closed.
-        let n = match master.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        let Some(s) = session.upgrade() else { break };
-        let mut screen = s.screen.lock().unwrap();
-        screen.process(&buf[..n]);
-        let _ = s.tx.send(Chunk::bytes(buf[..n].to_vec()));
+/// exit. A panic in the reading part (a poisoned lock, say) is caught
+/// and logged without any screen content; reading then continues,
+/// throwing the bytes away, so a program that keeps printing does not
+/// block on a full terminal, and the thread still waits for the child
+/// in every case.
+fn pump(session: Weak<Session>, master: std::fs::File, child: std::process::Child) {
+    pump_inner(session, master, child, false)
+}
+
+#[cfg(test)]
+fn pump_panicking_first_read(
+    session: Weak<Session>,
+    master: std::fs::File,
+    child: std::process::Child,
+) {
+    pump_inner(session, master, child, true)
+}
+
+fn pump_inner(
+    session: Weak<Session>,
+    mut master: std::fs::File,
+    mut child: std::process::Child,
+    panic_first_read: bool,
+) {
+    let panic_first_read = std::cell::Cell::new(panic_first_read);
+    let read_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            // EIO is how Linux reports that every program-side descriptor closed.
+            let n = match master.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            if panic_first_read.replace(false) {
+                panic!("forced panic in the reading part");
+            }
+            let Some(s) = session.upgrade() else { break };
+            let mut screen = s.screen.lock().unwrap();
+            screen.process(&buf[..n]);
+            let _ = s.tx.send(Chunk::bytes(buf[..n].to_vec()));
+        }
+    }));
+    if read_result.is_err() {
+        tracing::warn!("reading a session's output panicked: discarding the rest of its output");
+        // Keep draining, without a lock or the screen, until the end
+        // of the output or an error, and stop when the session is gone.
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match master.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if session.upgrade().is_none() {
+                        break;
+                    }
+                }
+            }
+        }
     }
     let code = child
         .wait()
         .ok()
         .and_then(|st| st.code().or_else(|| st.signal().map(|sig| 128 + sig)));
     if let Some(s) = session.upgrade() {
-        let _screen = s.screen.lock().unwrap();
+        let _screen = lock_poisoned(&s.screen);
         {
-            let mut info = s.info.lock().unwrap();
+            let mut info = lock_poisoned(&s.info);
             info.alive = false;
             info.exit_code = code;
         }
@@ -213,17 +286,69 @@ impl SessionBackend for PtySupervisor {
         }
         let spec = spec.clone();
         let scope = scope::available().then(scope::next_session_unit_name);
-        let spawned = tokio::task::spawn_blocking(move || {
-            spawn::spawn(&spec, scope.as_deref()).map(|s| (s, spec, scope))
-        })
-        .await
-        .map_err(|e| CoreError::Backend(e.to_string()))?
-        .map_err(|e| CoreError::Backend(format!("starting the program: {e}")))?;
-        let (spawned, spec, scope) = spawned;
-        let scope = scope.filter(|_| spawned.scoped);
         let n = self.inner.next.fetch_add(1, Ordering::Relaxed) + 1;
         let id = SessionId(format!("pty-{}-{n}", std::process::id()));
-        let pid = Pid::from_child(&spawned.child);
+        // The whole of `spawn::spawn` runs on the session's own thread,
+        // named `pty <id>`, which lives exactly as long as the program.
+        // That matters for `--die-with-parent`: bubblewrap ties the flag
+        // to the thread that started it, so the thread that started the
+        // program must outlive it. `create` only waits on a oneshot,
+        // never a blocking wait on a tokio thread.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let thread_spec = spec.clone();
+        std::thread::Builder::new()
+            .name(format!("pty {}", id.0))
+            .spawn(move || {
+                let spec = thread_spec;
+                let mut spawned = match spawn::spawn(&spec, scope.as_deref()) {
+                    Ok(spawned) => spawned,
+                    Err(e) => {
+                        let _ = started_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let pid = Pid::from_child(&spawned.child);
+                let scope = scope.filter(|_| spawned.scoped);
+                // One clone for the session (input, resize), one for
+                // reading. If either fails the program has started but
+                // no session can take it, so end it here and reap it.
+                let clones = spawned
+                    .master
+                    .try_clone()
+                    .and_then(|reader| spawned.master.try_clone().map(|master| (reader, master)));
+                let (reader, master) = match clones {
+                    Ok(clones) => clones,
+                    Err(e) => {
+                        end_abandoned(&mut spawned.child, pid, scope);
+                        let _ = started_tx.send(Err(e));
+                        return;
+                    }
+                };
+                if let Err(Ok((pid, scope, _master))) =
+                    started_tx.send(Ok((pid, scope.clone(), master)))
+                {
+                    // `create` has gone away: end the program instead
+                    // of leaving it running with no session.
+                    end_abandoned(&mut spawned.child, pid, scope);
+                    return;
+                }
+                match ready_rx.blocking_recv() {
+                    Ok(weak) => pump(weak, reader, spawned.child),
+                    // `create` failed after the program started: end
+                    // it, as `kill` would, and reap it.
+                    Err(_) => end_abandoned(&mut spawned.child, pid, scope),
+                }
+            })
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        let (pid, scope, master) = started_rx
+            .await
+            .map_err(|_| {
+                CoreError::Backend(
+                    "starting the program: the session thread ended before reporting".into(),
+                )
+            })?
+            .map_err(|e| CoreError::Backend(format!("starting the program: {e}")))?;
         let info = SessionInfo {
             id: id.clone(),
             name: spec.name.clone(),
@@ -232,10 +357,6 @@ impl SessionBackend for PtySupervisor {
             exit_code: None,
             pid: Some(pid.as_raw_nonzero().get() as u32),
         };
-        let reader = spawned
-            .master
-            .try_clone()
-            .map_err(|e| CoreError::Backend(e.to_string()))?;
         let session = Arc::new(Session {
             info: Mutex::new(info.clone()),
             screen: Mutex::new(vt100::Parser::new(
@@ -244,17 +365,24 @@ impl SessionBackend for PtySupervisor {
                 SCROLLBACK,
             )),
             tx: broadcast::channel(CHANNEL).0,
-            master: Mutex::new(spawned.master),
+            master: Mutex::new(master),
             pid,
             scope,
         });
         let weak = Arc::downgrade(&session);
-        let child = spawned.child;
-        std::thread::Builder::new()
-            .name(format!("pty {}", id.0))
-            .spawn(move || pump(weak, reader, child))
-            .map_err(|e| CoreError::Backend(e.to_string()))?;
-        self.inner.sessions.lock().unwrap().insert(id, session);
+        self.inner
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(id.clone(), session);
+        if ready_tx.send(weak).is_err() {
+            // The session's thread died before it could read: take the
+            // session back out, so no session is left without a pump.
+            self.inner.sessions.lock().unwrap().remove(&id);
+            return Err(CoreError::Backend(
+                "starting the program: the session thread ended before reporting".into(),
+            ));
+        }
         Ok(info)
     }
 
