@@ -20,6 +20,7 @@ page lists every merged pull request.
 - Quark Cloud now says publicly which sign-in parameters it supports, so apps can ask before they sign in.
 - The agents list for a Project now shows what started each agent and who is accountable for it, newest first. Agents started before this change are not in the list, and a later change of owner does not rewrite what was recorded.
 - On Linux, a Quark-wide setting (off by default) now starts workers on this machine in a wrapper that gives each worker its own process list (its own PID namespace and fresh `/proc`) while files and network stay as they are. It stops accidents between workers, not a worker that means harm. A running worker keeps how it started; its next generation follows the setting. If the wrapper cannot be used on the machine, the worker starts as before and the reason is shown. If the wrapper fails to start because a disk or container was mounted at that moment, Quark tries again a few times, then starts without it and shows the reason. Workers on worker hosts and the coordinator are not wrapped.
+- On Linux, a program started in its own systemd scope gets its arguments exactly as written, so starts with an own process list no longer fail on some systems.
 
 - A pull request that was a draft and then marked ready no longer merges by itself after a new push changes it: Quark holds the merge, tells the coordinator what changed, and merges again once the coordinator releases the new head or the worker pushes the approved change back. A rebase of the same change still merges as before.
 

@@ -11656,6 +11656,66 @@ impl quark_core::Isolation for FakeBwrapIsolation {
     }
 }
 
+/// How many times the stand-in wrapper actually ran: one line per
+/// run, appended when the stand-in starts, so a try whose program
+/// never ran leaves no line.
+#[cfg(target_os = "linux")]
+fn wrapped_tries(env: &Env) -> usize {
+    std::fs::read_to_string(env.dir.path().join("bwrap-count"))
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
+}
+
+/// On a process_only failure, print the warnings and, for each
+/// session the PTY backend still holds, its exit code and last
+/// screen lines. Killed tries are gone from the backend, so
+/// this is evidence, not a full record.
+#[cfg(target_os = "linux")]
+async fn process_only_diagnostic(sup: &Supervisor, p: &ProjectId, t: &TaskId, test: &str) {
+    eprintln!("--- process_only diagnostic: {test} ---");
+    match sup.sessions().list().await {
+        Ok(sessions) => {
+            if sessions.is_empty() {
+                eprintln!("sessions: (none listed)");
+            }
+            for session in &sessions {
+                eprintln!(
+                    "session {} alive={} exit_code={:?}",
+                    session.id.0, session.alive, session.exit_code
+                );
+                match sup.sessions().snapshot(&session.id).await {
+                    Ok(snap) => {
+                        let text = String::from_utf8_lossy(&snap.bytes);
+                        let last: Vec<&str> = text
+                            .lines()
+                            .filter(|line| !line.trim().is_empty())
+                            .take(5)
+                            .collect();
+                        eprintln!("  last screen lines: {last:?}");
+                    }
+                    Err(e) => eprintln!("  snapshot failed: {e}"),
+                }
+            }
+        }
+        Err(e) => eprintln!("session list failed: {e}"),
+    }
+    match sup.task(p, t) {
+        Some((_, worker)) => {
+            if let Some(g) = &worker.current {
+                eprintln!(
+                    "generation {} session={} process_only={:?} exited={:?}",
+                    g.id, g.session.0, g.process_only, g.exited
+                );
+            } else {
+                eprintln!("generation: (none)");
+            }
+            eprintln!("warnings: {:?}", process_only_warning(sup, p, t));
+        }
+        None => eprintln!("task: (not found)"),
+    }
+    eprintln!("--- end diagnostic ---");
+}
+
 #[cfg(target_os = "linux")]
 async fn fake_bwrap_supervisor(env: &Env, mode: &str) -> (Supervisor, PathBuf) {
     let mut config = env.config();
@@ -11666,30 +11726,30 @@ async fn fake_bwrap_supervisor(env: &Env, mode: &str) -> (Supervisor, PathBuf) {
     let exe = env.dir.path().join("fake-bwrap");
     let body = match mode {
         "bwrap_line" => format!(
-            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\nn=$(cat {count} 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > {count}\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec sh -c \"$5\" sh \"$7\" sh -c 'echo \"bwrap: agent says so\"; echo ran >> {dir}/fake-ran; exit 1'\n",
+            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\necho ran >> {count}; n=$(wc -l < {count} | tr -d \" \")\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec sh -c \"$5\" sh \"$7\" sh -c 'echo \"bwrap: agent says so\"; echo ran >> {dir}/fake-ran; exit 1'\n",
             count = count.display(),
             dir = env.dir.path().display(),
         ),
         "ssh_once" => format!(
-            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\nn=$(cat {count} 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > {count}\nfor fd in 3 4 5 6 7 8 9; do if [ -r /dev/fd/$fd ]; then c=$(wc -c <&$fd 2>/dev/null || echo 0); echo \"fd$fd:$c\" >> {dir}/ssh-fds-$n; fi; done\nif [ \"$n\" -eq 1 ]; then echo 'bwrap: Cannot bind mount /oldroot/ on /newroot/' >&2; exit 1; fi\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec \"$@\"\n",
+            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\necho ran >> {count}; n=$(wc -l < {count} | tr -d \" \")\nfor fd in 3 4 5 6 7 8 9; do if [ -r /dev/fd/$fd ]; then c=$(wc -c <&$fd 2>/dev/null || echo 0); echo \"fd$fd:$c\" >> {dir}/ssh-fds-$n; fi; done\nif [ \"$n\" -eq 1 ]; then echo 'bwrap: Cannot bind mount /oldroot/ on /newroot/' >&2; exit 1; fi\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec \"$@\"\n",
             count = count.display(),
             dir = env.dir.path().display(),
         ),
         "exit_now" => format!(
-            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\nn=$(cat {count} 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > {count}\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec sh -c \"$5\" sh \"$7\" sh -c 'echo ran >> {dir}/fake-ran; exit 1'\n",
+            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\necho ran >> {count}; n=$(wc -l < {count} | tr -d \" \")\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec sh -c \"$5\" sh \"$7\" sh -c 'echo ran >> {dir}/fake-ran; exit 1'\n",
             count = count.display(),
             dir = env.dir.path().display(),
         ),
         "no_claim" => format!(
-            "#!/bin/sh\nn=$(cat {count} 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > {count}\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexit 1\n",
+            "#!/bin/sh\necho ran >> {count}; n=$(wc -l < {count} | tr -d \" \")\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexit 1\n",
             count = count.display(),
         ),
         "dir_token" => format!(
-            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\nn=$(cat {count} 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > {count}\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nrm -f \"$7\"; mkdir \"$7\"\nexec \"$@\"\n",
+            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\necho ran >> {count}; n=$(wc -l < {count} | tr -d \" \")\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nrm -f \"$7\"; mkdir \"$7\"\nexec \"$@\"\n",
             count = count.display(),
         ),
         _ => format!(
-            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\nn=$(cat {count} 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > {count}\nfor a in \"$@\"; do case \"$a\" in */agent.sh) agent=1;; esac; done\nif [ -n \"$agent\" ]; then\n  if [ \"{mode}\" = \"always\" ] || {{ [ \"{mode}\" = \"once\" ] && [ \"$n\" -eq 1 ]; }}; then echo 'bwrap: Cannot bind mount /oldroot/ on /newroot/: Unable to remount recursively with correct flags: Invalid argument' >&2; exit 1; fi\nfi\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec \"$@\"\n",
+            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\necho ran >> {count}; n=$(wc -l < {count} | tr -d \" \")\nfor a in \"$@\"; do case \"$a\" in */agent.sh) agent=1;; esac; done\nif [ -n \"$agent\" ]; then\n  if [ \"{mode}\" = \"always\" ] || {{ [ \"{mode}\" = \"once\" ] && [ \"$n\" -eq 1 ]; }}; then echo 'bwrap: Cannot bind mount /oldroot/ on /newroot/: Unable to remount recursively with correct flags: Invalid argument' >&2; exit 1; fi\nfi\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec \"$@\"\n",
             count = count.display(),
             mode = mode,
         ),
@@ -11703,6 +11763,109 @@ async fn fake_bwrap_supervisor(env: &Env, mode: &str) -> (Supervisor, PathBuf) {
         )
         .await;
     (sup, file)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_only_start_arguments_arrive_as_written_in_a_scope() {
+    let dbus_reachable = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        .map(|v| !v.is_empty() && v != "disabled:")
+        .unwrap_or(false);
+    if !std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|dir| std::path::Path::new(&dir).join("systemd/private").exists())
+        .unwrap_or(false)
+        && !dbus_reachable
+    {
+        eprintln!("SKIPPED process_only_start_arguments_arrive_as_written_in_a_scope: no user systemd manager");
+        return;
+    }
+    let env = Env::new();
+    let dir = env.dir.path().join("gen");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = env.dir.path().join("printed-args");
+    let printer = env.dir.path().join("print-args");
+    write_script(
+        &printer,
+        "#!/bin/sh\nout=$1; shift\nfor a in \"$@\"; do printf '%s\\0' \"$a\" >> \"$out\"; done\nsleep 600\n",
+    );
+    // A stand-in wrapper that runs the command after `--`.
+    let exe = env.dir.path().join("fake-bwrap");
+    write_script(
+        &exe,
+        "#!/bin/sh\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec \"$@\"\n",
+    );
+    let want: Vec<String> = [
+        "${QUARK_ARGV_NAME}",
+        "a${QUARK_ARGV_NAME}b",
+        "$QUARK_ARGV_NAME",
+        "x $QUARK_ARGV_NAME y",
+        "$$",
+        "a $$ b",
+        "a${QUARK_ARGV_UNSET}b",
+        "\\${X}",
+        "say \"hi\"",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let token = quark_isolation::create_start_token(&dir).unwrap();
+    let mut inner = vec![
+        printer.to_string_lossy().into_owned(),
+        out.to_string_lossy().into_owned(),
+    ];
+    inner.extend(want.iter().cloned());
+    inner = quark_isolation::with_start_token(inner, &token);
+    let spec = quark_core::isolation::ProcessSpec {
+        argv: inner,
+        cwd: env.repo.clone(),
+        env: [("QUARK_ARGV_NAME".to_string(), "made-up-value".to_string())].into(),
+        mode: quark_core::IsolationMode::Native,
+        policy: Default::default(),
+    };
+    let iso =
+        quark_isolation::HostIsolation::new(quark_isolation::Sandbox::Bubblewrap(exe.clone()));
+    let (argv, session_env) =
+        <quark_isolation::HostIsolation as quark_core::Isolation>::wrap_process_only_at(
+            &iso, &spec, &exe,
+        )
+        .await
+        .unwrap();
+    let sup = PtySupervisor::new();
+    let info = sup
+        .create(&quark_core::session::SessionSpec {
+            task: Some(TaskId::from("t1")),
+            name: "t1".into(),
+            cwd: env.repo.clone(),
+            argv,
+            env: session_env,
+            size: quark_core::session::TermSize {
+                cols: 200,
+                rows: 50,
+            },
+            host: None,
+        })
+        .await
+        .unwrap();
+    eventually("the printer to write every argument", async || {
+        std::fs::read(&out)
+            .map(|bytes| {
+                bytes
+                    .split(|b| *b == 0)
+                    .filter(|part| !part.is_empty())
+                    .count()
+                    == want.len()
+            })
+            .unwrap_or(false)
+    })
+    .await;
+    let got: Vec<String> = std::fs::read(&out)
+        .unwrap()
+        .split(|b| *b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    assert_eq!(got, want);
+    sup.kill(&info.id).await.unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -11759,11 +11922,16 @@ async fn process_only_wrapped_start_always_failing_falls_back_unwrapped_once() {
     // Three wrapped tries (the PTY scope may re-run a command
     // that ends before its scope is active; the token stops it
     // running the agent again), then one unwrapped start.
-    let tries: usize = std::fs::read_to_string(env.dir.path().join("bwrap-count"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let tries = wrapped_tries(&env);
+    if tries < 3 {
+        process_only_diagnostic(
+            &sup,
+            &p,
+            &t,
+            "process_only_wrapped_start_always_failing_falls_back_unwrapped_once",
+        )
+        .await;
+    }
     assert!(tries >= 3, "wrapped tries: {tries}");
     eventually("the unwrapped agent to log its start", async || {
         received(&env, "t1", &g.id)
@@ -11803,6 +11971,15 @@ async fn process_only_wrapped_agent_that_ends_by_itself_starts_once_even_after_w
     let (p, t) = ids("t1");
     let w = sup.spawn(env.request("t1")).await.unwrap();
     let g = w.current.unwrap();
+    if g.process_only != Some(true) {
+        process_only_diagnostic(
+            &sup,
+            &p,
+            &t,
+            "process_only_wrapped_agent_that_ends_by_itself_starts_once_even_after_waiting",
+        )
+        .await;
+    }
     assert_eq!(g.process_only, Some(true));
     eventually("the agent to log its start", async || {
         agent_starts(&env, &g.id) == 1
@@ -12211,11 +12388,7 @@ async fn process_only_token_replaced_by_a_directory_fails_the_launch() {
     // The claim failed, so the supervisor started nothing more:
     // at most the one try, plus a PTY-scope re-run of that same
     // command (which the token stops from running the agent).
-    let tries: usize = std::fs::read_to_string(env.dir.path().join("bwrap-count"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let tries = wrapped_tries(&env);
     assert!((1..=2).contains(&tries), "wrapped tries: {tries}");
     // No token file or folder of ours is left behind except the
     // directory that replaced the token (product code never
@@ -12273,11 +12446,16 @@ async fn process_only_inner_shell_that_never_claims_is_tried_again_then_unwrappe
     assert_eq!(agent_starts(&env, &g.id), 1);
     // Three wrapped tries in all before the unwrapped start (a
     // PTY-scope re-run of a try can add to the count).
-    let tries: usize = std::fs::read_to_string(env.dir.path().join("bwrap-count"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let tries = wrapped_tries(&env);
+    if tries < 3 {
+        process_only_diagnostic(
+            &sup,
+            &p,
+            &t,
+            "process_only_inner_shell_that_never_claims_is_tried_again_then_unwrapped",
+        )
+        .await;
+    }
     assert!(tries >= 3, "wrapped tries: {tries}");
 }
 
