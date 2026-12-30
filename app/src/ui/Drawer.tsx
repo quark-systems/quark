@@ -5,6 +5,7 @@ import { cx } from "./cx";
 import React, { useRef } from "react";
 import { Dialog as RDialog } from "radix-ui";
 import { Icon } from "./Icon";
+import { useLostEscape } from "./useLostEscape";
 
 export function Drawer({ open, onOpenChange, title, kicker, children, footer, width = 440, testid, noCapture }: {
   open: boolean;
@@ -26,11 +27,15 @@ export function Drawer({ open, onOpenChange, title, kicker, children, footer, wi
   const wasOpen = useRef(false);
   if (open && !wasOpen.current && typeof document !== "undefined") opener.current = document.activeElement as HTMLElement | null;
   wasOpen.current = open;
+  const contentRef = useRef<HTMLDivElement>(null);
+  // An Escape in the instant a list of choices or a dialog over this
+  // drawer closes reaches no Radix layer; take it when nobody else did.
+  useLostEscape(open, () => onOpenChange(false), contentRef);
   return (
     <RDialog.Root open={open} onOpenChange={onOpenChange}>
       <RDialog.Portal>
         <RDialog.Overlay className="fixed inset-0 z-40 bg-[var(--scrim)]" />
-        <RDialog.Content data-testid={testid} aria-describedby={undefined} style={{ width }}
+        <RDialog.Content ref={contentRef} data-testid={testid} aria-describedby={undefined} style={{ width }}
           onCloseAutoFocus={(e) => { e.preventDefault(); opener.current?.focus?.(); }}
           className={cx("fixed top-0 right-0 bottom-0 z-40 box-border flex max-w-full flex-col border-l border-line-2 bg-popover font-sans text-control text-fg outline-none", noCapture && "ph-no-capture")}>
           <div className="flex items-start gap-3 border-b border-line px-5 py-4">

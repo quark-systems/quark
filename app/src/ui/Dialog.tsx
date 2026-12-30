@@ -11,6 +11,7 @@ import { cx } from "./cx";
 import { TextInput } from "./form";
 import { Icon } from "./Icon";
 import { typedMatches } from "./text";
+import { useLostEscape } from "./useLostEscape";
 
 export function Dialog({ open, onOpenChange, title, children, consequences, keep, action, running, danger, form, typeToConfirm, canAct = true, onAction, testid, noCapture, person }: {
   open: boolean;
@@ -61,6 +62,10 @@ export function Dialog({ open, onOpenChange, title, children, consequences, keep
 
   const ready = canAct && (typeToConfirm === undefined || typedMatches(typed, typeToConfirm));
   const close = (next: boolean) => { if (!busy) onOpenChange(next); };
+  const contentRef = useRef<HTMLDivElement>(null);
+  // An Escape in the instant a list of choices or another dialog inside
+  // this one closes reaches no Radix layer; take it when nobody else did.
+  useLostEscape(open, () => close(false), contentRef, { enabled: !busy });
 
   const act = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -79,7 +84,7 @@ export function Dialog({ open, onOpenChange, title, children, consequences, keep
     <RDialog.Root open={open} onOpenChange={close}>
       <RDialog.Portal>
         <RDialog.Overlay className="fixed inset-0 z-50 grid place-items-center overflow-y-auto bg-[var(--scrim)] p-4">
-          <RDialog.Content data-testid={testid} aria-describedby={bodyId}
+          <RDialog.Content ref={contentRef} data-testid={testid} aria-describedby={bodyId}
             onEscapeKeyDown={(e) => { if (busy) e.preventDefault(); }}
             onInteractOutside={(e) => { if (busy) e.preventDefault(); }}
             onCloseAutoFocus={(e) => { e.preventDefault(); opener.current?.focus?.(); }}

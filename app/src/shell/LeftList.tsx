@@ -26,6 +26,7 @@ import { cloudControl, consoleUrl } from "../cloud";
 import { openExternal } from "../links";
 import { useNarrowLayout } from "./breakpoint";
 import { closeLeftListDrawer, useLeftListDrawer } from "./LeftListDrawer";
+import { useLostEscape } from "../ui/useLostEscape";
 
 export function LeftList({ mod }: { mod: string }) {
   const route = useRoute();
@@ -62,25 +63,10 @@ export function LeftList({ mod }: { mod: string }) {
   // keyed by the sign-in, so the Ungrouped fold starts anew with a new sign-in.
   const narrow = useNarrowLayout();
   const drawerOpen = useLeftListDrawer();
-  // Radix lets only the topmost layer listen for Escape, and the drawer puts
-  // its listener back in an effect after a menu inside it closes, so an Escape
-  // in that instant reaches no layer and is lost. This listener, last in the
-  // bubble phase, takes only what nobody handled: a layer that took the press
-  // has called preventDefault, a menu stops the event before it gets here.
-  // It therefore also covers focus on the body, outside the drawer.
-  useEffect(() => {
-    if (!drawerOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
-      if ((e.target as HTMLElement).closest?.("[data-rename-field]") || document.activeElement?.closest?.("[data-rename-field]")) return;
-      // A press inside another dialog (opened over the drawer) belongs to it
-      // alone, even before its layer has armed and called preventDefault.
-      if ((e.target as HTMLElement).closest?.('[role="dialog"]') && !(e.target as HTMLElement).closest?.('[data-testid="left-list-drawer"]')) return;
-      closeLeftListDrawer();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [drawerOpen]);
+  // An Escape in the instant a menu inside this drawer closes reaches no
+  // Radix layer; useLostEscape takes it when nobody else did.
+  const drawerRef = useRef<HTMLDivElement>(null);
+  useLostEscape(drawerOpen, closeLeftListDrawer, drawerRef);
   const [ungroupedFolded, setUngroupedFolded] = useState(false);
   const savedScroll = useRef(0);
   const restoredFor = useRef<HTMLDivElement | null>(null);
@@ -197,7 +183,7 @@ export function LeftList({ mod }: { mod: string }) {
     }}>
       <RDialog.Portal>
         <RDialog.Overlay className="left-list-scrim" data-testid="left-list-scrim" />
-        <RDialog.Content className="left-list-drawer" data-testid="left-list-drawer"
+        <RDialog.Content ref={drawerRef} className="left-list-drawer" data-testid="left-list-drawer"
           onEscapeKeyDown={(e) => { if ((e.target as HTMLElement).closest?.("[data-rename-field]")) e.preventDefault(); }}
           onOpenAutoFocus={(e) => {
             e.preventDefault();
