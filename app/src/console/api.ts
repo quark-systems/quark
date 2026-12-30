@@ -2,7 +2,7 @@
 // trades the browser's session cookie for a short token (`POST /v1/auth/web/session`, same origin
 // only) and calls the API directly. Types are shared with the Quark app (../cloud.ts).
 import type { CloudCluster, CloudOrg, CloudRelease, CloudUser, NewInvitation, OrgInvitation, OrgMember, OrgRole } from "../cloud";
-import { reloadAndHang, webSessionChanged } from "../webSession";
+import { noteWebSession, reloadAndHang, webSessionId } from "../webSession";
 
 export type { CloudCluster, CloudOrg, CloudRelease, CloudUser, NewInvitation, OrgInvitation, OrgMember, OrgRole };
 
@@ -186,11 +186,10 @@ export class ApiError extends Error {
 export class SignedOut extends Error {}
 
 let token: { value: string; until: number } | null = null;
-let thisSession: string | null = null;
 
 /** The sign-in this browser is (a session's `id`), once the console has a token. */
 export function currentSession(): string | null {
-  return thisSession;
+  return webSessionId();
 }
 
 async function session(): Promise<string> {
@@ -201,8 +200,7 @@ async function session(): Promise<string> {
   const v = (await r.json()) as { access_token: string; expires_in: number; session?: string | null };
   // A different sign-in than the one this page loaded under (another person signed in
   // in another tab): reload, and never settle, so the reload wins over any handler.
-  if (webSessionChanged(thisSession, v.session ?? null)) return reloadAndHang();
-  thisSession = v.session ?? null;
+  if (["changed", "unknown"].includes(noteWebSession(v.session ?? null))) return reloadAndHang();
   // Renew a minute early, so a call never leaves with a token about to lapse.
   token = { value: v.access_token, until: Date.now() + Math.max(0, v.expires_in - 60) * 1000 };
   return v.access_token;

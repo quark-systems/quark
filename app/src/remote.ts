@@ -2,7 +2,7 @@
 // tokens their cores take. The desktop shell does
 // the sign-in and holds the refresh token (src-tauri/src/remote.rs); this module only
 // calls it. A plain browser has no shell, so there it is not offered.
-import { forgetDeviceToken, setDeviceTokenSource, setTokenSource, type DataPlaneToken, type RemoteConnection } from "./api/client";
+import { daemonUrl, forgetDeviceToken, remoteConnection, sameAddress, setDeviceTokenSource, setTokenSource, windowLabel, type DataPlaneToken, type RemoteConnection } from "./api/client";
 
 export interface RemoteDataPlane {
   org: { id: string; name: string; role: string };
@@ -26,6 +26,38 @@ export function initRemote() {
   setTokenSource((conn: RemoteConnection, fresh: boolean) =>
     invoke<DataPlaneToken>("remote_token", { control: conn.control, dataPlane: conn.dataPlane, fresh }));
   setDeviceTokenSource((address) => invoke<string | null>("pairing_token", { address }));
+  watchSigninChanges();
+}
+
+/** What the shell says when a sign-in or pairing began, ended or was replaced. */
+export interface SigninChanged { kind: string; control?: string | null; address?: string | null; source?: string | null }
+
+/** Whether a sign-in change concerns the connection this window shows. */
+export function signinChangeConcerns(p: SigninChanged, here: { control: string | null; daemon: string }): boolean {
+  if (p.kind === "cloud") return sameAddress(p.control, here.control);
+  if (p.kind === "pairing") return !here.control && sameAddress(p.address, here.daemon);
+  return false;
+}
+
+/**
+ * A sign-in changed somewhere on this computer. Every window drops the cached
+ * device token for a pairing change, whichever connection it shows: the next
+ * request asks the shell again, so a token read before the change is not sent.
+ * A window whose connection it concerns then starts afresh; the window that
+ * did it (named in `source`) starts itself through its own caller, exactly once.
+ */
+export function handleSigninChanged(p: SigninChanged): void {
+  if (p.kind === "pairing" && p.address) forgetDeviceToken(p.address);
+  if (p.source && p.source === windowLabel()) return;
+  if (!signinChangeConcerns(p, { control: remoteConnection()?.control ?? null, daemon: daemonUrl() })) return;
+  void import("./store").then(({ start }) => { void start(); });
+}
+
+export function watchSigninChanges(): void {
+  if (!remoteAvailable()) return;
+  void import("@tauri-apps/api/event")
+    .then(({ listen }) => listen<SigninChanged>("signin-changed", (e) => handleSigninChanged(e.payload)))
+    .catch(() => { /* no events: the window keeps its sign-in until it asks again */ });
 }
 
 /** Signs this computer in to the Quark at `address` with a code; the shell keeps the sign-in. */

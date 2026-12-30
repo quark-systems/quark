@@ -5,6 +5,7 @@ import {
   Account, AccountQuotaChanged, api, ApiError, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, Capabilities, ConnectionKind, connectionId, connectionKind, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, needsCode, NotAvailable, Notice, Preferences, Project, PullRequest,
   beginSignin, COMMENT_THREAD_ANCHOR, currentSignin, ISSUE_DRAFT_ANCHOR, OutboxMessage, ReviewUpdated, setAuthExpiredHandler, setSavingHandler, setWorkspaceAsleepHandler, SideChat, SigninMovedError, signinMovedSince, socketTo, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, WorkspaceAsleepError,
 } from "./api";
+import { checkWebSession, setUnknownWebSessionHandler } from "./webSession";
 
 export interface AppState {
   connected: boolean;
@@ -821,9 +822,15 @@ function dropStream(why: string) {
 }
 
 /** Reconnects when the open stream has stopped bringing events the daemon has, and starts over when the daemon went back. */
-export async function checkStream(): Promise<void> {
-  const sock = ws;
+export async function checkStream(opts: { sessionCheck?: boolean } = {}): Promise<void> {
+  // The interval tick is not an occasion: the sign-in check runs on focus,
+  // visibility and online, and before a reconnect, never while idle.
   const gen = generation;
+  if (opts.sessionCheck !== false) await checkWebSession();
+  // A fresh start begun by the check above is a new generation: this tick
+  // belongs to the old one and must not go on with it.
+  if (gen !== generation) return;
+  const sock = ws;
   const current = () => ws === sock && gen === generation && state.connected && !state.asleep && !state.authExpired;
   if (!sock || checking === sock || !current()) return;
   checking = sock;
@@ -852,10 +859,11 @@ export async function checkStream(): Promise<void> {
 function watchStream() {
   const first = watchTimer === null;
   if (watchTimer !== null) clearInterval(watchTimer);
-  watchTimer = setInterval(() => void checkStream(), STREAM_CHECK_MS);
+  watchTimer = setInterval(() => void checkStream({ sessionCheck: false }), STREAM_CHECK_MS);
   if (!first) return;
   if (typeof window === "undefined" || typeof document === "undefined") return;
   // Back from sleep, another network or another window: find out now, not at the next tick.
+  // checkStream asks the hosted page's sign-in first, so a changed one reloads instead.
   const now = () => { if (document.visibilityState !== "hidden") void checkStream(); };
   window.addEventListener("online", now);
   window.addEventListener("focus", now);
@@ -905,6 +913,9 @@ export function markAsleep() {
 
 setAuthExpiredHandler(markAuthExpired);
 setWorkspaceAsleepHandler(markAsleep);
+// A first sign-in id arriving after data loaded without one starts the page
+// afresh, as after a new sign-in in this window.
+setUnknownWebSessionHandler(() => { void start(); });
 
 // Module-level caches that hold loaded data outside the store register a clearer here.
 // `start()` runs them when a new sign-in begins, before it asks the daemon anything, so
@@ -930,6 +941,9 @@ function scheduleHealthProbe(gen: number, delay: number) {
 }
 
 async function probeAndReconnect(gen: number) {
+  // A hosted page whose cookie changed sign-in reloads here, before asking again.
+  await checkWebSession();
+  if (gen !== generation) return;
   const delay = state.saving ? Math.min(backoff, 1000) : backoff; // back in seconds: don't make people wait longer
   backoff = Math.min(backoff * 2, 5000);
   try {
@@ -961,8 +975,10 @@ async function probeAndReconnect(gen: number) {
   }
 }
 
-function connect(cursor: number | null) {
+async function connect(cursor: number | null) {
   const gen = generation;
+  await checkWebSession();
+  if (gen !== generation) return;
   within(socketTo("/v1/events" + (cursor === null ? "" : `?cursor=${cursor}`)), STREAM_WAIT_MS, "Signing in to the event stream")
     .then((to) => {
       if (gen !== generation) return;
@@ -1035,6 +1051,8 @@ export async function resumeWorkspace(): Promise<void> {
   backoff = 250;
   const hadHealth = !!state.health;
   const prevInstanceId = state.instanceId ?? state.health?.instance_id ?? null;
+  await checkWebSession();
+  if (gen !== generation) return;
   const health = await wakeHealth(gen);
   if (gen !== generation) return;
   if (!hadHealth || wentBack(health) || (prevInstanceId && health.instance_id && health.instance_id !== prevInstanceId)) {
@@ -1076,6 +1094,9 @@ export async function start(opts: { sameSignin?: boolean } = {}) {
   set({});
   backlog.clear();
   let cursor: number | null = null;
+  // A hosted page whose cookie changed sign-in reloads here, before asking again.
+  await checkWebSession();
+  if (gen !== generation) return;
   try {
     const health = await api.health();
     if (gen !== generation) return;

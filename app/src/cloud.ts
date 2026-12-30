@@ -3,10 +3,10 @@
 // (src-tauri/src/remote.rs, `remote_cloud`). A browser showing a Quark Cluster at
 // `/dp/<id>/` is on Quark Cloud's own origin: it trades its session cookie for a short
 // token (`POST /v1/auth/web/session`) and calls the API directly.
-import { isHostedPage, remoteConnection } from "./api/client";
+import { isHostedPage, remoteConnection, SigninMovedError } from "./api/client";
 import { remoteAvailable } from "./remote";
 import type { ChatGptCode, ChatGptFinish, KiroCode, KiroFinish, MyAgent } from "./console/api";
-import { reloadAndHang, webSessionChanged } from "./webSession";
+import { noteWebSession, reloadAndHang, startFreshForUnknownWebSession } from "./webSession";
 
 export type OrgRole = "viewer" | "member" | "admin";
 /** `avatar_url`: their GitHub picture, from sign-in. */
@@ -58,16 +58,17 @@ export function cloudControl(): string | null {
 }
 
 let browserToken: { token: string; until: number } | null = null;
-let browserSessionId: string | null = null;
 
 async function browserSession(): Promise<string> {
   if (browserToken && Date.now() < browserToken.until) return browserToken.token;
   const r = await fetch("/v1/auth/web/session", { method: "POST", credentials: "same-origin" });
   if (!r.ok) throw new Error(r.status === 401 ? "Sign in to Quark Cloud again." : `Quark Cloud answered ${r.status}`);
   const v = (await r.json()) as { access_token: string; expires_in: number; session?: string | null };
+  const seen = noteWebSession(v.session ?? null);
   // A different sign-in than the one this page loaded under: reload and never settle.
-  if (webSessionChanged(browserSessionId, v.session ?? null)) return reloadAndHang();
-  browserSessionId = v.session ?? null;
+  if (seen === "changed") return reloadAndHang();
+  // A first id arriving late: start afresh, and use nothing asked for before.
+  if (seen === "unknown") { startFreshForUnknownWebSession(); throw new SigninMovedError(); }
   // Renew a minute early, so a call never leaves with a token about to lapse.
   browserToken = { token: v.access_token, until: Date.now() + Math.max(0, v.expires_in - 60) * 1000 };
   return v.access_token;

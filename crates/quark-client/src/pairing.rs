@@ -108,22 +108,39 @@ pub async fn pair(
     Ok(token.to_string())
 }
 
-/// Forgets this computer's sign-in to `address`, and ends it there when that
-/// Quark can be reached. Someone signed in elsewhere can end it too.
-pub async fn sign_out(store: &Store, secrets: &dyn Secrets, address: &str) -> Result<(), String> {
-    let token = {
-        let _lock = store.lock().map_err(|e| e.to_string())?;
-        let Some(token) = token(secrets, address)? else {
-            return Ok(());
-        };
-        secrets.delete(&account(address))?;
-        token
+/// Forgets this computer's sign-in to `address`, and returns the token that
+/// was kept, so the caller can end it there. Someone signed in elsewhere can
+/// end it too.
+pub fn forget(
+    store: &Store,
+    secrets: &dyn Secrets,
+    address: &str,
+) -> Result<Option<String>, String> {
+    let _lock = store.lock().map_err(|e| e.to_string())?;
+    let Some(token) = token(secrets, address)? else {
+        return Ok(None);
     };
+    secrets.delete(&account(address))?;
+    Ok(Some(token))
+}
+
+/// Ends the sign-in `token` at the Quark at `address`, when it can be
+/// reached. Best effort: the sign-in is already forgotten here.
+pub async fn end_at_quark(address: &str, token: &str) -> Result<(), String> {
     let _ = client()?
         .delete(format!("{}/v1/paired-devices/current", base(address)))
         .bearer_auth(token)
         .send()
         .await;
+    Ok(())
+}
+
+/// Forgets this computer's sign-in to `address`, and ends it there when that
+/// Quark can be reached. Someone signed in elsewhere can end it too.
+pub async fn sign_out(store: &Store, secrets: &dyn Secrets, address: &str) -> Result<(), String> {
+    if let Some(token) = forget(store, secrets, address)? {
+        end_at_quark(address, &token).await?;
+    }
     Ok(())
 }
 
@@ -244,6 +261,52 @@ mod tests {
         assert!(asked[0].contains(r#""kind":"desktop""#));
         assert!(asked[1].starts_with("DELETE /v1/paired-devices/current "));
         assert!(asked[1].contains("Bearer qkd_test"));
+    }
+
+    #[tokio::test]
+    async fn forgetting_deletes_before_the_quark_answers_and_ending_there_follows() {
+        let d = tempfile::tempdir().unwrap();
+        let secrets = FileSecrets::new(d.path());
+        let store = Store::new(d.path());
+        // The Quark accepts the connection but never answers: forgetting must
+        // already be done, so a caller can announce it at once.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}/", l.local_addr().unwrap());
+        secrets.set(&account(&address), "qkd_test").unwrap();
+        let held = tokio::spawn(async move {
+            let (sock, _) = l.accept().await.unwrap();
+            let _ = sock;
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        let kept = forget(&store, &secrets, &address).unwrap();
+        assert_eq!(kept.as_deref(), Some("qkd_test"));
+        assert_eq!(token(&secrets, &address).unwrap(), None);
+        let ending = tokio::spawn({
+            let address = address.clone();
+            async move { end_at_quark(&address, "qkd_test").await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!ending.is_finished());
+        ending.abort();
+        held.abort();
+    }
+
+    #[tokio::test]
+    async fn ending_at_the_quark_sends_the_kept_token() {
+        let d = tempfile::tempdir().unwrap();
+        let secrets = FileSecrets::new(d.path());
+        let store = Store::new(d.path());
+        let (address, asked) = stub(vec![("204 No Content", "")]).await;
+        secrets.set(&account(&address), "qkd_test").unwrap();
+        let kept = forget(&store, &secrets, &address).unwrap();
+        assert_eq!(token(&secrets, &address).unwrap(), None);
+        end_at_quark(&address, kept.unwrap().as_str())
+            .await
+            .unwrap();
+        let asked = asked.await.unwrap();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].starts_with("DELETE /v1/paired-devices/current "));
+        assert!(asked[0].contains("Bearer qkd_test"));
     }
 
     #[tokio::test]
