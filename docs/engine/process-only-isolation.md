@@ -170,6 +170,7 @@ of a file sees `nobody` instead.
 - A signal sent only to the wrapper's pid does not reach the
   agent; stops always go to the whole process group (see
   [Signals](#signals)).
+- `systemd-run --user` does not work: the user's systemd cannot be reached from inside ("Failed to connect to bus"). Tests that need a systemd scope skip themselves or fail there.
 
 `git push` over ssh works inside: the ssh client configuration
 included files are re-presented as described above, and the test
