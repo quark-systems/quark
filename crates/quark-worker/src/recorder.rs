@@ -797,6 +797,20 @@ pub(crate) mod tests {
         (Arc::new(recorder), log, tasks)
     }
 
+    #[test]
+    fn an_old_hex_token_is_still_accepted_against_its_recorded_hash() {
+        // Minted before worker tokens took the `qkw_` form: 64 hex digits,
+        // its hash recorded in a launch. The check hashes the whole string,
+        // so the old form still matches.
+        let old = "0123456789abcdef".repeat(4);
+        assert_eq!(old.len(), 64);
+        assert!(token_matches(&old, &hash_token(&old)));
+        assert!(!token_matches(
+            &old,
+            &hash_token(&"fedcba9876543210".repeat(4))
+        ));
+    }
+
     fn learned(generation: &str) -> WorkerEnvelope {
         WorkerIdentity::new("t1", generation).via_file().envelope(
             Transport::Mcp,

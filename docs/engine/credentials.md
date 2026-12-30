@@ -125,7 +125,14 @@ line.
 ## Worker access tokens
 
 Each worker generation gets a random 256-bit access token when it is
-launched. The generation id in the worker addresses
+launched, in the form `qkw_` followed by 43 base64url characters. That
+form is what Quark's redaction strikes out wherever the token appears
+bare in stored text, without needing a `Bearer` or a `NAME_TOKEN=`
+around it. The token of a worker already running keeps its old form
+(64 hex digits) until its next start, and a bare old-form token is not
+struck out until then. Quark does not filter the agents' own transcript
+files, artifacts or issues, so a token a worker writes there by hand
+stays there. The generation id in the worker addresses
 (`/v1/worker/.../mcp/<task>/<generation>`, `/hooks/...`, `/memory/...`)
 is a plain identifier: it appears in folder names, log lines and the
 brief. The token is the only credential: the routes require it as

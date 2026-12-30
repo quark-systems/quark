@@ -337,7 +337,8 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
          and the person share this machine.\n\
          Never print or search the environment of processes (`/proc/*/environ`, `ps e`, a bare \
          `env` or `printenv`), because it holds access tokens; to check one variable, test only \
-         whether it is set.\n",
+         whether it is set. `ps -eo pid,ppid,etime,comm` lists processes without environment or \
+         arguments.\n",
     );
     if i.task.is_review() {
         out.push_str(&review_report(status, i.urls.is_some()));
@@ -904,6 +905,11 @@ mod tests {
                 );
                 assert!(
                     brief.contains("`/proc/*/environ`") && brief.contains("a bare `env`"),
+                    "{} resume={resume}:\n{brief}",
+                    m.id
+                );
+                assert!(
+                    brief.contains("`ps -eo pid,ppid,etime,comm` lists processes without environment or arguments"),
                     "{} resume={resume}:\n{brief}",
                     m.id
                 );
