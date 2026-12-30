@@ -287,6 +287,266 @@ final class LockedStartTests: XCTestCase {
     }
 }
 
+/// Drives `signIn` against a stand-in for Quark Cloud, with no server.
+@MainActor
+final class SignInSwitchAppTests: XCTestCase {
+    final class Stub: URLProtocol {
+        static var me: (String, Int) = (#"{"user":{"id":"u2","name":"Bo"},"orgs":[{"id":"o1","name":"Acme","role":"admin"}]}"#, 200)
+        static var dataPlanesStatus = 200
+        static var logoutHangs = false
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func stopLoading() {}
+        override func startLoading() {
+            let path = request.url?.path ?? ""
+            if Self.logoutHangs, path == "/v1/auth/logout" { return }
+            let (body, status): (String, Int)
+            if request.httpMethod == "POST", path == "/v1/auth/token" {
+                (body, status) = (#"{"refresh_token":"rt","access_token":"at","expires_in":900}"#, 200)
+            } else if request.httpMethod == "GET", path == "/v1/me" {
+                (body, status) = Self.me
+            } else if request.httpMethod == "GET", path.hasSuffix("/data-planes") {
+                (body, status) = (#"{"data_planes":[{"id":"dp_1","name":"a","status":"active","address":"https://x/dp/dp_1","created_by":"u2"}]}"#, Self.dataPlanesStatus)
+            } else if request.httpMethod == "GET", path.hasSuffix("/projects") {
+                (body, status) = (#"{"projects":[]}"#, 200)
+            } else {
+                (body, status) = ("{}", 200)
+            }
+            let resp = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["content-type": "application/json"])!
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    func seed(_ dir: URL) throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(#"{"homes":[{"control":"https://cloud.example","org":{"id":"o1","name":"Acme"},"user":{"id":"u1","name":"Dana"}}],"current":"https://cloud.example|o1"}"#.utf8)
+            .write(to: dir.appending(path: "homes.json"))
+        let home = Home(control: "https://cloud.example", org: CloudOrg(id: "o1", name: "Acme"), user: CloudUser(id: "u1", name: "Dana"))
+        try Data(#"{"projects":[{"id":"prj_1","name":"Orchard","status":"ready"}],"states":[],"decisions":[],"activity":[]}"#.utf8)
+            .write(to: dir.appending(path: Files.name("cache", home)))
+        let box = Outbox(file: dir.appending(path: Files.name("outbox", home)), pause: 60) { _ in throw URLError(.cannotConnectToHost) }
+        _ = box.send(Outgoing(.coordinator(project: "prj_1"), text: "waiting"))
+        box.stop()
+    }
+
+    /// The waiting item is still in the outbox file, not marked failed.
+    func assertWaitingUnfailed(_ dir: URL, _ home: Home) throws {
+        let data = try Data(contentsOf: dir.appending(path: Files.name("outbox", home)))
+        let items = try JSONDecoder().decode([Outbox.Item].self, from: data)
+        XCTAssertEqual(items.map(\.out.text), ["waiting"])
+        XCTAssertNil(items.first?.failure)
+    }
+
+    func seedTwoOrgs(_ dir: URL) throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(#"{"homes":[{"control":"https://cloud.example","org":{"id":"o1","name":"Acme"},"user":{"id":"u1","name":"Dana"}},{"control":"https://cloud.example","org":{"id":"o2","name":"Other"},"user":{"id":"u1","name":"Dana"}}],"current":"https://cloud.example|o1"}"#.utf8)
+            .write(to: dir.appending(path: "homes.json"))
+        for orgId in ["o1", "o2"] {
+            let home = Home(control: "https://cloud.example", org: CloudOrg(id: orgId, name: orgId), user: CloudUser(id: "u1", name: "Dana"))
+            try Data(#"{"projects":[{"id":"prj_1","name":"Orchard","status":"ready"}],"states":[],"decisions":[],"activity":[]}"#.utf8)
+                .write(to: dir.appending(path: Files.name("cache", home)))
+            let box = Outbox(file: dir.appending(path: Files.name("outbox", home)), pause: 60) { _ in throw URLError(.cannotConnectToHost) }
+            _ = box.send(Outgoing(.coordinator(project: "prj_1"), text: "waiting"))
+            box.stop()
+        }
+    }
+
+    func model(_ dir: URL) -> AppModel {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [Stub.self]
+        return AppModel(files: Files(dir: dir), session: URLSession(configuration: config))
+    }
+
+    func signIn(_ model: AppModel) async throws {
+        try await model.signIn(address: "cloud.example") { start in
+            let state = URLComponents(url: start, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "state" }?.value ?? ""
+            return URL(string: "quark://signed-in?state=\(state)&code=one-time")!
+        }
+    }
+
+    func testAnotherPersonAtTheSameAddressStartsWithNothingLeftOver() async throws {
+        Stub.me = (#"{"user":{"id":"u2","name":"Bo"},"orgs":[{"id":"o1","name":"Acme","role":"admin"}]}"#, 200); Stub.dataPlanesStatus = 200
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try seed(dir)
+        let model = model(dir)
+        XCTAssertEqual(model.live?.projects.map(\.id), ["prj_1"])
+        try await signIn(model)
+        XCTAssertTrue(model.heldAddresses.isEmpty)
+        XCTAssertEqual(model.homes.map(\.user?.id), ["u2"])
+        XCTAssertEqual(model.live?.projects, [])
+        XCTAssertTrue(model.live?.outbox.items.isEmpty ?? false)
+        let home = Home(control: "https://cloud.example", org: CloudOrg(id: "o1", name: "Acme"), user: CloudUser(id: "u2", name: "Bo"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("cache", home)).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("outbox", home)).path))
+    }
+
+    func testTheSamePersonAgainKeepsCacheAndOutbox() async throws {
+        Stub.me = (#"{"user":{"id":"u1","name":"Dana"},"orgs":[{"id":"o1","name":"Acme","role":"admin"}]}"#, 200); Stub.dataPlanesStatus = 200
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try seed(dir)
+        let model = model(dir)
+        try await signIn(model)
+        XCTAssertEqual(model.homes.map(\.user?.id), ["u1"])
+        XCTAssertEqual(model.live?.projects.map(\.id), ["prj_1"])
+        XCTAssertEqual(model.live?.outbox.items.map(\.out.text), ["waiting"])
+        let home = Home(control: "https://cloud.example", org: CloudOrg(id: "o1", name: "Acme"), user: CloudUser(id: "u1", name: "Dana"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("cache", home)).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("outbox", home)).path))
+    }
+
+    func testTheSamePersonWhoLostAnOrganizationKeepsTheOther() async throws {
+        Stub.me = (#"{"user":{"id":"u1","name":"Dana"},"orgs":[{"id":"o1","name":"Acme","role":"admin"}]}"#, 200); Stub.dataPlanesStatus = 200
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try seedTwoOrgs(dir)
+        let model = model(dir)
+        try await signIn(model)
+        XCTAssertEqual(model.homes.map(\.id), ["https://cloud.example|o1"])
+        XCTAssertEqual(model.live?.home.id, "https://cloud.example|o1")
+        let kept = Home(control: "https://cloud.example", org: CloudOrg(id: "o1", name: "Acme"), user: CloudUser(id: "u1", name: "Dana"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("cache", kept)).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("outbox", kept)).path))
+        let gone = Home(control: "https://cloud.example", org: CloudOrg(id: "o2", name: "Other"), user: CloudUser(id: "u1", name: "Dana"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("cache", gone)).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("outbox", gone)).path))
+    }
+
+    func testAnotherPersonWithoutAnOrganizationChangesNothing() async throws {
+        Stub.me = (#"{"user":{"id":"u2","name":"Bo"},"orgs":[]}"#, 200); Stub.dataPlanesStatus = 200
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try seed(dir)
+        let model = model(dir)
+        do { try await signIn(model); XCTFail("expected no organization") } catch {}
+        // Another person without an organization: as a failed sign-in.
+        XCTAssertEqual(model.homes.map(\.user?.id), ["u1"])
+        XCTAssertEqual(model.live?.phase, .signedOut)
+        let home = Home(control: "https://cloud.example", org: CloudOrg(id: "o1", name: "Acme"), user: CloudUser(id: "u1", name: "Dana"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("cache", home)).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("outbox", home)).path))
+        try assertWaitingUnfailed(dir, home)
+    }
+
+    func testAnotherPersonWithADifferentOrganizationOpensThatOne() async throws {
+        Stub.me = (#"{"user":{"id":"u2","name":"Bo"},"orgs":[{"id":"o2","name":"Other","role":"admin"}]}"#, 200); Stub.dataPlanesStatus = 200
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try seed(dir)
+        let model = model(dir)
+        try await signIn(model)
+        XCTAssertEqual(model.homes.map(\.id), ["https://cloud.example|o2"])
+        XCTAssertEqual(model.live?.home.id, "https://cloud.example|o2")
+        let home = Home(control: "https://cloud.example", org: CloudOrg(id: "o1", name: "Acme"), user: CloudUser(id: "u1", name: "Dana"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("cache", home)).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("outbox", home)).path))
+    }
+
+    func testAnotherPersonWhoseDataPlanesFailKeepsTheFormerHomes() async throws {
+        Stub.me = (#"{"user":{"id":"u2","name":"Bo"},"orgs":[{"id":"o1","name":"Acme","role":"admin"}]}"#, 200); Stub.dataPlanesStatus = 500
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try seed(dir)
+        let model = model(dir)
+        do { try await signIn(model); XCTFail("expected failure") } catch {}
+        XCTAssertEqual(model.homes.map(\.user?.id), ["u1"])
+        XCTAssertEqual(model.live?.phase, .signedOut)
+        let home = Home(control: "https://cloud.example", org: CloudOrg(id: "o1", name: "Acme"), user: CloudUser(id: "u1", name: "Dana"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("cache", home)).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("outbox", home)).path))
+        try assertWaitingUnfailed(dir, home)
+    }
+
+    func testOpeningAnotherOrganizationWhileHeldSendsAndReadsNothing() async throws {
+        Stub.me = (#"{"user":{"id":"u2","name":"Bo"},"orgs":[{"id":"o1","name":"Acme","role":"admin"}]}"#, 200); Stub.dataPlanesStatus = 200
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try seedTwoOrgs(dir)
+        let model = model(dir)
+        model.heldAddresses.insert("https://cloud.example")
+        model.open(model.homes[1])
+        XCTAssertTrue(model.live?.isHeld ?? false)
+        XCTAssertEqual(model.live?.home.id, "https://cloud.example|o2")
+        XCTAssertNotEqual(model.live?.phase, .empty)
+        XCTAssertTrue(model.live?.outbox.items.isEmpty ?? false)
+        // Taken into the outbox, but held: it waits and is not sent.
+        XCTAssertNotNil(model.live?.send(.coordinator(project: "prj_1"), "hello"))
+        XCTAssertEqual(model.live?.outbox.items.map(\.out.text), ["waiting", "hello"])
+        Stub.me = ("{}", 401)
+        do { try await signIn(model); XCTFail("expected failure") } catch {}
+        // The failure marks whichever connection at the address is open.
+        XCTAssertEqual(model.live?.phase, .signedOut)
+        XCTAssertTrue(model.heldAddresses.isEmpty)
+    }
+
+    func testFailureIsShownWhileTheLogoutStillHangs() async throws {
+        Stub.me = ("{}", 401); Stub.dataPlanesStatus = 200; Stub.logoutHangs = true
+        defer { Stub.logoutHangs = false }
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try seed(dir)
+        let model = model(dir)
+        do { try await signIn(model); XCTFail("expected failure") } catch {}
+        XCTAssertEqual(model.live?.phase, .signedOut)
+        XCTAssertTrue(model.heldAddresses.isEmpty)
+        let signedIn = await model.cloud.isSignedIn("https://cloud.example")
+        XCTAssertFalse(signedIn)
+        try assertWaitingUnfailed(dir, Home(control: "https://cloud.example", org: CloudOrg(id: "o1", name: "Acme"), user: CloudUser(id: "u1", name: "Dana")))
+    }
+
+    func testAFailedCloudSignInLeavesADirectConnectionAlone() async throws {
+        Stub.me = ("{}", 401); Stub.dataPlanesStatus = 200
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(#"{"homes":[{"control":"https://direct.example"}],"current":"daemon:https://direct.example"}"#.utf8)
+            .write(to: dir.appending(path: "homes.json"))
+        let model = model(dir)
+        do { try await signIn(model); XCTFail("expected failure") } catch {}
+        XCTAssertEqual(model.homes.map(\.host), ["direct.example"])
+        XCTAssertEqual(model.live?.home.id, "daemon:https://direct.example")
+        XCTAssertNotEqual(model.live?.phase, .signedOut)
+    }
+
+    func testAuthenticateThrowingLeavesEverythingAsBefore() async throws {
+        Stub.me = (#"{"user":{"id":"u2","name":"Bo"},"orgs":[{"id":"o1","name":"Acme","role":"admin"}]}"#, 200); Stub.dataPlanesStatus = 200
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try seed(dir)
+        let model = model(dir)
+        do {
+            try await model.signIn(address: "cloud.example") { _ in throw CloudError.refused("cancelled") }
+            XCTFail("expected failure")
+        } catch {}
+        XCTAssertEqual(model.homes.map(\.user?.id), ["u1"])
+        XCTAssertNotEqual(model.live?.phase, .signedOut)
+        XCTAssertTrue(model.heldAddresses.isEmpty)
+        let home = Home(control: "https://cloud.example", org: CloudOrg(id: "o1", name: "Acme"), user: CloudUser(id: "u1", name: "Dana"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("cache", home)).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("outbox", home)).path))
+    }
+
+    func testFailureAfterTheSignInWasStoredKeepsTheFormerHomesAndFiles() async throws {
+        Stub.me = ("{}", 401); Stub.dataPlanesStatus = 200
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try seed(dir)
+        let model = model(dir)
+        do { try await signIn(model); XCTFail("expected failure") } catch {}
+        XCTAssertEqual(model.homes.map(\.user?.id), ["u1"])
+        XCTAssertEqual(model.live?.phase, .signedOut)
+        let home = Home(control: "https://cloud.example", org: CloudOrg(id: "o1", name: "Acme"), user: CloudUser(id: "u1", name: "Dana"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("cache", home)).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appending(path: Files.name("outbox", home)).path))
+        try assertWaitingUnfailed(dir, home)
+        let signedIn = await model.cloud.isSignedIn("https://cloud.example")
+        XCTAssertFalse(signedIn)
+    }
+}
+
 final class WidgetLinkTests: XCTestCase {
     func testAWidgetOpensWhatItShows() throws {
         let row = Glance.Row(id: "prj_1", name: "Orchard", tone: .idle, line: nil, lastActive: nil, attention: 0)

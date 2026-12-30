@@ -129,7 +129,8 @@ private struct StatusLine: View {
             switch live.phase {
             case .live, .empty: EmptyView()
             case .connecting:
-                if live.readAt == nil { EmptyView() } else { row("Updating…", busy: true) }
+                if live.isHeld { row("Signing in…", busy: true) }
+                else if live.readAt == nil { EmptyView() } else { row("Updating…", busy: true) }
             case .waking: row("Quark is waking. This can take a minute.", busy: true)
             case .asleep:
                 if live.outbox.isWaking {

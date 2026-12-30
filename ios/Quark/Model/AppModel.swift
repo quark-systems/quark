@@ -36,21 +36,31 @@ final class AppModel {
     @ObservationIgnored let notifications = Notifications()
 
     @ObservationIgnored private let files: Files
-    @ObservationIgnored private let cloud: QuarkCloud
+    @ObservationIgnored let cloud: QuarkCloud
     @ObservationIgnored private let signIns: DeviceSignIns
     @ObservationIgnored private let network = NWPathMonitor()
+
+    /// One sign-in in progress: what `signIn` and `adopt` carry between them.
+    private final class SignInAttempt {
+        var finished = false
+        /// Who signed in, once known; nil before that.
+        var who: SignInRelation?
+    }
     @ObservationIgnored private var isActive = false
+    /// Quark Cloud addresses with a sign-in in progress, by address, not by
+    /// connection: a new connection there starts held too.
+    var heldAddresses: Set<String> = []
     /// Answers on their way from a notification: they go on without a window.
     @ObservationIgnored private var acting = 0
     /// The Quarks at their own address asked to notify this device since the app started. One
     /// that was out of reach is asked when it answers.
     @ObservationIgnored private var asked: Set<String> = []
 
-    init(files: Files = Files()) {
+    init(files: Files = Files(), session: URLSession = .quark) {
         self.files = files
         let store = ConnectionStore(dir: files.dir)
         let secrets = defaultSecrets(store: store)
-        cloud = QuarkCloud(store: store, secrets: secrets)
+        cloud = QuarkCloud(store: store, secrets: secrets, session: session)
         signIns = DeviceSignIns(store: store, secrets: secrets)
         notifications.model = self
         load()
@@ -135,8 +145,12 @@ final class AppModel {
 
     /// Looks in what was read on this device, then asks each Quark Cloud: a Project may be new,
     /// or on a connection not opened here yet.
+    /// A sign-in at this home's address is in progress: who it is is not
+    /// known yet, so nothing here talks to it with the sign-in.
+    func isHeld(_ home: Home) -> Bool { !home.isDirect && heldAddresses.contains(home.control) }
+
     private func owner(of project: String, signIn: PushSignIn? = nil) async -> Home? {
-        let candidates = signIn.map { s in homes.filter { $0.signIn == s } } ?? homes
+        let candidates = (signIn.map { s in homes.filter { $0.signIn == s } } ?? homes).filter { !isHeld($0) }
         if let home = candidates.first(where: { LiveQuark.knows(project, in: $0, files: files) }) { return home }
         for home in candidates {
             if let client = home.directClient(signIns) {
@@ -204,35 +218,123 @@ final class AppModel {
     /// Signs in through `authenticate`, which shows the browser, and opens the first org's Projects.
     func signIn(address: String, authenticate: (URL) async throws -> URL) async throws {
         let attempt = try CloudSignIn(address: address)
+        let state = SignInAttempt()
         lastAddress = address
-        let callback = try await authenticate(attempt.startURL(device: "Quark on \(UIDevice.current.model)"))
-        try await cloud.finish(attempt, callback: callback)
-        try await adopt(attempt.control)
+        let replaced = homes.filter { !$0.isDirect && $0.control == attempt.control }
+        do {
+            let callback = try await authenticate(attempt.startURL(device: "Quark on \(UIDevice.current.model)"))
+            // Hold only from just before `finish`: the new sign-in is stored
+            // before `adopt` knows who it is, and connections at this
+            // address send nothing meanwhile. The browser sheet may take
+            // minutes, and the connection shows as it is until then.
+            heldAddresses.insert(attempt.control)
+            if let live = replacedLive(replaced) { await live.hold() }
+            try await cloud.finish(attempt, callback: callback)
+            state.finished = true
+            try await adopt(attempt.control, state: state, replaced: replaced)
+        } catch {
+            // The one place a failed sign-in is settled: `adopt` only throws
+            // and says through `state` who it is. First the new sign-in is
+            // taken away on this device, then the connection at the address
+            // says signed out; the server is told beside it, and nothing
+            // waits for that. The hold goes only after the sign-in is gone
+            // here. Not finished, or the same person: the hold goes and
+            // everything goes on, and what was skipped is made up for.
+            if !state.finished || state.who == .same {
+                if let live = replacedLive(replaced) { await live.release() }
+                heldAddresses.remove(attempt.control)
+                notifications.registerAgain()
+                Task { await notifications.register() }
+            } else {
+                let refresh = await cloud.signOutLocal(attempt.control)
+                Task { await cloud.signOutServer(attempt.control, refresh: refresh) }
+                if let live = replacedLive(replaced) { await live.markSignedOut() }
+                heldAddresses.remove(attempt.control)
+                notifications.registerAgain()
+                Task { await notifications.register() }
+            }
+            throw error
+        }
     }
 
-    /// Lists the orgs of a Quark Cloud just signed in to.
-    private func adopt(_ control: String) async throws {
+    /// The open connection, only when it is one of `replaced`.
+    private func replacedLive(_ replaced: [Home]) -> LiveQuark? {
+        guard let live, replaced.contains(where: { $0.id == live.home.id }) else { return nil }
+        return live
+    }
+
+    /// Ends the replaced connection, if it is the one still open after the
+    /// wait, and clears it only when it is still the same object.
+    private func endReplaced(_ replaced: [Home], waiting: Bool) async {
+        guard let live = replacedLive(replaced) else { return }
+        if waiting { await live.end() } else { live.endNow() }
+        if self.live === live { self.live = nil }
+    }
+
+    /// Lists the orgs of a Quark Cloud just signed in to. Throws, and says
+    /// through `state` who it is; `signIn` settles a failure.
+    private func adopt(_ control: String, state: SignInAttempt, replaced: [Home]) async throws {
         let account = try await cloud.account(control)
+        let relation = SignInSwitch.relation(existingUserIds: replaced.map(\.user?.id), newUserId: account.user.id)
+        state.who = relation
+        let previousOpenId = live?.home.id
         var found: [Home] = []
         for org in account.orgs {
             let runtime = try await cloud.runtime(control, org: org.id, of: account.user.id)
             found.append(Home(control: control, org: org, user: account.user, runtime: runtime))
         }
-        guard let first = found.first(where: { $0.runtime != nil }) ?? found.first else {
+        guard !found.isEmpty else {
+            if relation == .same {
+                // A sign-out of this address: `signOut` opens the next
+                // connection, or clears the widgets and switches
+                // notifications off, and the message is thrown as today.
+                await signOut(control)
+            }
+            // Another person without an organization is settled as a
+            // failed sign-in by `signIn`: the new sign-in ends, the former
+            // homes and their files stay and say signed out.
             throw CloudError.status(404, "you are not in any organization yet. Open Quark Cloud in a browser first")
         }
-        // Another person at this address: the former person's key must not
-        // carry over. A new sign-in after a sign-out gets a new key by itself.
-        let replaced = homes.filter { !$0.isDirect && $0.control == control }
-        if !replaced.isEmpty, replaced.first?.user?.id != account.user.id {
-            let knownProjects = Set(replaced.flatMap { LiveQuark.knowsProjects(in: $0, files: files) })
-            notifications.replaceSignIn(.cloud(control: control), knownProjects: knownProjects)
-            pruneGlance(removed: [.cloud(control: control)], knownProjects: knownProjects)
+        if relation == .other {
+            // Files go last: `replaceSignIn` reads the known Projects
+            // from the cache files first.
+            await endReplaced(replaced, waiting: false)
+            await replaceSignIn(control: control, replaced: replaced)
+            removeFiles(for: replaced)
+        } else {
+            // The same person: only homes they no longer have lose
+            // their files, and the wait for a delivery under way is
+            // bounded, so the next connection reads the file as it is.
+            let gone = replaced.filter { r in !found.contains { $0.id == r.id } }
+            await endReplaced(gone, waiting: true)
+            removeFiles(for: gone)
+            await endReplaced(replaced, waiting: true)
         }
+        // The hold leaves before the new homes open, so they open unheld.
+        heldAddresses.remove(control)
         homes = homes.filter { $0.isDirect || $0.control != control } + found
         notifications.registerAgain()
-        open(found.first { $0.id == live?.home.id } ?? first)
+        let first = found.first(where: { $0.runtime != nil }) ?? found.first!
+        open(found.first { $0.id == previousOpenId } ?? first)
         Task { await notifications.register() }
+    }
+
+    /// Another person at this address: the former person's key must not
+    /// carry over. A new sign-in after a sign-out gets a new key by itself.
+    private func replaceSignIn(control: String, replaced: [Home]) async {
+        guard !replaced.isEmpty else { return }
+        let knownProjects = Set(replaced.flatMap { LiveQuark.knowsProjects(in: $0, files: files) })
+        notifications.replaceSignIn(.cloud(control: control), knownProjects: knownProjects)
+        pruneGlance(removed: [.cloud(control: control)], knownProjects: knownProjects)
+    }
+
+    /// Takes a home's files away: its cache and its outbox. `forget` and
+    /// `adopt` both go through this, so a kept file is not forgotten in one.
+    func removeFiles(for homes: [Home]) {
+        for h in homes {
+            files.remove(Files.name("cache", h))
+            files.remove(Files.name("outbox", h))
+        }
     }
 
     /// Adds a Quark at its own address and shows it, once it answers there. One that signs
@@ -264,8 +366,8 @@ final class AppModel {
     }
 
     func open(_ home: Home) {
-        live?.end()
-        let next = LiveQuark(home: home, cloud: cloud, files: files)
+        live?.endNow()
+        let next = LiveQuark(home: home, cloud: cloud, files: files, held: isHeld(home))
         next.onHomeChanged = { [weak self, weak next] h in
             // Only the connection now shown writes: a late answer of one
             // replaced can still find the new home under the same id.
@@ -323,7 +425,7 @@ final class AppModel {
     func forget(_ gone: [Home], serverWork: Bool = true) -> [Ending] {
         let ids = Set(gone.map(\.id))
         if let id = live?.home.id, ids.contains(id) {
-            live?.end()
+            live?.endNow()
             live = nil
         }
         // As kept here: the open connection's copy may be from before this device registered.
@@ -348,9 +450,8 @@ final class AppModel {
                 try? signIns.forget(address)
                 ending.append(Ending(client: client, device: h.device))
             }
-            files.remove(Files.name("cache", h))
-            files.remove(Files.name("outbox", h))
         }
+        removeFiles(for: kept)
         if let next = homes.first, live == nil { open(next) } else { save() }
         if homes.isEmpty {
             Glance.forget()

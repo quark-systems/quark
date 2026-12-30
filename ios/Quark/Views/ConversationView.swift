@@ -99,8 +99,9 @@ struct ConversationView: View {
         }
         .safeAreaInset(edge: .bottom) {
             Composer(prompt: prompt) {
-                live.send(target, $0)
-                position.scrollTo(edge: .bottom)
+                let sent = live.send(target, $0)
+                if sent != nil { position.scrollTo(edge: .bottom) }
+                return sent != nil
             }
         }
         .task(id: revision) { await read() }

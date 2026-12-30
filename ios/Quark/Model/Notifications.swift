@@ -29,7 +29,7 @@ final class Notifications: NSObject {
     @ObservationIgnored static var switchOffOverride: (() -> Void)?
     @ObservationIgnored private let center = UNUserNotificationCenter.current()
     @ObservationIgnored private lazy var registration = PushRegistration(
-        signIns: { [weak self] in self?.model?.homes.map(\.signIn) ?? [] },
+        signIns: { [weak self] in self?.model?.homes.filter { !(self?.model?.isHeld($0) ?? false) }.map(\.signIn) ?? [] },
         knownKeys: { PushKey.signIns() },
         register: { [weak self] signIn in await self?.registerOne(signIn) ?? .unreachable },
         forgetKey: { PushKey.forget(for: $0) },
@@ -114,7 +114,7 @@ final class Notifications: NSObject {
             return .registered
         }
         var outcome: RegistrationOutcome = .unreachable
-        for home in model.homes where home.signIn == signIn {
+        for home in model.homes where home.signIn == signIn && !model.isHeld(home) {
             guard model.homes.contains(where: { $0.id == home.id }) else { continue }
             switch await model.registerDirect(home: home, token: token, sandbox: isSandbox, key: key.publicKey) {
             case let .registered(registeredSends):
@@ -226,7 +226,9 @@ final class Notifications: NSObject {
             var arrived = false
             switch action {
             case let .answer(text):
-                guard let sent = live.send(.decision(id), text) else { return }
+                guard let sent = live.send(.decision(id), text) else {
+                    await sayUnsent(action, note, signIn: signIn, isKept: false); return
+                }
                 arrived = await live.arrives(sent, within: until.timeIntervalSinceNow)
             case .relaunch:
                 arrived = await Self.within(until) { try await live.client.relaunch(worker: id) } != nil
