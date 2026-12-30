@@ -239,6 +239,10 @@ fn log_unknown_event_type(ty: &str) {
     }
 }
 
+const FIRST_TERMINAL_OUTPUT_IS_SNAPSHOT_SQL: &str =
+    "SELECT json_extract(payload, '$.kind') = 'snapshot' FROM events \
+     WHERE subject = ?1 ORDER BY seq LIMIT 1";
+
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
         Self::init(Connection::open(path)?)
@@ -2314,6 +2318,23 @@ impl Store {
         })
     }
 
+    /// Whether the terminal's oldest kept event is a snapshot. Looks up
+    /// only this terminal, through the `events_subject` index, so it
+    /// stays cheap no matter how much other history the log holds.
+    pub fn first_terminal_output_is_snapshot(&self, terminal_id: &str) -> Result<bool> {
+        self.read(|c| {
+            match c.query_row(
+                FIRST_TERMINAL_OUTPUT_IS_SNAPSHOT_SQL,
+                params![terminal_id],
+                |r| r.get::<_, Option<bool>>(0),
+            ) {
+                Ok(is_snapshot) => Ok(is_snapshot.unwrap_or(false)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
     /// Trims the output of a terminal whose task finished: deletes
     /// everything before the newest snapshot that still leaves at least
     /// `keep_bytes`, so a replay starts from a full screen. A terminal with
@@ -3256,6 +3277,56 @@ mod tests {
             session_ended: false,
             terminal: None,
         }
+    }
+
+    #[test]
+    fn first_terminal_output_is_snapshot_looks_up_only_that_terminal() {
+        let store = Store::open_in_memory().unwrap();
+        // More than 100,000 events of another subject come first, in one
+        // statement: a scan of the log from the start would never reach
+        // this terminal's first event.
+        store
+            .read(|c| {
+                c.execute(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100001) \
+                     INSERT INTO events (project_id, type, ts, payload, subject, size) \
+                     SELECT NULL, 'worker.output', '2026-01-01T00:00:00Z', \
+                            '{\"terminal_id\":\"other\",\"kind\":\"output\"}', 'other', 1 FROM n",
+                    [],
+                )?;
+                c.execute(
+                    "INSERT INTO events (project_id, type, ts, payload, subject, size) VALUES \
+                     (NULL, 'worker.output', '2026-01-01T00:00:00Z', \
+                      '{\"terminal_id\":\"t1\",\"kind\":\"output\"}', 't1', 1)",
+                    [],
+                )?;
+                c.execute(
+                    "INSERT INTO events (project_id, type, ts, payload, subject, size) VALUES \
+                     (NULL, 'worker.output', '2026-01-01T00:00:00Z', \
+                      '{\"terminal_id\":\"t2\",\"kind\":\"snapshot\"}', 't2', 1)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!store.first_terminal_output_is_snapshot("t1").unwrap());
+        assert!(store.first_terminal_output_is_snapshot("t2").unwrap());
+        assert!(!store.first_terminal_output_is_snapshot("missing").unwrap());
+        // The lookup must use the subject index, not scan the log.
+        let plan: Vec<String> = store
+            .read(|c| {
+                let mut stmt = c.prepare(&format!(
+                    "EXPLAIN QUERY PLAN {FIRST_TERMINAL_OUTPUT_IS_SNAPSHOT_SQL}"
+                ))?;
+                let rows = stmt.query_map(params!["t1"], |r| r.get::<_, String>(3))?;
+                rows.collect::<std::result::Result<Vec<_>, rusqlite::Error>>()
+                    .map_err(StoreError::from)
+            })
+            .unwrap();
+        assert!(
+            plan.iter().any(|d| d.contains("events_subject")),
+            "query plan does not use events_subject: {plan:?}"
+        );
     }
 
     #[test]

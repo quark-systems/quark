@@ -11,6 +11,7 @@ page lists every merged pull request.
 ### Fixed
 
 - A worker's header keeps room for its title and no longer draws the pull request link over the agent's name, in a narrow panel and in an expanded worker in a narrow window; there the work pane gives way so that the terminal stays usable.
+- A worker's terminal that printed a large burst of output now keeps starting from a full screen instead of about 2 MB of raw output, so reopening it replays from the screen and opens more quickly, even when the burst ends while the terminal is quiet.
 
 ## 0.5.0-beta.6
 
