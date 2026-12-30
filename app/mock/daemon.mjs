@@ -1851,6 +1851,52 @@ function seedAttribution() {
     harness: null, model: null, started_at: minutesAgo(i) });
   // Stored per project, filtered by task_id; keep the quiet-budget list first.
   agentGenerations.set("attribution-quiet-budget", [...qb, ...q20]);
+  // No sign-in: every start is declared, so starts show plain (when,
+  // why, agent and model, no person). One worker has two starts, one
+  // has a lone first start, one a lone relaunch, one mixes a signed-in
+  // start with a plain one. The project id doubles as the demo
+  // coordinator's starts: two plain ones.
+  const unsignedProj = addProject({ id: "unsigned", name: "No sign-in", agent_config: { harness: "opencode" },
+    started_by: { kind: "coordinator" }, accountable: { source: "declared", person: declared } });
+  const U = (id, title) => addTask(unsignedProj.id, { id, title, state: "running", harness: "opencode",
+    started_by: { kind: "coordinator" }, accountable: { source: "declared", person: declared } }, { silent: true });
+  // Dispatch records, as a real start has: spawn, then relaunch where
+  // the task has a second start.
+  const unsignedWorker = U("unsigned-worker", "No sign-in worker");
+  const unsignedSingle = U("unsigned-single", "Single first start");
+  const unsignedRelaunch = U("unsigned-relaunch", "Single relaunch");
+  const unsignedMixed = U("unsigned-mixed", "Mixed starts");
+  for (const [task, second] of [[unsignedWorker, true], [unsignedSingle, false], [unsignedRelaunch, true], [unsignedMixed, true]]) {
+    recordDispatch(task, "coordinator", { silent: true, model: "genesis/glimmer" });
+    if (second) recordDispatch(task, "relaunch", { silent: true, model: "genesis/glimmer" });
+  }
+  const unsignedDeclared = { source: "declared", person: { id: "per_1", name: null, proof: "declared" } };
+  agentGenerations.set("unsigned", [
+    { id: "gen_2", project_id: "unsigned", task_id: "unsigned-worker", kind: "worker", generation: "g2", cause: "relaunch",
+      started_by: { kind: "coordinator" }, accountable: unsignedDeclared, harness: "opencode", model: "genesis/glimmer", started_at: minutesAgo(3) },
+    { id: "gen_1", project_id: "unsigned", task_id: "unsigned-worker", kind: "worker", generation: "g1", cause: "spawn",
+      started_by: { kind: "coordinator" }, accountable: unsignedDeclared, harness: "opencode", model: "genesis/glimmer", started_at: minutesAgo(5) },
+    { id: "gen_u-single", project_id: "unsigned", task_id: "unsigned-single", kind: "worker", generation: "g1", cause: "spawn",
+      started_by: { kind: "coordinator" }, accountable: unsignedDeclared, harness: "opencode", model: "genesis/glimmer", started_at: minutesAgo(4) },
+    { id: "gen_u-relaunch", project_id: "unsigned", task_id: "unsigned-relaunch", kind: "worker", generation: "g2", cause: "relaunch",
+      started_by: { kind: "coordinator" }, accountable: unsignedDeclared, harness: "opencode", model: "genesis/glimmer", started_at: minutesAgo(4) },
+    { id: "gen_u-mixed-2", project_id: "unsigned", task_id: "unsigned-mixed", kind: "worker", generation: "g2", cause: "relaunch",
+      started_by: { kind: "person", person: ada }, accountable: { source: "asked", person: ada }, harness: "opencode", model: "genesis/glimmer", started_at: minutesAgo(2) },
+    { id: "gen_u-mixed-1", project_id: "unsigned", task_id: "unsigned-mixed", kind: "worker", generation: "g1", cause: "spawn",
+      started_by: { kind: "coordinator" }, accountable: unsignedDeclared, harness: "opencode", model: "genesis/glimmer", started_at: minutesAgo(6) },
+    { id: "gen_u-coord-2", project_id: "unsigned", task_id: null, kind: "coordinator", generation: "g2", cause: "wake",
+      started_by: { kind: "coordinator" }, accountable: unsignedDeclared, harness: "opencode", model: "genesis/glimmer", started_at: minutesAgo(1) },
+    { id: "gen_u-coord-1", project_id: "unsigned", task_id: null, kind: "coordinator", generation: "g1", cause: "spawn",
+      started_by: { kind: "coordinator" }, accountable: unsignedDeclared, harness: "opencode", model: "genesis/glimmer", started_at: minutesAgo(7) },
+  ]);
+  // A lone first plain start for the coordinator, on its own Project:
+  // Settings shows nothing for it.
+  const singleProj = addProject({ id: "unsigned-single-coord", name: "Single coordinator start", agent_config: { harness: "opencode" },
+    started_by: { kind: "coordinator" }, accountable: { source: "declared", person: declared } });
+  agentGenerations.set(singleProj.id, [
+    { id: "gen_s1", project_id: singleProj.id, task_id: null, kind: "coordinator", generation: "g1", cause: "spawn",
+      started_by: { kind: "coordinator" }, accountable: unsignedDeclared, harness: "opencode", model: "genesis/glimmer", started_at: minutesAgo(2) },
+  ]);
   const p404 = addProject({ id: "attribution-404", name: "Old daemon", agent_config: { harness: "claude-code" } });
   addTask(p404.id, { id: "attr-404", title: "Old daemon task", state: "running", harness: "claude-code" }, { silent: true });
   const pErr = addProject({ id: "attribution-error", name: "Failing starts", agent_config: { harness: "claude-code" } });

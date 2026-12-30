@@ -206,3 +206,15 @@ export function taskViewShows(startedBy: StartedBy | null | undefined, accountab
     && accountable.person.proof !== "declared") return true;
   return startedBy?.kind === "person" && isConfirmedProof(startedBy.person);
 }
+
+/** Whether a start shows as a plain start in a start list: the person
+ *  is only declared, not known, or missing (the entry the task view
+ *  would hide). A plain start shows only when, why, the agent and the
+ *  model: never a person, "This computer", or an accountable /
+ *  started-by line. A person with a proof this version does not know
+ *  is not plain: the start names them and says it is not known how
+ *  they were confirmed. Decided by the entry alone, never by a guess
+ *  about sign-in on this Quark. */
+export function plainStart(startedBy: StartedBy | null | undefined, accountable: Accountable | null | undefined): boolean {
+  return !taskViewShows(startedBy, accountable);
+}

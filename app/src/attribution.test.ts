@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import type { Accountable, PersonSnapshot, StartedBy } from "./api/attribution";
-import { accountableLine, agentKindWords, attributionLines, generationCauseWords, generationSubject, proofWords, startedByLine, taskViewShows } from "./attribution";
+import { accountableLine, agentKindWords, attributionLines, generationCauseWords, generationSubject, plainStart, proofWords, startedByLine, taskViewShows } from "./attribution";
 
 const signedIn = (over: Partial<PersonSnapshot> = {}): PersonSnapshot =>
   ({ id: "per_ada", name: "Ada Lovelace", proof: "quark_cloud", ...over });
@@ -249,5 +249,24 @@ describe("taskViewShows (the quiet rule)", () => {
   });
   test("a declared starter alone does not show", () => {
     expect(taskViewShows({ kind: "person", person: declared() }, { source: "declared" })).toBe(false);
+  });
+});
+
+describe("plainStart", () => {
+  test("declared, not known, missing and unknown are plain", () => {
+    expect(plainStart({ kind: "coordinator" }, { source: "declared", person: declared() })).toBe(true);
+    expect(plainStart({ kind: "coordinator" }, { source: "not_known" })).toBe(true);
+    expect(plainStart(undefined, undefined)).toBe(true);
+    expect(plainStart({ kind: "unknown" }, { source: "unknown" })).toBe(true);
+    expect(plainStart({ kind: "person", person: declared() }, { source: "asked", person: declared() })).toBe(true);
+  });
+  test("a confirmed person is not plain, whatever the other side says", () => {
+    expect(plainStart({ kind: "coordinator" }, { source: "asked", person: signedIn() })).toBe(false);
+    expect(plainStart({ kind: "person", person: signedIn() }, { source: "declared" })).toBe(false);
+    expect(plainStart(undefined, { source: "brand-new-source", person: signedIn() })).toBe(false);
+  });
+  test("a person with a proof this version does not know is not plain", () => {
+    expect(plainStart({ kind: "coordinator" }, { source: "asked", person: signedIn({ name: "Ada", proof: "new-proof" }) })).toBe(false);
+    expect(plainStart({ kind: "person", person: signedIn({ name: "Ada", proof: "new-proof" }) }, { source: "asked", person: signedIn({ name: "Ada", proof: "new-proof" }) })).toBe(false);
   });
 });

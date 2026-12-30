@@ -1,7 +1,7 @@
 import { renderToString } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentGeneration } from "../api";
-import { AgentStartRow, MAX_PAGES, REREAD_DELAYS_MS, STARTS_PAGE, needsMorePages, newestMatchingId, rereadForNewEntry, showableStarts } from "./AgentStarts";
+import { AgentStartRow, MAX_PAGES, REREAD_DELAYS_MS, STARTS_PAGE, needsMorePages, newestMatchingId, quietSingleStart, rereadForNewEntry, showableStarts } from "./AgentStarts";
 
 const ada = { id: "per_ada", name: "Ada Lovelace", proof: "quark_cloud" };
 const declared = { id: "per_local", name: null, proof: "declared" };
@@ -12,15 +12,23 @@ const entry = (over: Partial<AgentGeneration> = {}): AgentGeneration => ({
   harness: "claude-code", model: "sonnet", started_at: "2026-12-30T10:00:00Z", ...over,
 });
 
-describe("showableStarts (the quiet rule)", () => {
-  it("keeps signed-in entries and drops declared or not-known ones", () => {
+describe("showableStarts", () => {
+  it("keeps signed-in, declared, not-known and missing entries alike", () => {
     const list = [
       entry({ id: "g1" }),
       entry({ id: "g2", started_by: { kind: "person", person: declared }, accountable: { source: "declared", person: declared } }),
       entry({ id: "g3", started_by: { kind: "coordinator" }, accountable: { source: "not_known" } }),
       entry({ id: "g4", started_by: undefined, accountable: undefined }),
+      entry({ id: "g5", started_by: { kind: "unknown" }, accountable: { source: "unknown" } }),
     ];
-    expect(showableStarts(list, false).map((e) => e.id)).toEqual(["g1"]);
+    expect(showableStarts(list, false).map((e) => e.id)).toEqual(["g1", "g2", "g3", "g4", "g5"]);
+  });
+  it("keeps a mixed list in order, signed-in and plain together", () => {
+    const list = [
+      entry({ id: "plain", started_by: { kind: "coordinator" }, accountable: { source: "declared", person: declared } }),
+      entry({ id: "signed" }),
+    ];
+    expect(showableStarts(list, false).map((e) => e.id)).toEqual(["plain", "signed"]);
   });
   it("coordinatorOnly keeps only coordinator entries", () => {
     const list = [entry({ id: "w", kind: "worker" }), entry({ id: "c", kind: "coordinator", task_id: null })];
@@ -29,6 +37,35 @@ describe("showableStarts (the quiet rule)", () => {
   });
   it("an unknown kind with a confirmed starter still shows", () => {
     expect(showableStarts([entry({ kind: "brand-new-kind" })], false)).toHaveLength(1);
+  });
+});
+
+describe("quietSingleStart", () => {
+  const plain = (over: Partial<AgentGeneration> = {}): AgentGeneration =>
+    entry({ started_by: { kind: "coordinator" }, accountable: { source: "declared", person: declared }, ...over });
+  it("a single first plain start, read to the end, is quiet", () => {
+    expect(quietSingleStart([plain({ cause: "spawn" })], true)).toBe(true);
+  });
+  it("a single first plain start with a further page is not quiet", () => {
+    expect(quietSingleStart([plain({ cause: "spawn" })], false)).toBe(false);
+  });
+  it("a single relaunch, or any other cause, shows", () => {
+    for (const cause of ["relaunch", "recover", "wake", "unknown", undefined]) {
+      expect(quietSingleStart([plain({ cause })], true)).toBe(false);
+    }
+  });
+  it("two plain starts show, even when both are first starts", () => {
+    expect(quietSingleStart([plain({ id: "a", cause: "spawn" }), plain({ id: "b", cause: "spawn" })], true)).toBe(false);
+  });
+  it("a single signed-in first start shows, as before", () => {
+    expect(quietSingleStart([entry({ cause: "spawn" })], true)).toBe(false);
+  });
+  it("a lone first start with a person of unknown proof is not quiet", () => {
+    const unknown = { id: "per_ada", name: "Ada", proof: "new-proof" };
+    expect(quietSingleStart([entry({ cause: "spawn", started_by: { kind: "coordinator" }, accountable: { source: "asked", person: unknown } })], true)).toBe(false);
+  });
+  it("nothing visible is not the single-start case", () => {
+    expect(quietSingleStart([], true)).toBe(false);
   });
 });
 
@@ -103,12 +140,54 @@ describe("AgentStartRow", () => {
     expect(html).toContain("owner when this agent started");
     expect(html).not.toContain("claude-code");
   });
-  it("a declared starter is This computer, not a signed-in person", () => {
+  it("a declared start shows plain: when, why, agent and model, no person", () => {
     const html = renderToString(AgentStartRow({
-      entry: entry({ started_by: { kind: "person", person: declared }, accountable: { source: "declared", person: declared } }),
+      entry: entry({ cause: "relaunch", harness: "opencode", model: "genesis/glimmer",
+        started_by: { kind: "coordinator" },
+        accountable: { source: "declared", person: { id: "per_1", name: null, proof: "declared" } } }),
     }));
-    expect(html).toContain("This computer");
-    expect(html).toContain("not confirmed by a sign-in");
-    expect(html).not.toContain("confirmed by sign-in ·");
+    expect(html).toContain("Worker");
+    expect(html).toContain("relaunched");
+    expect(html).toContain("opencode · genesis/glimmer");
+    expect(html).not.toContain("This computer");
+    expect(html).not.toContain("Accountable");
+    expect(html).not.toContain("Started by");
+    expect(html).not.toContain("the coordinator");
+    expect(html).not.toContain("per_1");
+    expect(html).not.toContain("not confirmed");
+  });
+  it("not-known and missing attribution show plain too", () => {
+    for (const over of [
+      { started_by: { kind: "coordinator" }, accountable: { source: "not_known" } },
+      { started_by: undefined, accountable: undefined },
+      { started_by: { kind: "unknown" }, accountable: { source: "unknown" } },
+    ]) {
+      const html = renderToString(AgentStartRow({ entry: entry({ cause: "wake", harness: null, model: undefined, ...over }) }));
+      expect(html).toContain("Worker");
+      expect(html).toContain("woken");
+      expect(html).not.toContain("Accountable");
+      expect(html).not.toContain("Started by");
+      expect(html).not.toContain("This computer");
+    }
+  });
+  it("a person with an unknown proof is named, with 'not known how', not confirmed", () => {
+    const unknown = { id: "per_ada", name: "Ada", proof: "new-proof" };
+    const html = renderToString(AgentStartRow({
+      entry: entry({ cause: "spawn", started_by: { kind: "coordinator" }, accountable: { source: "asked", person: unknown } }),
+    }));
+    expect(html).toContain("Accountable");
+    expect(html).toContain("Ada");
+    expect(html).toContain("not known how the person was confirmed");
+    expect(html).not.toContain("confirmed by sign-in");
+    expect(html).not.toContain("This computer");
+  });
+  it("a mixed list keeps the signed-in row attributed and the plain row plain", () => {
+    const signed = renderToString(AgentStartRow({ entry: entry() }));
+    const plain = renderToString(AgentStartRow({
+      entry: entry({ started_by: { kind: "coordinator" }, accountable: { source: "declared", person: declared } }),
+    }));
+    expect(signed).toContain("Ada Lovelace");
+    expect(plain).not.toContain("Ada Lovelace");
+    expect(plain).not.toContain("This computer");
   });
 });
