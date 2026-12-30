@@ -44,6 +44,67 @@ fn descendants(root: u32) -> HashMap<u32, u32> {
     out
 }
 
+/// Quark's own configuration, as `wire()` hands it to a launch, is
+/// seen by a real OpenCode 2.6.7 with web search off: the last
+/// document `debug config --standalone` lists is the
+/// `OPENCODE_CONFIG_CONTENT` one. Ignored: needs `opencode` 2.6.7.
+/// Uses only a temporary HOME/XDG home and a cleared environment.
+#[test]
+#[ignore = "needs opencode 2.6.7; uses only a temporary home"]
+fn quark_configuration_turns_web_search_off_for_real_opencode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let reg = quark_harness::ManifestRegistry::builtin();
+    let m = reg.get("opencode").unwrap();
+    let wiring = quark_harness::opencode::wire(
+        m,
+        &tmp.path().join("tools"),
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeSet::new(),
+        false,
+    )
+    .expect("OpenCode is wired")
+    .unwrap();
+    let content = &wiring.env["OPENCODE_CONFIG_CONTENT"];
+    let mut env: std::collections::HashMap<String, String> = [
+        ("PATH".to_string(), std::env::var("PATH").unwrap()),
+        ("HOME".to_string(), home.to_str().unwrap().into()),
+    ]
+    .into_iter()
+    .collect();
+    for (k, v) in [
+        ("XDG_DATA_HOME", home.join(".local/share")),
+        ("XDG_CONFIG_HOME", home.join(".config")),
+        ("XDG_STATE_HOME", home.join(".local/state")),
+        ("XDG_CACHE_HOME", home.join(".cache")),
+    ] {
+        env.insert(k.into(), v.to_str().unwrap().into());
+    }
+    env.insert("OPENCODE_CONFIG_CONTENT".into(), content.clone());
+    let out = std::process::Command::new("opencode")
+        .args(["debug", "config", "--standalone"])
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sources: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("debug config lists sources");
+    let docs: Vec<&serde_json::Value> = sources
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["type"] == "document")
+        .collect();
+    let last = docs.last().expect("a document source");
+    assert_eq!(last["info"]["websearch"], false, "{last}");
+}
+
 fn argv(pid: u32) -> Vec<String> {
     std::fs::read(format!("/proc/{pid}/cmdline"))
         .map(|b| {

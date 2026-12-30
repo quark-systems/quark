@@ -3500,6 +3500,10 @@ fn opencode_agent(env: &mut Env) -> quark_supervisor::Config {
     m.launch
         .argv
         .splice(..1, ["sh".to_string(), agent.display().to_string()]);
+    // A wake or recovery resumes through `resume_argv`, not `argv`.
+    m.launch
+        .resume_argv
+        .splice(..1, ["sh".to_string(), agent.display().to_string()]);
     env.manifests = Arc::new(quark_harness::ManifestRegistry::with([m]));
     let mut config = env.config();
     // Nothing answers here: the agent never gets Quark's tools.
@@ -3544,6 +3548,11 @@ async fn an_opencode_worker_without_its_tools_reports_through_the_status_file() 
     assert!(args.contains(&format!("--session\n{session}\n")), "{args}");
     let config = std::fs::read_to_string(g.dir.join("config")).unwrap();
     assert!(config.contains("{env:QUARK_MCP_URL}") && !config.contains("127.0.0.1"));
+    // The configuration the agent really got has no web search.
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&config).unwrap()["websearch"],
+        false
+    );
     // Nothing for git to pick up.
     let worktree = sup.task(&p, &t).unwrap().1.worktree.unwrap().path;
     assert_eq!(git(&worktree, &["status", "--porcelain"]), "");
@@ -3596,6 +3605,12 @@ async fn an_opencode_worker_on_a_worker_host_keeps_the_hosts_configuration() {
                     read("config").contains("{env:QUARK_MCP_URL}"),
                     "{markers:?}"
                 );
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&read("config")).unwrap()
+                        ["websearch"],
+                    false,
+                    "{markers:?}"
+                );
                 assert_eq!(read("config-file").trim(), "");
             }
             "file" => {
@@ -3607,6 +3622,11 @@ async fn an_opencode_worker_on_a_worker_host_keeps_the_hosts_configuration() {
                 );
                 let written = std::fs::read_to_string(g.dir.join("tools/opencode.json")).unwrap();
                 assert!(written.contains("{env:QUARK_MCP_URL}"), "{markers:?}");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&written).unwrap()["websearch"],
+                    false,
+                    "{markers:?}"
+                );
             }
             _ => {
                 assert_eq!(read("config").trim(), "");
@@ -3690,9 +3710,97 @@ async fn an_opencode_worker_host_warning_is_recorded_and_clears_on_a_good_launch
             .await
             .unwrap();
         let next = sup.task(&p, &t).unwrap().1;
-        assert_ne!(next.current.as_ref().unwrap().id, g.id);
-        assert!(next.warnings().is_empty(), "{markers:?}");
+        let next = next.current.unwrap();
+        assert_ne!(next.id, g.id);
+        assert!(
+            sup.task(&p, &t).unwrap().1.warnings().is_empty(),
+            "{markers:?}"
+        );
+        // The relaunched worker's configuration has no web search.
+        eventually("the relaunched worker's configuration", async || {
+            std::fs::read_to_string(next.dir.join("config"))
+                .map(|c| {
+                    serde_json::from_str::<serde_json::Value>(&c)
+                        .is_ok_and(|v| v["websearch"] == false)
+                })
+                .unwrap_or(false)
+        })
+        .await;
     }
+}
+
+/// A parked OpenCode worker woken by a message resumes on the same
+/// session id, and the configuration of that new generation has no
+/// web search either.
+#[tokio::test]
+async fn a_woken_opencode_worker_starts_without_web_search() {
+    let mut env = Env::new();
+    let mut config = opencode_agent(&mut env);
+    config.park_after = Some(std::time::Duration::ZERO);
+    let known = ById::new();
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_conversations(Arc::new(known.shared()));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.harness = "opencode".into();
+    req.assignment.effort = None;
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    let session = first.agent_session.clone().expect("a session id");
+    known.keep(&session);
+    async fn no_websearch(dir: &std::path::Path) -> bool {
+        std::fs::read_to_string(dir.join("config"))
+            .map(|c| {
+                serde_json::from_str::<serde_json::Value>(&c).is_ok_and(|v| v["websearch"] == false)
+            })
+            .unwrap_or(false)
+    }
+    let first_dir = first.dir.clone();
+    eventually("the first start's configuration", async || {
+        no_websearch(&first_dir).await
+    })
+    .await;
+    eventually("the first report", async || {
+        sup.tick().await.unwrap();
+        std::fs::read_to_string(first.dir.join("status"))
+            .is_ok_and(|s| s.contains("working: on it"))
+    })
+    .await;
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(first.dir.join("status"))
+        .unwrap();
+    writeln!(f, "done: PR https://github.com/o/r/pull/7 checks green").unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
+    unparked(&sup, &p, &t).await;
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    assert_eq!(woken.agent_session.as_deref(), Some(session.as_str()));
+    // The wake runs as a background job: the generation is recorded
+    // before its agent starts, so wait for the agent's own file.
+    let woken_dir = woken.dir.clone();
+    for _ in 0..100 {
+        if woken_dir.join("config").exists() {
+            break;
+        }
+        sup.tick().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        woken_dir.join("config").exists(),
+        "the woken agent never wrote its configuration"
+    );
+    assert!(no_websearch(&woken_dir).await);
 }
 
 /// The plugin's signals drive an OpenCode worker's state, and a message sent

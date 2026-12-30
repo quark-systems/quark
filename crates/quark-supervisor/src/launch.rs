@@ -646,6 +646,39 @@ mod tests {
         let config = &p.env["OPENCODE_CONFIG_CONTENT"];
         assert!(config.contains("/state/p/t1/g1/tools"), "{config}");
         assert!(!config.contains("http://q"), "{config}");
+        // A worker has no web search, on a first start and on a resume:
+        // the tool would open a provider form nobody can answer, and
+        // the answer would be stored for the whole installation.
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(config).unwrap()["websearch"],
+            false
+        );
+        i.resume = true;
+        let p = plan(&i).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&p.env["OPENCODE_CONFIG_CONTENT"]).unwrap()
+                ["websearch"],
+            false
+        );
+        i.resume = false;
+        // When the person uses the content variable, Quark's
+        // configuration goes in the file named by OPENCODE_CONFIG,
+        // with the same setting.
+        let inherited = BTreeSet::from([quark_harness::opencode::CONTENT_ENV.to_string()]);
+        i.inherited = &inherited;
+        let p = plan(&i).unwrap();
+        let file = p
+            .files
+            .iter()
+            .find(|(f, _)| f.ends_with("tools/opencode.json"))
+            .expect("Quark's configuration in a file");
+        assert_eq!(p.env["OPENCODE_CONFIG"], file.0.to_string_lossy());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&file.1).unwrap()["websearch"],
+            false
+        );
+        i.inherited = &NOTHING;
+        let p = plan(&i).unwrap();
         assert_eq!(p.env[env::MCP_URL], "http://q/mcp/t1/g1");
         // Everything it writes is beside the brief, not in the worktree.
         assert_eq!(p.files.len(), 2);
