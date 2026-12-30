@@ -267,4 +267,148 @@ describe("web session", () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect((globalThis as any).location.reload).not.toHaveBeenCalled();
   });
+  it("an event during a running ask gets exactly one more ask, for two events too", async () => {
+    hosted();
+    let resolveFirst!: (r: Response) => void;
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveFirst = resolve; }))
+      .mockImplementation(async () => new Response(JSON.stringify({ access_token: "tok", expires_in: 900, session: "s-alice" }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const first = checkWebSession();
+    const e1 = checkWebSession({ event: true });
+    const e2 = checkWebSession({ event: true });
+    resolveFirst(new Response(JSON.stringify({ access_token: "tok", expires_in: 900, session: "s-alice" }), { status: 200 }));
+    await expect(Promise.all([first, e1, e2])).resolves.toEqual([false, false, false]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect((globalThis as any).location.reload).not.toHaveBeenCalled();
+  });
+
+  it("an event during the follow-up ask gets one more after it", async () => {
+    hosted();
+    const resolvers: ((r: Response) => void)[] = [];
+    const fetchMock = vi.fn(() => new Promise<Response>((resolve) => { resolvers.push(resolve); }));
+    vi.stubGlobal("fetch", fetchMock);
+    const answer = () => new Response(JSON.stringify({ access_token: "tok", expires_in: 900, session: "s-alice" }), { status: 200 });
+    const first = checkWebSession();
+    const e1 = checkWebSession({ event: true });
+    resolvers[0](answer());
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    const e2 = checkWebSession({ event: true });
+    resolvers[1](answer());
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    resolvers[2](answer());
+    await expect(Promise.all([first, e1, e2])).resolves.toEqual([false, false, false]);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("the follow-up ask reloads on a 401", async () => {
+    hosted();
+    vi.stubGlobal("fetch", trade("s-alice"));
+    await expect(checkWebSession()).resolves.toBe(false);
+    let resolveFirst!: (r: Response) => void;
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveFirst = resolve; }))
+      .mockImplementation(status(401));
+    vi.stubGlobal("fetch", fetchMock);
+    const first = checkWebSession();
+    const event = checkWebSession({ event: true });
+    resolveFirst(new Response(JSON.stringify({ access_token: "tok", expires_in: 900, session: "s-alice" }), { status: 200 }));
+    await expect(first).resolves.toBe(false);
+    await vi.waitFor(() => expect((globalThis as any).location.reload).toHaveBeenCalledTimes(1));
+    await expect(Promise.race([event.then(() => "settled"), new Promise((r) => setTimeout(() => r("pending"), 10))])).resolves.toBe("pending");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("the follow-up ask reloads on another id", async () => {
+    hosted();
+    vi.stubGlobal("fetch", trade("s-alice"));
+    await expect(checkWebSession()).resolves.toBe(false);
+    let resolveFirst!: (r: Response) => void;
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveFirst = resolve; }))
+      .mockImplementation(trade("s-bob"));
+    vi.stubGlobal("fetch", fetchMock);
+    const first = checkWebSession();
+    const event = checkWebSession({ event: true });
+    resolveFirst(new Response(JSON.stringify({ access_token: "tok", expires_in: 900, session: "s-alice" }), { status: 200 }));
+    await expect(first).resolves.toBe(false);
+    await vi.waitFor(() => expect((globalThis as any).location.reload).toHaveBeenCalledTimes(1));
+    await expect(Promise.race([event.then(() => "settled"), new Promise((r) => setTimeout(() => r("pending"), 10))])).resolves.toBe("pending");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("no follow-up ask when the first ask already reloads", async () => {
+    hosted();
+    vi.stubGlobal("fetch", trade("s-alice"));
+    await expect(checkWebSession()).resolves.toBe(false);
+    let resolveFirst!: (r: Response) => void;
+    const fetchMock = vi.fn().mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveFirst = resolve; }));
+    vi.stubGlobal("fetch", fetchMock);
+    const first = checkWebSession();
+    const event = checkWebSession({ event: true });
+    resolveFirst(new Response(JSON.stringify({ access_token: "tok", expires_in: 900, session: "s-bob" }), { status: 200 }));
+    await vi.waitFor(() => expect((globalThis as any).location.reload).toHaveBeenCalledTimes(1));
+    await expect(Promise.race([Promise.all([first, event]).then(() => "settled"), new Promise((r) => setTimeout(() => r("pending"), 25))])).resolves.toBe("pending");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("no follow-up ask on a 404 or a 401 with no id known", async () => {
+    hosted();
+    for (const firstStatus of [404, 401]) {
+      resetWebSessionForTests();
+      let resolveFirst!: (r: Response) => void;
+      const fetchMock = vi.fn()
+        .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveFirst = resolve; }))
+        .mockImplementation(async () => new Response(JSON.stringify({ access_token: "tok", expires_in: 900, session: "s-alice" }), { status: 200 }));
+      vi.stubGlobal("fetch", fetchMock);
+      const first = checkWebSession();
+      const event = checkWebSession({ event: true });
+      resolveFirst(new Response("{}", { status: firstStatus }));
+      await expect(Promise.all([first, event])).resolves.toEqual([false, false]);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("an event from before a new sign-in does not act on the new one", async () => {
+    hosted();
+    let resolveFirst!: (r: Response) => void;
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveFirst = resolve; }))
+      .mockImplementation(async () => new Response(JSON.stringify({ access_token: "tok", expires_in: 900, session: "s-alice" }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const first = checkWebSession();
+    const event = checkWebSession({ event: true });
+    beginSignin();
+    resolveFirst(new Response(JSON.stringify({ access_token: "tok", expires_in: 900, session: "s-alice" }), { status: 200 }));
+    await expect(Promise.all([first, event])).resolves.toEqual([false, false]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks nothing on its own while idle", async () => {
+    hosted();
+    vi.stubGlobal("fetch", trade("s-alice"));
+    await expect(checkWebSession()).resolves.toBe(false);
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ access_token: "tok", expires_in: 900, session: "s-alice" }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await new Promise((r) => setTimeout(r, 25));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("an event after a new sign-in during a running ask still gets a follow-up", async () => {
+    hosted();
+    let resolveFirst!: (r: Response) => void;
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(() => new Promise<Response>((resolve) => { resolveFirst = resolve; }))
+      .mockImplementation(async () => new Response(JSON.stringify({ access_token: "tok", expires_in: 900, session: "s-alice" }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const first = checkWebSession();
+    const firstEvent = checkWebSession({ event: true });
+    // A new sign-in begins, then another event arrives, still during the ask.
+    beginSignin();
+    const secondEvent = checkWebSession({ event: true });
+    resolveFirst(new Response(JSON.stringify({ access_token: "tok", expires_in: 900, session: "s-alice" }), { status: 200 }));
+    await expect(Promise.all([first, firstEvent, secondEvent])).resolves.toEqual([false, false, false]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
 });
