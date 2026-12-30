@@ -15,6 +15,7 @@ page lists every merged pull request.
 - Quark Cloud: one Cluster that doesn't answer while it is being deleted no longer holds up the deletion of other Clusters and organisations.
 - Quark's servers and both of its edges now write request addresses to their logs without the part after the question mark.
 - System health now says when a worker host has less than 10 GiB of disk space left, before new workers stop starting there (5 GiB) and before builds and saves fail.
+- The iPhone, iPad and menu bar apps check addresses and answers more strictly, and no longer follow an address that forwards to another one.
 - On Linux, a Sandbox start that bubblewrap gives up on is tried again; when it cannot start, the launch fails and names the reason, and the Sandbox is checked again when a task needs it, without a restart.
 - A worker's page now says whether it started with its own process list and, when it started without one, why.
 - A worker that reads a message and ends its turn without reporting done or asking is no longer parked silently: Quark nudges it, tells the coordinator, and holds a pull request merge until it reports. An OpenCode worker with a background command still running is not parked before the coordinator is told, since only OpenCode can say a command is still running. When such a worker is woken on this machine, it is told which background command was stopped with it.

@@ -188,7 +188,9 @@ example as `X-Forwarded-Id-Token`) and quarkd would get
 The desktop app and the iPhone and iPad app add a hosted listener as *Another
 address*: over `https`, or over plain `http` when it is a Tailscale name
 (`http://<machine>.<tailnet>.ts.net:<port>`), since Tailscale encrypts that
-traffic. Each asks for a code when the Quark does. On an iPhone or iPad, the
+traffic between the devices. That reliance holds only while the name is
+resolved by Tailscale and the device is in the tailnet. Each asks for a code
+when the Quark does. On an iPhone or iPad, the
 Camera app opens the QR code in Quark. On a Mac, the desktop app, QuarkBar and
 the CLI share one sign-in per address.
 

@@ -157,6 +157,10 @@ public final class Outbox {
             case let .status(code, _) where code >= 500 || code == 408: return ambiguous(out)
             case let .status(_, message): return .stop(message)
             case .needsCode: return .stop(e.localizedDescription)
+            case .redirectRefused: return .stop(e.localizedDescription)
+            // The answer arrived and was too large: the request had
+            // arrived, so whether it was taken is not known.
+            case .answerTooLarge: return ambiguous(out)
             case .notHTTP: return ambiguous(out)
             }
         }

@@ -51,6 +51,15 @@ public struct CloudRuntime: Codable, Equatable, Identifiable, Sendable {
     public var address: String?
     /// The person it belongs to.
     public var createdBy: String?
+
+    /// The address checked as a typed one is (`QuarkAddress.cloudAddress`).
+    /// Nil when Quark Cloud named an unusable one: show it as unusable
+    /// and send no token there.
+    public var usableAddress: URL? { address.flatMap(QuarkAddress.cloudAddress) }
+    public var addressProblem: String? {
+        guard address != nil, usableAddress == nil else { return nil }
+        return "Quark Cloud named an address that can't be used."
+    }
 }
 
 /// A Project as Quark Cloud knows it, which it does while the Quark it is on sleeps.
@@ -74,14 +83,16 @@ public struct CloudProject: Codable, Equatable, Identifiable, Sendable {
 }
 
 /// One sign-in through the browser: GitHub, then back to the app with a one-time code only
-/// this sign-in can use (PKCE).
-public struct CloudSignIn: Sendable {
+/// this sign-in can use (PKCE). A class, so an answer can mark the attempt used once.
+public final class CloudSignIn: @unchecked Sendable {
     public static let scheme = "quark"
     static let redirect = "quark://signed-in"
 
     public let control: String
     let verifier: String
     let state: String
+    private let usedLock = NSLock()
+    private var used = false
 
     /// `address` is what the person typed; a missing `https://` is added.
     public init(address: String) throws {
@@ -119,11 +130,26 @@ public struct CloudSignIn: Sendable {
         return c.url!
     }
 
-    /// The one-time code in the link the browser came back with.
+    /// The one-time code in the link the browser came back with. Only the
+    /// exact link `redirect` named, each parameter at most once, and only
+    /// once per attempt: a second answer is refused, also when the first
+    /// failed. The attempt is marked used before anything is checked.
     func code(from callback: URL) throws -> String {
-        let items = URLComponents(url: callback, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        usedLock.lock()
+        let first = !used
+        used = true
+        usedLock.unlock()
+        guard first else { throw CloudError.refused("already_used") }
+        guard let c = URLComponents(url: callback, resolvingAgainstBaseURL: false),
+              c.scheme?.lowercased() == Self.scheme, c.host?.lowercased() == "signed-in",
+              c.path.isEmpty, c.user == nil, c.password == nil, c.fragment == nil,
+              let items = c.queryItems else { throw CloudError.refused("bad_answer") }
+        var seen: Set<String> = []
+        for item in items where !seen.insert(item.name).inserted {
+            throw CloudError.refused("bad_answer")
+        }
         func value(_ name: String) -> String? { items.first { $0.name == name }?.value }
-        if let error = value("error") { throw CloudError.refused(error) }
+        if let error = value("error") { throw CloudError.refused(ServerText.cap(error, limit: 100)) }
         guard value("state") == state, let code = value("code"), !code.isEmpty else { throw CloudError.refused("bad_answer") }
         return code
     }
@@ -236,11 +262,13 @@ extension QuarkCloud {
             req.setValue("application/json", forHTTPHeaderField: "content-type")
         }
         if let bearer { req.setValue("Bearer \(bearer)", forHTTPHeaderField: "authorization") }
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await quarkFetch(session: session, request: req,
+            limit: path == "/v1/auth/token" ? AnswerLimits.signIn : nil,
+            redirectError: { CloudError.redirectRefused }, tooLargeError: { CloudError.answerTooLarge })
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
             let detail = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error.message
-            throw CloudError.status(status, detail ?? "no reason given")
+            throw CloudError.status(status, detail.map { ServerText.cap($0) } ?? "no reason given")
         }
         return data
     }

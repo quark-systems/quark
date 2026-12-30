@@ -389,9 +389,7 @@ final class SignInSwitchAppTests: XCTestCase {
     }
 
     func model(_ dir: URL) -> AppModel {
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [Stub.self]
-        return AppModel(files: Files(dir: dir), session: URLSession(configuration: config))
+        return AppModel(files: Files(dir: dir), session: makeQuarkSession(protocolClasses: [Stub.self]))
     }
 
     func signIn(_ model: AppModel) async throws {
@@ -803,5 +801,27 @@ final class WidgetLinkTests: XCTestCase {
         """#.utf8))
         let there = try XCTUnwrap(URLComponents(url: Glance.link(item), resolvingAgainstBaseURL: false))
         XCTAssertEqual(Place(link: there.percentEncodedPath, title: "Draw it", project: "prj_1"), .worker(id: "t_1", title: "Draw it", project: "prj_1"))
+    }
+}
+
+final class ClientNilPhaseTests: XCTestCase {
+    func testUnusableAddressThenNone() {
+        let unusable = LiveQuark.clientNilPhase(held: false, addressProblem: "can't be used",
+                                                current: .connecting, shown: nil)
+        XCTAssertEqual(unusable.phase, .offline("can't be used"))
+        XCTAssertEqual(unusable.shown, "can't be used")
+        // A later answer with no address drops the sentence.
+        let next = LiveQuark.clientNilPhase(held: false, addressProblem: nil,
+                                            current: unusable.phase, shown: unusable.shown)
+        XCTAssertEqual(next.phase, .empty)
+        XCTAssertNil(next.shown)
+    }
+
+    func testOtherOfflineTextStays() {
+        let next = LiveQuark.clientNilPhase(held: false, addressProblem: nil,
+                                            current: .offline("Quark did not answer"), shown: nil)
+        XCTAssertEqual(next.phase, .offline("Quark did not answer"))
+        XCTAssertTrue(LiveQuark.clientNilPhase(held: true, addressProblem: "can't be used",
+                                            current: .offline("can't be used"), shown: "can't be used").phase == .connecting)
     }
 }

@@ -2,6 +2,7 @@ import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
+@testable import QuarkKit
 
 /// Answers a session's requests from a closure and keeps what was asked.
 final class FakeWeb: @unchecked Sendable {
@@ -17,6 +18,11 @@ final class FakeWeb: @unchecked Sendable {
     enum Answer {
         case json(String, Int = 200, [String: String] = [:])
         case fail(URLError.Code)
+        /// A 3xx answer pointing at `to`, handed over as an ordinary
+        /// answer: a `URLProtocol` fake never asks the session's
+        /// redirect delegate, so the fetch refuses it. Real servers
+        /// exercise the delegate (RealServerTests).
+        case redirect(to: String, status: Int = 302)
     }
 
     private static let lock = NSLock()
@@ -30,9 +36,7 @@ final class FakeWeb: @unchecked Sendable {
 
     init(_ answer: @escaping (Request) -> Answer) {
         self.answer = answer
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [Wire.self]
-        session = URLSession(configuration: config)
+        session = makeQuarkSession(protocolClasses: [Wire.self])
         Self.lock.lock()
         Self.current = self
         Self.lock.unlock()
@@ -65,6 +69,10 @@ final class FakeWeb: @unchecked Sendable {
                 client?.urlProtocolDidFinishLoading(self)
             case let .fail(code):
                 client?.urlProtocol(self, didFailWithError: URLError(code))
+            case let .redirect(to, status):
+                let r = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["location": to])!
+                client?.urlProtocol(self, didReceive: r, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocolDidFinishLoading(self)
             }
         }
     }
