@@ -547,6 +547,33 @@ fn cap_fallback_reason(reason: &str) -> String {
     one_line
 }
 
+/// The launch failure when a Sandbox start's wrapped tries are
+/// used up, or after the wait without a claim. Unlike the
+/// process-only fallback there is no unwrapped start after it:
+/// the launch fails with the reason. `ended` says how the last
+/// wait ended, as in [`fallback_warning`].
+fn sandbox_failure_warning(ended: bool, last_line: Option<&str>) -> String {
+    if ended {
+        match last_line {
+            Some(line) => format!(
+                "sandbox isolation could not start the worker after {} tries (bwrap ended before the agent ran: {line})",
+                quark_isolation::MAX_START_TRIES
+            ),
+            None => format!(
+                "sandbox isolation could not start the worker after {} tries (bwrap ended before the agent ran)",
+                quark_isolation::MAX_START_TRIES
+            ),
+        }
+    } else {
+        match last_line {
+            Some(line) => format!(
+                "sandbox isolation could not start the worker (the wrapper did not get ready within 30 seconds: {line})"
+            ),
+            None => "sandbox isolation could not start the worker (the wrapper did not get ready within 30 seconds)".to_string(),
+        }
+    }
+}
+
 /// A worker's worktree on a worker host ([`Supervisor::worktrees_on`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostWorktree {
@@ -1614,6 +1641,63 @@ fn restart_retry_wait(base: Duration, attempts: u32) -> Duration {
             .saturating_mul(2u128.pow(attempts.saturating_sub(1).min(5)))
             .min(2 * 60 * 1000) as u64,
     )
+}
+
+/// One wrapped start try: the argv/env a session runs and the
+/// start token that proves whether the agent ran.
+struct PreparedTry {
+    pair: (Vec<String>, std::collections::BTreeMap<String, String>),
+    token: PathBuf,
+}
+
+/// How making one process-only wrapped try failed: the caller
+/// starts unwrapped instead, with a warning unless it is `Bare`.
+/// `setting` is what the last try read: `Some` only when a setting
+/// file was read, so a launch without one records no guess.
+enum ProcessOnlyTryError {
+    /// Start unwrapped, no warning: the setting is off or not set up.
+    Bare { setting: Option<bool> },
+    /// Start unwrapped with this reason as a launch warning.
+    Unwrapped {
+        reason: String,
+        setting: Option<bool>,
+    },
+}
+
+/// What a local `Native` start ended as, for the `Launched`
+/// record: the session, whether it was wrapped, whether the
+/// setting was on, why it fell back, and any launch warnings.
+struct ProcessOnlyStart {
+    info: quark_core::session::SessionInfo,
+    process_only: Option<bool>,
+    process_only_setting: Option<bool>,
+    process_only_fallback: Option<String>,
+    warnings: Vec<(String, WarningKind)>,
+}
+
+/// The fallback reason stored with a start, from the warning
+/// text: capped and scrubbed in one place.
+fn stored_fallback(reason: &str, spec: &ProcessSpec) -> String {
+    cap_fallback_reason(&scrub_secrets(reason, &spec.env))
+}
+
+/// The end of [`Supervisor::run_wrapped_tries`]. It knows neither
+/// mode and never calls `isolation.wrap`; what follows each end
+/// belongs to the caller.
+enum WrappedStart<E> {
+    /// The agent claimed the token and ran.
+    Ran(quark_core::session::SessionInfo),
+    /// The tries were used up, or the wait ran out, with the try
+    /// claimed before the agent ran: `ended` says how the wait
+    /// ended, `last_line` is bwrap's last screen line.
+    UsedUp {
+        ended: bool,
+        last_line: Option<String>,
+    },
+    /// The token could not be claimed: nothing is known.
+    Unknown { kill_failed: bool },
+    /// A try could not be made; `E` is the caller's error.
+    NotMade(E),
 }
 
 impl Supervisor {
@@ -2913,10 +2997,26 @@ impl Supervisor {
             )));
         }
         if !self.isolation.modes().contains(&assignment.isolation) {
-            return Err(CoreError::Unsupported(format!(
-                "isolation {:?} on this host",
-                assignment.isolation
-            )));
+            // A bubblewrap Sandbox found (or lost) since start-up
+            // is decided by a fresh probe, not the start-up list;
+            // the launch probes afresh again before wrapping.
+            if assignment.isolation == quark_core::IsolationMode::Sandbox
+                && self.isolation.sandbox_backend() != quark_core::SandboxBackend::Seatbelt
+            {
+                match self.isolation.sandbox_exe().await {
+                    Ok(_) => {}
+                    Err(reason) => {
+                        return Err(CoreError::Unsupported(format!(
+                            "this host has no usable sandbox: {reason}"
+                        )));
+                    }
+                }
+            } else {
+                return Err(CoreError::Unsupported(format!(
+                    "isolation {:?} on this host",
+                    assignment.isolation
+                )));
+            }
         }
         let key = (project.clone(), task.clone());
         self.await_restart_job(&key).await;
@@ -3214,43 +3314,281 @@ impl Supervisor {
         Ok(true)
     }
 
-    /// Decide, at this launch, whether a local worker starts in the
-    /// process-only wrapper. Returns
-    /// `(wrapped, fallback_reason, setting_was_on, argv/env, start_token)`.
-    /// `setting_was_on` is `Some` only when a `Native` launch read a
-    /// setting file: a `Sandbox` assignment and a launch without a
-    /// setting file have no answer to "was it on", and the record
-    /// must not guess `off`.
-    ///
-    /// Only a worker on this machine with a `Native` assignment is
-    /// eligible: worker hosts and the coordinator are not wrapped, and
-    /// a `Sandbox` assignment keeps its own wrapper. The setting is
-    /// read fresh each launch, so a change affects the next generation
-    /// only. When the setting is on but the mode cannot be used (or the
-    /// wrap fails), the worker starts exactly as today and the reason
-    /// is returned for a launch warning — never silently.
-    ///
-    /// A wrapped try gets a fresh start token in the generation's
-    /// private `dir`: the agent's command is wrapped in the token
-    /// claim before the wrapper wraps it, and the token path comes
-    /// back so `launch` can wait on it and claim it. Unwrapped
-    /// returns have no token.
-    async fn process_only_wrap(
+    /// Run wrapped start tries through `make`, each with a fresh
+    /// session from `create_session`. A try whose token the agent
+    /// claimed ran: keep it, never try again. A try the supervisor
+    /// claims ended before the agent ran: end its session and try
+    /// again, at most `MAX_START_TRIES` in all. Returns only the
+    /// four ends of [`WrappedStart`]; a session that cannot be
+    /// created fails the launch at once.
+    async fn run_wrapped_tries<E, M, C, MF, CF>(
+        &self,
+        make: M,
+        create_session: C,
+    ) -> Result<WrappedStart<E>, CoreError>
+    where
+        M: FnMut() -> MF,
+        MF: std::future::Future<Output = Result<PreparedTry, E>>,
+        C: FnMut(Vec<String>, std::collections::BTreeMap<String, String>) -> CF,
+        CF: std::future::Future<Output = Result<quark_core::session::SessionInfo, CoreError>>,
+    {
+        let mut make = make;
+        let mut create_session = create_session;
+        for attempt in 1..=quark_isolation::MAX_START_TRIES {
+            let PreparedTry { pair, token } = match make().await {
+                Ok(prepared) => prepared,
+                Err(e) => return Ok(WrappedStart::NotMade(e)),
+            };
+            let created = match create_session(pair.0, pair.1).await {
+                Ok(created) => created,
+                Err(e) => {
+                    // The session never started, so the token was
+                    // never claimed; remove it.
+                    let _ = std::fs::remove_file(&token);
+                    return Err(e);
+                }
+            };
+            enum Next {
+                Keep,
+                Retry,
+                UsedUp(bool),
+                Unknown,
+            }
+            let next = match wait_for_start_token(self, &token, &created.id).await {
+                StartWait::Ran => Next::Keep,
+                StartWait::Timeout => match settle_token(&token) {
+                    TryOutcome::Ran => Next::Keep,
+                    TryOutcome::Claimed => Next::UsedUp(false),
+                    TryOutcome::Unknown => Next::Unknown,
+                },
+                StartWait::Ended => match settle_token(&token) {
+                    TryOutcome::Ran => Next::Keep,
+                    TryOutcome::Claimed if attempt == quark_isolation::MAX_START_TRIES => {
+                        Next::UsedUp(true)
+                    }
+                    TryOutcome::Claimed => Next::Retry,
+                    TryOutcome::Unknown => Next::Unknown,
+                },
+            };
+            // Snapshot before ending the session: after the kill
+            // there is no screen to read.
+            let used_up_line = if matches!(next, Next::UsedUp(_)) {
+                last_screen_line(self, &created.id).await
+            } else {
+                None
+            };
+            // End every try that is not kept, a retry included:
+            // its session must leave the list for this task.
+            let mut kill_failed = false;
+            if !matches!(next, Next::Keep) {
+                if let Err(e) = self.sessions.kill(&created.id).await {
+                    kill_failed = true;
+                    tracing::warn!(
+                        session = %created.id.0,
+                        error = %e,
+                        "ending a session for a wrapped try failed"
+                    );
+                }
+            }
+            match next {
+                Next::Keep => return Ok(WrappedStart::Ran(created)),
+                Next::Unknown => return Ok(WrappedStart::Unknown { kill_failed }),
+                Next::UsedUp(ended) => {
+                    return Ok(WrappedStart::UsedUp {
+                        ended,
+                        last_line: used_up_line,
+                    })
+                }
+                Next::Retry => {
+                    tokio::time::sleep(quark_isolation::start_retry_pause(attempt)).await;
+                }
+            }
+        }
+        // The loop returns on every try except a retry, and the
+        // last try cannot retry: unreachable, but say so plainly.
+        Ok(WrappedStart::UsedUp {
+            ended: true,
+            last_line: None,
+        })
+    }
+
+    /// Start a local `Native` worker, in the process-only wrapper
+    /// when the setting is on. This is the only caller that may
+    /// turn a wrapped start's end into an unwrapped start: when
+    /// the setting is off, unreadable, unusable, or the tries are
+    /// used up, the worker starts as today and the reason is
+    /// recorded as a launch warning — never silently. The last
+    /// try decides what is recorded: the setting is read again
+    /// on each try.
+    async fn start_process_only<C, CF>(
         &self,
         spec: &ProcessSpec,
         dir: &Path,
-    ) -> Result<(
-        bool,
-        Option<String>,
-        Option<bool>,
-        (Vec<String>, std::collections::BTreeMap<String, String>),
-        Option<PathBuf>,
-    )> {
+        create_session: C,
+    ) -> Result<ProcessOnlyStart, LaunchError>
+    where
+        C: FnMut(Vec<String>, std::collections::BTreeMap<String, String>) -> CF,
+        CF: std::future::Future<Output = Result<quark_core::session::SessionInfo, CoreError>>,
+    {
         if spec.mode != quark_core::IsolationMode::Native {
-            return Ok((false, None, None, self.isolation.wrap(spec).await?, None));
+            return Err(LaunchError::Failed(CoreError::Unsupported(format!(
+                "process-only start for isolation {:?}",
+                spec.mode
+            ))));
         }
+        let mut create_session = create_session;
+        let warnings = Vec::new();
+        let outcome = self
+            .run_wrapped_tries(|| self.process_only_try(spec, dir), &mut create_session)
+            .await
+            .map_err(LaunchError::Failed)?;
+        let unwrapped = |info,
+                         warning: Option<String>,
+                         setting: Option<bool>,
+                         mut warnings: Vec<(String, WarningKind)>| {
+            let fallback = warning
+                .as_deref()
+                .map(|reason| stored_fallback(reason, spec));
+            if let Some(reason) = warning {
+                warnings.push((reason, WarningKind::Launch));
+            }
+            Ok(ProcessOnlyStart {
+                info,
+                process_only: Some(false),
+                process_only_setting: setting,
+                process_only_fallback: fallback,
+                warnings,
+            })
+        };
+        match outcome {
+            WrappedStart::Ran(info) => Ok(ProcessOnlyStart {
+                info,
+                process_only: Some(true),
+                process_only_setting: Some(true),
+                process_only_fallback: None,
+                warnings,
+            }),
+            WrappedStart::Unknown { kill_failed } => {
+                let mut reason =
+                    "could not tell whether the wrapped start ran its agent; the launch was not retried".to_string();
+                if kill_failed {
+                    reason.push_str("; the session could not be ended");
+                }
+                Err(LaunchError::Failed(CoreError::Backend(reason)))
+            }
+            WrappedStart::UsedUp { ended, last_line } => {
+                let warning = fallback_warning(ended, last_line.as_deref());
+                let (argv, env) = self
+                    .isolation
+                    .wrap(spec)
+                    .await
+                    .map_err(LaunchError::Failed)?;
+                let info = create_session(argv, env)
+                    .await
+                    .map_err(LaunchError::Failed)?;
+                unwrapped(info, Some(warning), Some(true), warnings)
+            }
+            WrappedStart::NotMade(ProcessOnlyTryError::Bare { setting }) => {
+                let (argv, env) = self
+                    .isolation
+                    .wrap(spec)
+                    .await
+                    .map_err(LaunchError::Failed)?;
+                let info = create_session(argv, env)
+                    .await
+                    .map_err(LaunchError::Failed)?;
+                unwrapped(info, None, setting, warnings)
+            }
+            WrappedStart::NotMade(ProcessOnlyTryError::Unwrapped { reason, setting }) => {
+                let (argv, env) = self
+                    .isolation
+                    .wrap(spec)
+                    .await
+                    .map_err(LaunchError::Failed)?;
+                let info = create_session(argv, env)
+                    .await
+                    .map_err(LaunchError::Failed)?;
+                unwrapped(info, Some(reason), setting, warnings)
+            }
+        }
+    }
+
+    /// The ordinary wrap and one create: no wrapper of this
+    /// supervisor's own. `Container` takes it (and fails in
+    /// `wrap`, as today); a Seatbelt `Sandbox` takes it too,
+    /// since Seatbelt copies no mounts.
+    async fn plain_wrap_start<C, CF>(
+        &self,
+        spec: &ProcessSpec,
+        mut create_session: C,
+    ) -> Result<quark_core::session::SessionInfo, LaunchError>
+    where
+        C: FnMut(Vec<String>, std::collections::BTreeMap<String, String>) -> CF,
+        CF: std::future::Future<Output = Result<quark_core::session::SessionInfo, CoreError>>,
+    {
+        let (argv, env) = self
+            .isolation
+            .wrap(spec)
+            .await
+            .map_err(LaunchError::Failed)?;
+        create_session(argv, env).await.map_err(LaunchError::Failed)
+    }
+
+    /// Start a local `Sandbox` worker with the `bwrap` at `exe`,
+    /// already proved by a fresh probe. Every end but `Ran` is an
+    /// error: there is no unwrapped start on this path.
+    async fn start_sandboxed<C, CF>(
+        &self,
+        spec: &ProcessSpec,
+        dir: &Path,
+        exe: &Path,
+        create_session: C,
+    ) -> Result<quark_core::session::SessionInfo, LaunchError>
+    where
+        C: FnMut(Vec<String>, std::collections::BTreeMap<String, String>) -> CF,
+        CF: std::future::Future<Output = Result<quark_core::session::SessionInfo, CoreError>>,
+    {
+        let outcome = self
+            .run_wrapped_tries(|| self.sandbox_try(spec, dir, exe), create_session)
+            .await
+            .map_err(LaunchError::Failed)?;
+        match outcome {
+            WrappedStart::Ran(info) => Ok(info),
+            WrappedStart::UsedUp { ended, last_line } => Err(LaunchError::Failed(
+                CoreError::Backend(sandbox_failure_warning(ended, last_line.as_deref())),
+            )),
+            WrappedStart::Unknown { kill_failed } => {
+                let mut reason =
+                    "could not tell whether the wrapped start ran its agent; the launch was not retried".to_string();
+                if kill_failed {
+                    reason.push_str("; the session could not be ended");
+                }
+                Err(LaunchError::Failed(CoreError::Backend(reason)))
+            }
+            WrappedStart::NotMade(e) => Err(LaunchError::Failed(e)),
+        }
+    }
+
+    /// Make one process-only wrapped try. Only a worker on this
+    /// machine with a `Native` assignment is eligible: worker
+    /// hosts and the coordinator are not wrapped, and a `Sandbox`
+    /// assignment keeps its own wrapper. The setting is read
+    /// fresh each launch, so a change affects the next generation
+    /// only. When the setting is on but the mode cannot be used
+    /// (or the wrap fails), this returns `ProcessOnlyTryError`
+    /// with the reason instead of a try.
+    ///
+    /// A wrapped try gets a fresh start token in the generation's
+    /// private `dir`: the agent's command is wrapped in the token
+    /// claim before the wrapper wraps it, and the token path
+    /// comes back so the loop can wait on it and claim it.
+    async fn process_only_try(
+        &self,
+        spec: &ProcessSpec,
+        dir: &Path,
+    ) -> Result<PreparedTry, ProcessOnlyTryError> {
         let Some(file) = &self.config.process_only_file else {
-            return Ok((false, None, None, self.isolation.wrap(spec).await?, None));
+            return Err(ProcessOnlyTryError::Bare { setting: None });
         };
         let enabled = match crate::process_only::read(file) {
             Ok(enabled) => enabled,
@@ -3260,25 +3598,18 @@ impl Supervisor {
                 // worker with no warning would look like the mode
                 // being off on purpose.
                 tracing::warn!(error = %e, "process-only setting unreadable; launching without the wrapper");
-                return Ok((
-                    false,
-                    Some(format!(
+                return Err(ProcessOnlyTryError::Unwrapped {
+                    reason: format!(
                         "the process-only setting could not be read ({e}); this worker started without the wrapper"
-                    )),
-                    None,
-                    self.isolation.wrap(spec).await?,
-                    None,
-                ));
+                    ),
+                    setting: None,
+                });
             }
         };
         if !enabled {
-            return Ok((
-                false,
-                None,
-                Some(false),
-                self.isolation.wrap(spec).await?,
-                None,
-            ));
+            return Err(ProcessOnlyTryError::Bare {
+                setting: Some(false),
+            });
         }
         // Check and wrap use the same fresh detection: the path
         // the check proved is the path the wrap runs, so a bwrap
@@ -3286,51 +3617,73 @@ impl Supervisor {
         let exe = match self.isolation.process_only_exe().await {
             Ok(exe) => exe,
             Err(reason) => {
-                let fallback = format!(
-                    "process-only isolation is on but cannot be used here ({reason}); this worker started without it"
-                );
-                return Ok((
-                    false,
-                    Some(fallback),
-                    Some(true),
-                    self.isolation.wrap(spec).await?,
-                    None,
-                ));
+                return Err(ProcessOnlyTryError::Unwrapped {
+                    reason: format!(
+                        "process-only isolation is on but cannot be used here ({reason}); this worker started without it"
+                    ),
+                    setting: Some(true),
+                });
             }
         };
         let token = match quark_isolation::create_start_token(dir) {
             Ok(token) => token,
             Err(e) => {
-                let fallback = format!(
-                    "process-only isolation is on but could not make a start token ({e}); this worker started without it"
-                );
-                return Ok((
-                    false,
-                    Some(fallback),
-                    Some(true),
-                    self.isolation.wrap(spec).await?,
-                    None,
-                ));
+                return Err(ProcessOnlyTryError::Unwrapped {
+                    reason: format!(
+                        "process-only isolation is on but could not make a start token ({e}); this worker started without it"
+                    ),
+                    setting: Some(true),
+                });
             }
         };
         let mut token_spec = spec.clone();
         token_spec.argv = quark_isolation::with_start_token(spec.argv.clone(), &token);
         match self.isolation.wrap_process_only_at(&token_spec, &exe).await {
-            Ok(pair) => Ok((true, None, Some(true), pair, Some(token))),
+            Ok(pair) => Ok(PreparedTry { pair, token }),
             Err(e) => {
                 // The token was never handed to a session: do not
                 // leave it behind.
                 let _ = std::fs::remove_file(&token);
-                let fallback = format!(
-                    "process-only isolation is on but wrapping failed ({e}); this worker started without it"
-                );
-                Ok((
-                    false,
-                    Some(fallback),
-                    Some(true),
-                    self.isolation.wrap(spec).await?,
-                    None,
-                ))
+                Err(ProcessOnlyTryError::Unwrapped {
+                    reason: format!(
+                        "process-only isolation is on but wrapping failed ({e}); this worker started without it"
+                    ),
+                    setting: Some(true),
+                })
+            }
+        }
+    }
+
+    /// Make one Sandbox wrapped try with the `bwrap` at `exe`,
+    /// already proved by a fresh probe. Every failure is a plain
+    /// error: the Sandbox assignment never starts unwrapped.
+    async fn sandbox_try(
+        &self,
+        spec: &ProcessSpec,
+        dir: &Path,
+        exe: &Path,
+    ) -> Result<PreparedTry, CoreError> {
+        let token = match quark_isolation::create_start_token(dir) {
+            Ok(token) => token,
+            Err(e) => {
+                return Err(CoreError::Backend(format!(
+                    "sandbox isolation could not make a start token: {e}"
+                )));
+            }
+        };
+        let mut token_spec = spec.clone();
+        token_spec.argv = quark_isolation::with_start_token(spec.argv.clone(), &token);
+        match self
+            .isolation
+            .wrap_sandbox_at(&token_spec, exe, &token)
+            .await
+        {
+            Ok(pair) => Ok(PreparedTry { pair, token }),
+            Err(e) => {
+                // The token was never handed to a session: do not
+                // leave it behind.
+                let _ = std::fs::remove_file(&token);
+                Err(e)
             }
         }
     }
@@ -3704,8 +4057,8 @@ impl Supervisor {
         // Whether the setting was on at this start, when the launch
         // could tell; and the fallback's reason, kept with the start
         // so a fallback can be told from the setting being off after
-        // a restart. Set from the last `process_only_wrap` try, and
-        // from the one `fallback_reason` below.
+        // a restart. Set by `start_process_only` from its last try;
+        // a Sandbox start records neither.
         let mut process_only_setting: Option<bool> = None;
         let mut process_only_fallback: Option<String> = None;
         // A local launch tries the wrapped start itself, up to
@@ -3771,143 +4124,48 @@ impl Supervisor {
             }
         };
         let info = if let Some(spec) = &local_spec {
-            // Wrapped attempts, each with a fresh start token and
-            // a fresh `create` (so the ssh files are opened
-            // afresh). A try whose token the agent claimed ran:
-            // go on wrapped, never again. A try the supervisor
-            // claims ended before the agent ran: another try is
-            // safe. After the tries, or after the wait, start
-            // unwrapped with the reason.
-            let mut info = None;
-            // The one reason this launch falls back unwrapped, set
-            // at one place below (check said no, or every wrapped
-            // try was claimed) and pushed as a single warning once
-            // the unwrapped start is decided. (whether the wait
-            // ended because the try ended, bwrap's
-            // last screen line) when every wrapped try was claimed
-            // and an unwrapped start must follow.
-            let mut fallback_reason: Option<String> = None;
-            let mut claimed_fallback: Option<(bool, Option<String>)> = None;
-            for attempt in 1..=quark_isolation::MAX_START_TRIES {
-                let (_wrapped, fallback, setting, pair, token) = self
-                    .process_only_wrap(spec, &dir)
-                    .await
-                    .map_err(LaunchError::Failed)?;
-                process_only_setting = setting;
-                if let Some(reason) = fallback {
-                    fallback_reason = Some(reason);
+            // One arm per mode, so a new mode has to be decided
+            // on here: only `Native` may go to the process-only
+            // wrapper, and `Container` keeps the ordinary wrap.
+            match spec.mode {
+                quark_core::IsolationMode::Native => {
+                    let start = self.start_process_only(spec, &dir, create_session).await?;
+                    process_only = start.process_only;
+                    process_only_setting = start.process_only_setting;
+                    process_only_fallback = start.process_only_fallback;
+                    warnings.extend(start.warnings);
+                    start.info
                 }
-                let Some(token) = token else {
-                    // Unwrapped from the start (check said no, or
-                    // the wrap failed): one create, as before.
+                quark_core::IsolationMode::Sandbox => {
+                    if self.isolation.sandbox_backend() == quark_core::SandboxBackend::Seatbelt {
+                        let info = self.plain_wrap_start(spec, create_session).await?;
+                        process_only = Some(false);
+                        info
+                    } else {
+                        // Fresh probe at the launch: a bwrap that
+                        // appeared (or vanished) since start-up is
+                        // found (or named) here, without a restart.
+                        let exe = match self.isolation.sandbox_exe().await {
+                            Ok(exe) => exe,
+                            Err(reason) => {
+                                return Err(LaunchError::Failed(CoreError::Unsupported(format!(
+                                    "this host has no usable sandbox: {reason}"
+                                ))));
+                            }
+                        };
+                        let info = self
+                            .start_sandboxed(spec, &dir, &exe, create_session)
+                            .await?;
+                        process_only = Some(false);
+                        info
+                    }
+                }
+                quark_core::IsolationMode::Container => {
+                    let info = self.plain_wrap_start(spec, create_session).await?;
                     process_only = Some(false);
-                    info = Some(
-                        create_session(pair.0, pair.1)
-                            .await
-                            .map_err(LaunchError::Failed)?,
-                    );
-                    break;
-                };
-                match create_session(pair.0, pair.1).await {
-                    Ok(created) => info = Some(created),
-                    Err(e) => {
-                        // The session never started, so the token
-                        // was never claimed; remove it.
-                        let _ = std::fs::remove_file(&token);
-                        return Err(LaunchError::Failed(e));
-                    }
-                }
-                let created = info.clone().unwrap();
-                // End this try's session once, here, in every
-                // case that does not keep it.
-                enum Next {
-                    Keep,
-                    Retry,
-                    Fallback,
-                    Unknown,
-                }
-                let next = match wait_for_start_token(self, &token, &created.id).await {
-                    StartWait::Ran => {
-                        process_only = Some(true);
-                        Next::Keep
-                    }
-                    StartWait::Timeout => match settle_token(&token) {
-                        TryOutcome::Ran => {
-                            process_only = Some(true);
-                            Next::Keep
-                        }
-                        TryOutcome::Claimed => {
-                            claimed_fallback =
-                                Some((false, last_screen_line(self, &created.id).await));
-                            Next::Fallback
-                        }
-                        TryOutcome::Unknown => Next::Unknown,
-                    },
-                    StartWait::Ended => match settle_token(&token) {
-                        TryOutcome::Ran => {
-                            process_only = Some(true);
-                            Next::Keep
-                        }
-                        TryOutcome::Claimed if attempt == quark_isolation::MAX_START_TRIES => {
-                            claimed_fallback =
-                                Some((true, last_screen_line(self, &created.id).await));
-                            Next::Fallback
-                        }
-                        TryOutcome::Claimed => Next::Retry,
-                        TryOutcome::Unknown => Next::Unknown,
-                    },
-                };
-                let mut kill_failed = false;
-                if !matches!(next, Next::Keep) {
-                    if let Err(e) = self.sessions.kill(&created.id).await {
-                        kill_failed = true;
-                        tracing::warn!(
-                            session = %created.id.0,
-                            error = %e,
-                            "ending a session for a wrapped try failed"
-                        );
-                    }
-                }
-                match next {
-                    Next::Keep => break,
-                    Next::Unknown => {
-                        let mut reason = "could not tell whether the wrapped start ran its agent; the launch was not retried".to_string();
-                        if kill_failed {
-                            reason.push_str("; the session could not be ended");
-                        }
-                        return Err(LaunchError::Failed(CoreError::Backend(reason)));
-                    }
-                    Next::Fallback => break,
-                    Next::Retry => {
-                        tokio::time::sleep(quark_isolation::start_retry_pause(attempt)).await;
-                    }
+                    info
                 }
             }
-            let mut info = info.ok_or_else(|| {
-                LaunchError::Failed(CoreError::Backend(
-                    "wrapped start produced no session".into(),
-                ))
-            })?;
-            if let Some((ended, last_line)) = claimed_fallback {
-                // Every wrapped try was claimed: start unwrapped,
-                // the same path as when the check says no.
-                let (argv, env) = self
-                    .isolation
-                    .wrap(spec)
-                    .await
-                    .map_err(LaunchError::Failed)?;
-                info = create_session(argv, env)
-                    .await
-                    .map_err(LaunchError::Failed)?;
-                process_only = Some(false);
-                fallback_reason = Some(fallback_warning(ended, last_line.as_deref()));
-            }
-            if let Some(reason) = fallback_reason {
-                process_only_fallback =
-                    Some(cap_fallback_reason(&scrub_secrets(&reason, &spec.env)));
-                warnings.push((reason, WarningKind::Launch));
-            }
-            info
         } else {
             // Worker-host launch: one create, as before.
             let (argv, env) = host_pair.expect("host pair for a worker-host launch");

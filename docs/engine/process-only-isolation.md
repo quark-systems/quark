@@ -217,6 +217,29 @@ new user and PID namespace, the root and `/dev` binds, a fresh
 `/proc`). It does not ask for network, IPC or UTS namespaces, so
 a machine that forbids only those is still reported available.
 
+## The Sandbox start
+
+A `Sandbox` assignment on Linux uses the same start token and the
+same tries as the process-only wrapper, with a fresh token and
+session for each try. A try that ends before the agent runs is
+tried again, at most 3 tries in all; a try the agent claimed is
+never tried again. The difference is the end: when the tries are
+used up, or after the wait without a claim, the launch fails with
+the reason, and a `Sandbox` assignment never starts unwrapped —
+not when the token cannot be made, not when wrapping fails, and
+not after the tries. The token sits in the generation's folder,
+which the policy must make writable inside the Sandbox; a policy
+whose read-only carve-out covers that folder fails the launch
+at once instead of waiting. Seatbelt on macOS keeps its single
+start, since it copies no mounts.
+
+The Sandbox probe at start-up is retried under one deadline and
+keeps the reason when it fails: no `bwrap` on `PATH`, or
+`bwrap`'s own last line, redacted and cut. A launch probes
+afresh, throttled to one probe per 10 seconds, so a `bwrap`
+installed later works without a restart, and one that is gone
+later gives the reason at the launch.
+
 ## The check
 
 `check_process_only` does not accept "`true` exits 0". It runs the

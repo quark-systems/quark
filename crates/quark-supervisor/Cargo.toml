@@ -37,5 +37,4 @@ rusqlite.workspace = true
 quark-harness = { workspace = true, features = ["allow-question-test"] }
 quark-sessions.workspace = true
 quark-worktree.workspace = true
-quark-redact.workspace = true
 tempfile = "3"

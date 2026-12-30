@@ -52,7 +52,7 @@ pub use event::{Event, EventKind, EventLog, NewEvent, Seq, Subscription};
 pub use harness::{HarnessManifest, HarnessRegistry};
 pub use host::{Host, HostRegistry, Runtime, RuntimeKind};
 pub use ids::{EventId, HostId, ProjectId, TaskId};
-pub use isolation::{Isolation, IsolationMode};
+pub use isolation::{Isolation, IsolationMode, SandboxBackend};
 pub use persona::{PersonaPack, PersonaSource, Role};
 pub use probe_dir::probe_dir;
 pub use read_model::{replay, ReadModel};

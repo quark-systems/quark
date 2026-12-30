@@ -11748,6 +11748,105 @@ async fn process_only_fake_wrap_failure_falls_back_with_the_reason() {
     );
 }
 
+/// A fake that lists `Container` in `modes()` and has a usable
+/// process-only wrapper, so a `Container` spawn reaches `launch`
+/// instead of being refused by `modes()`. Its `wrap` answers
+/// for `Container` as `HostIsolation` does, and
+/// `wrap_process_only_at` writes a marker: if the launch took
+/// the process-only path, the marker appears.
+#[cfg(target_os = "linux")]
+struct ContainerFakeIsolation {
+    exe: PathBuf,
+    marker: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait::async_trait]
+impl quark_core::Isolation for ContainerFakeIsolation {
+    fn modes(&self) -> Vec<quark_core::IsolationMode> {
+        vec![
+            quark_core::IsolationMode::Native,
+            quark_core::IsolationMode::Container,
+        ]
+    }
+    async fn wrap(
+        &self,
+        spec: &quark_core::isolation::ProcessSpec,
+    ) -> quark_core::Result<(Vec<String>, std::collections::BTreeMap<String, String>)> {
+        if spec.mode == quark_core::IsolationMode::Container {
+            return Err(quark_core::CoreError::Unsupported(
+                "container isolation arrives with Cloud mode".into(),
+            ));
+        }
+        Ok((spec.argv.clone(), spec.env.clone()))
+    }
+    async fn wrap_process_only_at(
+        &self,
+        spec: &quark_core::isolation::ProcessSpec,
+        _exe: &std::path::Path,
+    ) -> quark_core::Result<(Vec<String>, std::collections::BTreeMap<String, String>)> {
+        std::fs::write(&self.marker, "wrapper ran").unwrap();
+        let iso = quark_isolation::HostIsolation::new(quark_isolation::Sandbox::Bubblewrap(
+            self.exe.clone(),
+        ));
+        <quark_isolation::HostIsolation as quark_core::Isolation>::wrap_process_only_at(
+            &iso, spec, &self.exe,
+        )
+        .await
+    }
+    async fn process_only_exe(&self) -> Result<PathBuf, String> {
+        Ok(self.exe.clone())
+    }
+    async fn check_process_only(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn container_assignment_fails_in_wrap_not_in_the_process_only_wrapper() {
+    // With the process-only setting on and a usable fake
+    // wrapper, a `Container` assignment must still fail in
+    // `wrap`: never wrapped, no session, nothing recorded.
+    let env = Env::new();
+    let mut config = env.config();
+    let file = env.dir.path().join("process-only.json");
+    config.process_only_file = Some(file.clone());
+    quark_supervisor::process_only::write(&file, true).unwrap();
+    let exe = env.dir.path().join("fake-bwrap");
+    write_script(&exe, "#!/bin/sh\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec \"$@\"\n");
+    let marker = env.dir.path().join("wrapper-ran");
+    let sup = env
+        .supervisor_with_isolation(
+            Arc::new(PtySupervisor::new()),
+            config,
+            Arc::new(ContainerFakeIsolation {
+                exe,
+                marker: marker.clone(),
+            }),
+        )
+        .await;
+    let mut req = env.request("t1");
+    req.assignment.isolation = quark_core::IsolationMode::Container;
+    let (p, t) = ids("t1");
+    let err = sup.spawn(req).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("container isolation arrives with Cloud mode"),
+        "err: {err}"
+    );
+    assert!(!marker.exists(), "the process-only wrapper ran");
+    let sessions = sup.sessions().list().await.unwrap();
+    assert!(
+        sessions.iter().all(|s| s.task != Some(t.clone())),
+        "a session was started: {sessions:?}"
+    );
+    assert!(
+        sup.task(&p, &t).unwrap().1.current.is_none(),
+        "a generation was recorded as started"
+    );
+}
+
 /// A stand-in `bwrap` for the wrapped start: it fails in bwrap
 /// itself (the mount-list race) on agent invocations, per `mode`,
 /// and otherwise runs the command after `--`, like a real bwrap
@@ -12034,6 +12133,17 @@ async fn process_only_wrapped_start_retried_once_runs_the_agent_once() {
         .filter(|l| l.starts_with("args:"))
         .count();
     assert_eq!(starts, 1, "agent started {starts} times");
+    // The retried try's session was ended: exactly one session
+    // for this task remains.
+    let sessions = sup.sessions().list().await.unwrap();
+    assert_eq!(
+        sessions
+            .iter()
+            .filter(|s| s.task == Some(t.clone()))
+            .count(),
+        1,
+        "sessions for the task: {sessions:?}"
+    );
     assert!(
         !process_only_warning(&sup, &p, &t)
             .iter()
@@ -12696,6 +12806,251 @@ async fn process_only_setting_without_enabled_or_with_a_misspelled_key_warns() {
             "{text} warnings: {warnings:?}"
         );
     }
+}
+
+/// A stand-in `bwrap` for a Sandbox start, plus an isolation that
+/// wraps with it. `wrap` (the unwrapped path) writes a marker
+/// file, so a test can prove no Sandbox launch ever took it.
+#[cfg(target_os = "linux")]
+struct FakeSandboxIsolation {
+    exe: PathBuf,
+    marker: PathBuf,
+    check_no: bool,
+}
+
+#[cfg(target_os = "linux")]
+#[async_trait::async_trait]
+impl quark_core::Isolation for FakeSandboxIsolation {
+    fn modes(&self) -> Vec<quark_core::IsolationMode> {
+        vec![
+            quark_core::IsolationMode::Native,
+            quark_core::IsolationMode::Sandbox,
+        ]
+    }
+    fn sandbox_backend(&self) -> quark_core::SandboxBackend {
+        quark_core::SandboxBackend::Bubblewrap
+    }
+    async fn sandbox_exe(&self) -> Result<PathBuf, String> {
+        if self.check_no {
+            Err("fake: no bubblewrap".into())
+        } else {
+            Ok(self.exe.clone())
+        }
+    }
+    async fn wrap_sandbox_at(
+        &self,
+        spec: &quark_core::isolation::ProcessSpec,
+        exe: &std::path::Path,
+        token: &std::path::Path,
+    ) -> quark_core::Result<(Vec<String>, std::collections::BTreeMap<String, String>)> {
+        let iso = quark_isolation::HostIsolation::new(quark_isolation::Sandbox::Bubblewrap(
+            self.exe.clone(),
+        ));
+        <quark_isolation::HostIsolation as quark_core::Isolation>::wrap_sandbox_at(
+            &iso, spec, exe, token,
+        )
+        .await
+    }
+    async fn wrap(
+        &self,
+        spec: &quark_core::isolation::ProcessSpec,
+    ) -> quark_core::Result<(Vec<String>, std::collections::BTreeMap<String, String>)> {
+        if spec.mode == quark_core::IsolationMode::Sandbox {
+            std::fs::write(&self.marker, "unwrapped").unwrap();
+        }
+        Ok((spec.argv.clone(), spec.env.clone()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn fake_sandbox_supervisor(env: &Env, mode: &str) -> (Supervisor, PathBuf) {
+    let count = env.dir.path().join("bwrap-count");
+    let exe = env.dir.path().join("fake-bwrap");
+    let body = match mode {
+        "claim_then_exit" => format!(
+            "#!/bin/sh\nn=$(cat {count} 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > {count}\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\n# $1=sh $2=-c $3=token script $4=sh $5=token: claim it, then end without the agent.\necho \"$5\" >> {dir}/tokens-seen\nexec sh -c \"$3\" sh \"$5\" sh -c 'exit 1'\n",
+            count = count.display(),
+            dir = env.dir.path().display()
+        ),
+        _ => format!(
+            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\nn=$(cat {count} 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > {count}\nfor a in \"$@\"; do case \"$a\" in */agent.sh) agent=1;; esac; done\nif [ -n \"$agent\" ]; then\n  if [ \"{mode}\" = \"always\" ] || {{ [ \"{mode}\" = \"once\" ] && [ \"$n\" -eq 1 ]; }}; then echo 'bwrap: Cannot bind mount /oldroot/ on /newroot/: Unable to remount recursively with correct flags: Invalid argument' >&2; exit 1; fi\nfi\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec \"$@\"\n",
+            count = count.display(),
+            mode = mode,
+        ),
+    };
+    write_script(&exe, body);
+    let marker = env.dir.path().join("unwrapped-wrap");
+    let sup = env
+        .supervisor_with_isolation(
+            Arc::new(PtySupervisor::new()),
+            env.config(),
+            Arc::new(FakeSandboxIsolation {
+                exe,
+                marker,
+                check_no: mode == "check_no",
+            }),
+        )
+        .await;
+    (sup, env.dir.path().join("process-only.json"))
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_request(env: &Env, task: &str) -> SpawnRequest {
+    let mut req = env.request(task);
+    req.assignment.isolation = quark_core::IsolationMode::Sandbox;
+    req
+}
+
+#[cfg(target_os = "linux")]
+fn any_received(env: &Env) -> bool {
+    fn walk(dir: &std::path::Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.filter_map(|e| e.ok()).any(|e| {
+            let path = e.path();
+            path.is_dir() && walk(&path) || path.file_name().is_some_and(|n| n == "received")
+        })
+    }
+    walk(&env.dir.path().join("state"))
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_start_retried_once_runs_the_agent_once_sandboxed() {
+    let env = Env::new();
+    let (sup, _) = fake_sandbox_supervisor(&env, "once").await;
+    let w = sup.spawn(sandbox_request(&env, "t1")).await.unwrap();
+    let g = w.current.unwrap();
+    // A Sandbox start records no process-only setting or fallback:
+    // the API form is unknown, not off.
+    assert_eq!(g.process_only, Some(false));
+    assert_eq!(g.process_only_setting, None);
+    assert_eq!(g.process_only_fallback, None);
+    assert_eq!(api_process_only(&g), quark_systems::ProcessOnly::unknown());
+    eventually("the agent to log its start", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l.starts_with("args:"))
+    })
+    .await;
+    assert_eq!(agent_starts(&env, &g.id), 1);
+    assert_eq!(
+        std::fs::read_to_string(env.dir.path().join("bwrap-count"))
+            .unwrap()
+            .trim(),
+        "2"
+    );
+    // The retried try's session was ended: exactly one session
+    // for this task remains.
+    let (_, t) = ids("t1");
+    let sessions = sup.sessions().list().await.unwrap();
+    assert_eq!(
+        sessions
+            .iter()
+            .filter(|s| s.task == Some(t.clone()))
+            .count(),
+        1,
+        "sessions for the task: {sessions:?}"
+    );
+    assert!(!env.dir.path().join("unwrapped-wrap").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_start_that_claims_the_token_is_not_tried_again() {
+    let env = Env::new();
+    let (sup, _) = fake_sandbox_supervisor(&env, "claim_then_exit").await;
+    // The try ends the moment it claims the token, before the
+    // brief is typed, so the spawn may fail after that one try.
+    let _ = sup.spawn(sandbox_request(&env, "t1")).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    // The PTY scope may re-run the finished command, but only
+    // with the same (already claimed) token: one distinct token
+    // means the supervisor never made a second try.
+    let seen = std::fs::read_to_string(env.dir.path().join("tokens-seen")).unwrap();
+    let distinct: std::collections::BTreeSet<&str> = seen.lines().collect();
+    assert_eq!(distinct.len(), 1, "tokens seen: {seen:?}");
+    assert!(!any_received(&env));
+    assert!(!env.dir.path().join("unwrapped-wrap").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_start_always_failing_fails_with_the_reason_and_no_unwrapped_start() {
+    let env = Env::new();
+    let (sup, _) = fake_sandbox_supervisor(&env, "always").await;
+    let err = sup.spawn(sandbox_request(&env, "t1")).await.unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("sandbox isolation could not start"), "{text}");
+    assert!(text.contains("Cannot bind mount"), "{text}");
+    // Three wrapped tries (a re-run of a finished command by the
+    // PTY scope can add one more; the token stops the agent).
+    let tries: usize = std::fs::read_to_string(env.dir.path().join("bwrap-count"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(tries >= 3, "wrapped tries: {tries}");
+    assert!(!any_received(&env), "an unwrapped agent would have logged");
+    assert!(!env.dir.path().join("unwrapped-wrap").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_becomes_usable_without_a_restart_when_the_probe_starts_working() {
+    // A stand-in `bwrap` that fails the probe for its first
+    // three invocations, then works. The supervisor is built
+    // once, with a HostIsolation pointed at the stand-in's
+    // folder and no probe-cache interval: the first Sandbox
+    // spawn names the reason, the second starts the agent
+    // sandboxed, with no restart.
+    let env = Env::new();
+    let count = env.dir.path().join("bwrap-count");
+    let exe = env.dir.path().join("bwrap");
+    write_script(
+        &exe,
+        format!(
+            "#!/bin/sh\nn=$(cat {count} 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > {count}\nif [ \"$n\" -le 3 ]; then echo 'bwrap: Cannot bind mount /oldroot/ on /newroot/' >&2; exit 1; fi\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec \"$@\"\n",
+            count = count.display()
+        ),
+    );
+    let iso = quark_isolation::HostIsolation::for_path(
+        quark_isolation::Sandbox::None,
+        Some(env.dir.path().as_os_str().to_os_string()),
+        Duration::ZERO,
+    );
+    let sup = env
+        .supervisor_with_isolation(Arc::new(PtySupervisor::new()), env.config(), Arc::new(iso))
+        .await;
+    let err = sup.spawn(sandbox_request(&env, "t1")).await.unwrap_err();
+    assert!(err.to_string().contains("Cannot bind mount"), "{err}");
+    let w = sup.spawn(sandbox_request(&env, "t2")).await.unwrap();
+    let g = w.current.unwrap();
+    eventually("the agent to log its start", async || {
+        received(&env, "t2", &g.id)
+            .iter()
+            .any(|l| l.starts_with("args:"))
+    })
+    .await;
+    assert_eq!(
+        received(&env, "t2", &g.id)
+            .iter()
+            .filter(|l| l.starts_with("args:"))
+            .count(),
+        1
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_start_with_no_bwrap_fails_naming_the_reason() {
+    let env = Env::new();
+    let (sup, _) = fake_sandbox_supervisor(&env, "check_no").await;
+    let err = sup.spawn(sandbox_request(&env, "t1")).await.unwrap_err();
+    assert!(err.to_string().contains("no bubblewrap"), "{err}");
+    assert!(!any_received(&env));
+    assert!(!env.dir.path().join("unwrapped-wrap").exists());
 }
 
 /// Memory for the worker-access tests: one known entry.
