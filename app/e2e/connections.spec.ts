@@ -173,19 +173,35 @@ async function keepingSignIns(page: Page) {
 const BOX = "http://127.0.0.1:7394";
 const box = { id: `daemon:${BOX}`, kind: "local", name: "Workshop", custom_name: "Workshop", address: BOX, last_used: "" };
 
+/** Drops the kept sign-in before any page code can read it: init scripts run on
+ *  every load, ahead of the app, so a token set by a previous pass never reaches
+ *  `pairing_token` and no still-open page can write it back. Sign-ins made from
+ *  the UI do not reload the page, so they survive until the next load. */
+async function dropBoxTokenOnLoad(page: Page) {
+  await page.addInitScript((key) => localStorage.removeItem(key), `token ${BOX}`);
+}
+
 test("a window already open when its Quark starts asking for codes signs in from the bar, on any screen", async ({ page }) => {
   await desktop(page, { connections: [local, box] });
   await keepingSignIns(page);
+  await dropBoxTokenOnLoad(page);
   // It let everyone in until now.
   let asks = false;
-  await askingForCodes(page, BOX, (h) => !asks || h.authorization === "Bearer qkd_1");
+  const seen: (string | undefined)[] = [];
+  await askingForCodes(page, BOX, (h) => { seen.push(h.authorization); return !asks || h.authorization === "Bearer qkd_1"; });
   for (const from of ["#/", "#/connections"]) {
     asks = false;
     await page.goto("about:blank");
+    // Only now, with the old page gone, start recording: a poll from it
+    // could otherwise land in this pass and carry its cached token.
+    seen.length = 0;
     await page.goto(`/?daemon=${BOX}${from}`);
-    await page.evaluate((k) => localStorage.removeItem(k), `token ${BOX}`);
     // It has loaded; its event stream is not part of the stand-in.
     await expect(page.getByTestId("connection-switcher")).toContainText("Reconnecting");
+    // The kept token was gone before this page could read it: this pass's
+    // requests to the stand-in carried no authorization at all.
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((h) => !h)).toBe(true);
     asks = true;
     const bar = page.getByTestId("auth-expired-banner");
     await expect(bar).toContainText("signed out", { timeout: 20_000 });
@@ -201,6 +217,7 @@ test("a window already open when its Quark starts asking for codes signs in from
 test("a connection's details take the code its Quark asks for", async ({ page }) => {
   await desktop(page, { connections: [local, box] });
   await keepingSignIns(page);
+  await dropBoxTokenOnLoad(page);
   await askingForCodes(page, BOX, (h) => h.authorization === "Bearer qkd_1");
   // From another connection, and from the one that is signed out.
   for (const at of [HERE, BOX]) {
@@ -215,7 +232,8 @@ test("a connection's details take the code its Quark asks for", async ({ page })
     await status.getByTestId("pair-submit").click();
     await expect(status).toContainText("Quark answers at this address");
     await expect(status.getByTestId("pair-code")).toHaveCount(0);
-    await page.evaluate((k) => localStorage.removeItem(k), `token ${BOX}`);
+    // The next pass starts signed out again: dropBoxTokenOnLoad drops the kept
+    // token before the next page can read it, so no removal is needed here.
   }
 });
 
