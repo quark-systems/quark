@@ -203,11 +203,32 @@ impl Conversations {
     }
 
     /// Whether the copy for the worktree `cwd` has all its worker said: its
-    /// last turn ended at `rested_at`. Unknown counts as not.
+    /// last turn ended at `rested_at`. Also when its host was seen to have no
+    /// conversation of it since. Unknown counts as not.
     pub fn complete(&self, cwd: &Path, rested_at: Option<SystemTime>) -> bool {
+        let Some(rested_at) = rested_at.map(quark_relay::conversation::epoch_ms) else {
+            return false;
+        };
+        let none_at = std::fs::read_to_string(self.none_file(cwd))
+            .ok()
+            .and_then(|at| at.parse::<u64>().ok());
         self.copy_of(cwd)
-            .zip(rested_at)
-            .is_some_and(|(copy, at)| copy.saved_at_ms >= quark_relay::conversation::epoch_ms(at))
+            .map(|copy| copy.saved_at_ms)
+            .max(none_at)
+            .is_some_and(|at| at >= rested_at)
+    }
+
+    /// Where it is written when the host was seen to have no conversation of
+    /// the worker in `cwd`.
+    fn none_file(&self, cwd: &Path) -> PathBuf {
+        self.files(cwd).1.with_extension("none")
+    }
+
+    /// The host has no conversation of a worker in `cwd`, as of `at`.
+    pub fn none_there(&self, cwd: &Path, at: SystemTime) -> anyhow::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        let at = quark_relay::conversation::epoch_ms(at).to_string();
+        self.replace(&self.none_file(cwd), at.as_bytes())
     }
 
     /// Copy the conversation whose session log on the host is `log`, for the
@@ -352,7 +373,7 @@ impl Conversations {
             .iter()
             .flat_map(|cwd| {
                 let (archive, about) = self.files(cwd);
-                [archive, about]
+                [archive, about, self.none_file(cwd)]
             })
             .collect();
         for file in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
@@ -449,6 +470,11 @@ if [ -n "$p" ]; then echo "{\"found\":true,\"path\":\"$p\"}"; else echo '{"found
         let kiro = SessionFormat::Kiro;
         let save = || copies.save(&rt, kiro, &cwd, &log);
         let restore = |since| copies.restore(&rt, &relay, kiro, &cwd, since);
+
+        let seen = SystemTime::now();
+        copies.none_there(&cwd, seen).unwrap();
+        assert!(copies.complete(&cwd, Some(seen)), "it had none to copy");
+        assert!(!copies.complete(&cwd, Some(seen + Duration::from_millis(1))));
 
         std::fs::write(sess.join("session.json"), "{}").unwrap();
         std::fs::write(&log, "1\n").unwrap();

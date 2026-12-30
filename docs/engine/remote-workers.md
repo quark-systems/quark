@@ -238,7 +238,7 @@ hibernated or destroyed, the landed-work check runs over `Exec`.
 A Quark Cluster's worker host keeps its files in memory. It is saved only when it sleeps, so when it crashes (runs out of
 memory, loses its machine) Substrate brings it back as its last snapshot, agents and all, which may be hours old.
 
-- **Staying inside its memory** (`quark-relay/src/memory.rs`). From 90% of its memory on, `quark-relay accept` ends the
+- **Staying inside its memory** (`quark-relay/src/memory.rs`). From 80% of its memory on, `quark-relay accept` ends the
   largest command (256 MB or more) that a worker runs on the host, one at a time, as the kernel of a full machine would.
   The command's stderr says why, so its agent can run it in smaller parts. There is no fixed limit per worker: one alone
   on a host may use all of it. Agents and what runs in their own process group are never ended, so a harness that runs
