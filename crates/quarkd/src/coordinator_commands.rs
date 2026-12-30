@@ -471,6 +471,7 @@ mod tests {
                 at: "2026-10-21T11:00:00Z".into(),
                 harness: None,
                 model: None,
+                process_only: quark_systems::ProcessOnly::unknown(),
                 open_decisions: vec![],
                 pull_request: None,
             }],

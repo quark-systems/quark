@@ -364,6 +364,8 @@ async fn coordinator_tasks_keep_their_own_accountable_person_across_an_owner_cha
         unanswered_since: None,
         steer_working_since: None,
         parked_at: None,
+        process_only: quark_systems::ProcessOnly::unknown(),
+        started_at: None,
         warnings: Vec::new(),
     };
     // The coordinator starts a task: the Store records it as the
@@ -472,6 +474,8 @@ async fn a_coordinator_task_for_an_oidc_created_project_names_its_owner() {
         unanswered_since: None,
         steer_working_since: None,
         parked_at: None,
+        process_only: quark_systems::ProcessOnly::unknown(),
+        started_at: None,
         warnings: Vec::new(),
     };
     s.store

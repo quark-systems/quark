@@ -762,6 +762,8 @@ async fn a_parked_worker_frees_its_slot_until_it_wakes() {
             token_hash: None,
             start_id: None,
             process_only: None,
+            process_only_setting: None,
+            process_only_fallback: None,
         }))
         .await
         .unwrap();

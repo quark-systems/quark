@@ -85,6 +85,8 @@ async fn activity_lists_a_project_run_newest_first() {
                     unanswered_since: None,
                     steer_working_since: None,
                     parked_at: None,
+                    process_only: quark_systems::ProcessOnly::unknown(),
+                    started_at: None,
                     warnings: Vec::new(),
                     session_ended: false,
                 }],

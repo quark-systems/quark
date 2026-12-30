@@ -126,6 +126,13 @@ pub struct EngineTask {
     /// When the task's worker was parked, while it is.
     #[serde(skip)]
     pub parked_at: Option<std::time::SystemTime>,
+    /// How the current worker was started with respect to its own
+    /// process list; `unknown` when it cannot be told.
+    #[serde(default)]
+    pub process_only: quark_systems::ProcessOnly,
+    /// When the current worker was started, when the engine says.
+    #[serde(skip)]
+    pub started_at: Option<std::time::SystemTime>,
 }
 
 /// Which agent a task's current worker was started with.

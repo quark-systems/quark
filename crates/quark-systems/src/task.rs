@@ -97,6 +97,87 @@ impl TaskKind {
     }
 }
 
+/// How the task's current worker, or the last one when it has ended,
+/// was started with respect to its own process list (the process-only
+/// wrapper): wrapped in it, started without it because the setting
+/// was off, started without it although the setting was on, or not
+/// known (no worker was started yet, or how it was started is not
+/// recorded: an older version, a worker host, the coordinator).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessOnlyState {
+    Wrapped,
+    Off,
+    Fallback,
+    #[default]
+    Unknown,
+}
+
+/// How the task's current worker, or the last one when it has ended,
+/// was started, with the reason when it fell back to running without
+/// its own process list although the setting was on. `reason` is
+/// present only for `fallback`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+pub struct ProcessOnly {
+    pub state: ProcessOnlyState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl ProcessOnly {
+    pub fn unknown() -> Self {
+        Self {
+            state: ProcessOnlyState::Unknown,
+            reason: None,
+        }
+    }
+
+    pub fn wrapped() -> Self {
+        Self {
+            state: ProcessOnlyState::Wrapped,
+            reason: None,
+        }
+    }
+
+    pub fn off() -> Self {
+        Self {
+            state: ProcessOnlyState::Off,
+            reason: None,
+        }
+    }
+
+    pub fn fallback(reason: String) -> Self {
+        Self {
+            state: ProcessOnlyState::Fallback,
+            reason: Some(reason),
+        }
+    }
+}
+
+/// Map a recorded start to a [`ProcessOnly`]: whether the generation
+/// was wrapped, the fallback reason recorded with it when it started
+/// without the wrapper although the setting was on, and whether the
+/// setting was on at the start. `off` is only claimed when the start
+/// recorded the setting as off: a start recorded by an older version
+/// has `process_only: false` both when the setting was off and when
+/// the worker fell back, so without a recorded setting it is
+/// `unknown`, never guessed.
+pub fn process_only_from_start(
+    wrapped: Option<bool>,
+    fallback: Option<String>,
+    setting: Option<bool>,
+) -> ProcessOnly {
+    match wrapped {
+        Some(true) => ProcessOnly::wrapped(),
+        Some(false) => match fallback {
+            Some(reason) if !reason.is_empty() => ProcessOnly::fallback(reason),
+            _ if setting == Some(false) => ProcessOnly::off(),
+            _ => ProcessOnly::unknown(),
+        },
+        None => ProcessOnly::unknown(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct Task {
     pub id: String,
@@ -146,6 +227,12 @@ pub struct Task {
     /// launch can carry more than one. Empty while the launch had none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<TaskWarning>,
+    /// How the current worker, or the last one when it has ended, was
+    /// started with respect to its own process list; `unknown` only
+    /// when no worker was started yet, or how it was started is not
+    /// recorded (an older version, a worker host, the coordinator).
+    #[serde(default)]
+    pub process_only: ProcessOnly,
     /// What started this task, as far as Quark could tell; absent when
     /// not known (including tasks recorded before attribution landed).
     /// Set once at first start and never rewritten.

@@ -690,6 +690,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                     .with_health(system_health::Probe {
                         store: store.clone(),
                         accounts: accounts.clone(),
+                        engine: Some(engine.clone()),
                         events: events.clone(),
                         harnesses: harnesses.clone(),
                         home: layout.home.clone(),

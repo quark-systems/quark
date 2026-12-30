@@ -57,6 +57,7 @@ struct TaskFold {
     at: OffsetDateTime,
     harness: Option<String>,
     model: Option<String>,
+    process_only: quark_systems::ProcessOnly,
     open: BTreeSet<String>,
     pull_request: Option<String>,
     /// The verb before the first of a run of open decisions, so a
@@ -127,6 +128,9 @@ impl OverviewModel {
                     harness,
                     model,
                     cause,
+                    process_only,
+                    process_only_setting,
+                    process_only_fallback,
                     ..
                 }) => {
                     let text = match &model {
@@ -139,6 +143,11 @@ impl OverviewModel {
                         .or_insert_with(|| TaskFold::new(e.ts));
                     f.harness = Some(harness);
                     f.model = model;
+                    f.process_only = quark_systems::process_only_from_start(
+                        process_only,
+                        process_only_fallback,
+                        process_only_setting,
+                    );
                     if cause == Cause::Spawn {
                         What::Spawn { text }
                     } else {
@@ -220,6 +229,7 @@ impl TaskFold {
             at,
             harness: None,
             model: None,
+            process_only: quark_systems::ProcessOnly::unknown(),
             open: BTreeSet::new(),
             pull_request: None,
             underlying: None,
@@ -417,6 +427,7 @@ impl ProjectFold {
                 at: rfc3339(t.at),
                 harness: t.harness.clone(),
                 model: t.model.clone(),
+                process_only: t.process_only.clone(),
                 open_decisions: t.open.iter().cloned().collect(),
                 pull_request: t.pull_request.clone(),
             });
@@ -558,6 +569,18 @@ mod tests {
     }
 
     async fn launch(log: &SqliteEventLog, project: &str, task: &str, cause: Cause) {
+        launch_with(log, project, task, cause, None, None, None).await;
+    }
+
+    async fn launch_with(
+        log: &SqliteEventLog,
+        project: &str,
+        task: &str,
+        cause: Cause,
+        process_only: Option<bool>,
+        process_only_setting: Option<bool>,
+        process_only_fallback: Option<&str>,
+    ) {
         let ev = SupervisorEvent::Launched {
             generation: "g1".into(),
             session: SessionId("s".into()),
@@ -570,7 +593,9 @@ mod tests {
             agent_session: None,
             token_hash: None,
             start_id: None,
-            process_only: None,
+            process_only,
+            process_only_setting,
+            process_only_fallback: process_only_fallback.map(str::to_string),
         };
         let e = NewEvent::typed(
             HostId::from("local"),
@@ -598,6 +623,90 @@ mod tests {
         TaskEvent::Started {
             generation: "g1".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn live_pulse_carries_how_the_worker_was_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = SqliteEventLog::open(dir.path().join("events.db")).unwrap();
+        launch_with(
+            &log,
+            "p1",
+            "wrapped",
+            Cause::Spawn,
+            Some(true),
+            Some(true),
+            None,
+        )
+        .await;
+        launch_with(
+            &log,
+            "p1",
+            "fallback",
+            Cause::Spawn,
+            Some(false),
+            Some(true),
+            Some("no bubblewrap"),
+        )
+        .await;
+        launch_with(
+            &log,
+            "p1",
+            "off",
+            Cause::Spawn,
+            Some(false),
+            Some(false),
+            None,
+        )
+        .await;
+        launch(&log, "p1", "old", Cause::Spawn).await;
+        // A worker that has ended still reports how it was started.
+        launch_with(
+            &log,
+            "p1",
+            "ended",
+            Cause::Spawn,
+            Some(true),
+            Some(true),
+            None,
+        )
+        .await;
+        add(
+            &log,
+            "p1",
+            "ended",
+            TaskEvent::Failed {
+                reason: "boom".into(),
+            },
+        )
+        .await;
+        let mut m = OverviewModel::new(log.clone());
+        m.catch_up().await.unwrap();
+        let live = m.overview("p1", None, OffsetDateTime::now_utc()).live;
+        let state = |id: &str| {
+            live.tasks
+                .iter()
+                .find(|t| t.engine_task == id)
+                .unwrap()
+                .process_only
+                .state
+        };
+        use quark_systems::ProcessOnlyState as S;
+        assert_eq!(state("wrapped"), S::Wrapped);
+        assert_eq!(state("fallback"), S::Fallback);
+        assert_eq!(
+            live.tasks
+                .iter()
+                .find(|t| t.engine_task == "fallback")
+                .unwrap()
+                .process_only
+                .reason
+                .as_deref(),
+            Some("no bubblewrap")
+        );
+        assert_eq!(state("off"), S::Off);
+        assert_eq!(state("old"), S::Unknown);
+        assert_eq!(state("ended"), S::Wrapped);
     }
 
     #[tokio::test]

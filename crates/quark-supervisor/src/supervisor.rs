@@ -532,6 +532,21 @@ fn fallback_warning(ended: bool, last_line: Option<&str>) -> String {
     }
 }
 
+/// A process-only fallback reason kept with the start: one line, at most
+/// 300 characters, so the event log and the API carry a reason a person
+/// can read, not a dump. Callers scrub secrets first.
+fn cap_fallback_reason(reason: &str) -> String {
+    let one_line: String = reason
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(300)
+        .collect();
+    one_line
+}
+
 /// A worker's worktree on a worker host ([`Supervisor::worktrees_on`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostWorktree {
@@ -3201,7 +3216,11 @@ impl Supervisor {
 
     /// Decide, at this launch, whether a local worker starts in the
     /// process-only wrapper. Returns
-    /// `(wrapped, fallback_reason, argv/env, start_token)`.
+    /// `(wrapped, fallback_reason, setting_was_on, argv/env, start_token)`.
+    /// `setting_was_on` is `Some` only when a `Native` launch read a
+    /// setting file: a `Sandbox` assignment and a launch without a
+    /// setting file have no answer to "was it on", and the record
+    /// must not guess `off`.
     ///
     /// Only a worker on this machine with a `Native` assignment is
     /// eligible: worker hosts and the coordinator are not wrapped, and
@@ -3223,14 +3242,15 @@ impl Supervisor {
     ) -> Result<(
         bool,
         Option<String>,
+        Option<bool>,
         (Vec<String>, std::collections::BTreeMap<String, String>),
         Option<PathBuf>,
     )> {
         if spec.mode != quark_core::IsolationMode::Native {
-            return Ok((false, None, self.isolation.wrap(spec).await?, None));
+            return Ok((false, None, None, self.isolation.wrap(spec).await?, None));
         }
         let Some(file) = &self.config.process_only_file else {
-            return Ok((false, None, self.isolation.wrap(spec).await?, None));
+            return Ok((false, None, None, self.isolation.wrap(spec).await?, None));
         };
         let enabled = match crate::process_only::read(file) {
             Ok(enabled) => enabled,
@@ -3245,13 +3265,20 @@ impl Supervisor {
                     Some(format!(
                         "the process-only setting could not be read ({e}); this worker started without the wrapper"
                     )),
+                    None,
                     self.isolation.wrap(spec).await?,
                     None,
                 ));
             }
         };
         if !enabled {
-            return Ok((false, None, self.isolation.wrap(spec).await?, None));
+            return Ok((
+                false,
+                None,
+                Some(false),
+                self.isolation.wrap(spec).await?,
+                None,
+            ));
         }
         // Check and wrap use the same fresh detection: the path
         // the check proved is the path the wrap runs, so a bwrap
@@ -3265,6 +3292,7 @@ impl Supervisor {
                 return Ok((
                     false,
                     Some(fallback),
+                    Some(true),
                     self.isolation.wrap(spec).await?,
                     None,
                 ));
@@ -3279,6 +3307,7 @@ impl Supervisor {
                 return Ok((
                     false,
                     Some(fallback),
+                    Some(true),
                     self.isolation.wrap(spec).await?,
                     None,
                 ));
@@ -3287,7 +3316,7 @@ impl Supervisor {
         let mut token_spec = spec.clone();
         token_spec.argv = quark_isolation::with_start_token(spec.argv.clone(), &token);
         match self.isolation.wrap_process_only_at(&token_spec, &exe).await {
-            Ok(pair) => Ok((true, None, pair, Some(token))),
+            Ok(pair) => Ok((true, None, Some(true), pair, Some(token))),
             Err(e) => {
                 // The token was never handed to a session: do not
                 // leave it behind.
@@ -3298,6 +3327,7 @@ impl Supervisor {
                 Ok((
                     false,
                     Some(fallback),
+                    Some(true),
                     self.isolation.wrap(spec).await?,
                     None,
                 ))
@@ -3671,6 +3701,13 @@ impl Supervisor {
         // The pre-resolution environment, for the Launched hook below.
         let launch_env = env.clone();
         let mut process_only: Option<bool> = None;
+        // Whether the setting was on at this start, when the launch
+        // could tell; and the fallback's reason, kept with the start
+        // so a fallback can be told from the setting being off after
+        // a restart. Set from the last `process_only_wrap` try, and
+        // from the one `fallback_reason` below.
+        let mut process_only_setting: Option<bool> = None;
+        let mut process_only_fallback: Option<String> = None;
         // A local launch tries the wrapped start itself, up to
         // MAX_START_TRIES, before the Launched record below, so
         // the record says how the agent really runs. Worker-host
@@ -3752,10 +3789,11 @@ impl Supervisor {
             let mut fallback_reason: Option<String> = None;
             let mut claimed_fallback: Option<(bool, Option<String>)> = None;
             for attempt in 1..=quark_isolation::MAX_START_TRIES {
-                let (_wrapped, fallback, pair, token) = self
+                let (_wrapped, fallback, setting, pair, token) = self
                     .process_only_wrap(spec, &dir)
                     .await
                     .map_err(LaunchError::Failed)?;
+                process_only_setting = setting;
                 if let Some(reason) = fallback {
                     fallback_reason = Some(reason);
                 }
@@ -3865,6 +3903,8 @@ impl Supervisor {
                 fallback_reason = Some(fallback_warning(ended, last_line.as_deref()));
             }
             if let Some(reason) = fallback_reason {
+                process_only_fallback =
+                    Some(cap_fallback_reason(&scrub_secrets(&reason, &spec.env)));
                 warnings.push((reason, WarningKind::Launch));
             }
             info
@@ -3963,6 +4003,8 @@ impl Supervisor {
                     token_hash: Some(token_hash),
                     start_id,
                     process_only,
+                    process_only_setting,
+                    process_only_fallback,
                 },
             )
             .await;
@@ -11538,6 +11580,8 @@ mod tests {
                         token_hash: None,
                         start_id: None,
                         process_only: None,
+                        process_only_setting: None,
+                        process_only_fallback: None,
                     },
                 ))
                 .await

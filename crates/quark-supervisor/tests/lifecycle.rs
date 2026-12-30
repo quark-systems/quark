@@ -11449,10 +11449,6 @@ async fn process_only_is_off_by_default_and_records_it() {
 #[tokio::test]
 async fn process_only_on_wraps_or_warns_with_the_reason() {
     let env = Env::new();
-    let (sup, _file) = real_supervisor(&env, Arc::new(PtySupervisor::new()), Some(true)).await;
-    let (p, t) = ids("t1");
-    let w = sup.spawn(env.request("t1")).await.unwrap();
-    let wrapped = w.current.unwrap().process_only;
     // The generation's record is the truth: wrapped exactly when
     // this host passes the check, else unwrapped with a visible
     // launch warning naming the reason.
@@ -11461,7 +11457,10 @@ async fn process_only_on_wraps_or_warns_with_the_reason() {
         <quark_isolation::HostIsolation as quark_core::Isolation>::check_process_only(&iso)
             .await
             .is_ok();
-    assert_eq!(wrapped, Some(usable));
+    let (sup, _file) = real_supervisor(&env, Arc::new(PtySupervisor::new()), Some(true)).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    assert_eq!(w.current.unwrap().process_only, Some(usable));
     if !usable {
         let warnings = &sup.task(&p, &t).unwrap().1.warnings;
         assert!(
@@ -11559,6 +11558,16 @@ async fn fake_supervisor(
     (sup, file)
 }
 
+/// The API form of a stored generation's start, as the task API
+/// reports it: state, and the reason only for a fallback.
+fn api_process_only(g: &quark_supervisor::Generation) -> quark_systems::ProcessOnly {
+    quark_systems::process_only_from_start(
+        g.process_only,
+        g.process_only_fallback.clone(),
+        g.process_only_setting,
+    )
+}
+
 fn process_only_warning(sup: &Supervisor, p: &ProjectId, t: &TaskId) -> Vec<String> {
     sup.task(p, t)
         .unwrap()
@@ -11575,7 +11584,9 @@ async fn process_only_fake_usable_wraps() {
     let (sup, _file) = fake_supervisor(&env, common::FakeProcessOnly::Usable, None).await;
     let (p, t) = ids("t1");
     let w = sup.spawn(env.request("t1")).await.unwrap();
-    assert_eq!(w.current.unwrap().process_only, Some(true));
+    let gen = w.current.unwrap();
+    assert_eq!(gen.process_only, Some(true));
+    assert_eq!(gen.process_only_fallback, None);
     assert!(
         !process_only_warning(&sup, &p, &t)
             .iter()
@@ -11591,7 +11602,15 @@ async fn process_only_fake_check_no_falls_back_with_the_reason() {
     let (sup, _file) = fake_supervisor(&env, common::FakeProcessOnly::CheckNo, None).await;
     let (p, t) = ids("t1");
     let w = sup.spawn(env.request("t1")).await.unwrap();
-    assert_eq!(w.current.unwrap().process_only, Some(false));
+    let gen = w.current.unwrap();
+    assert_eq!(gen.process_only, Some(false));
+    assert!(
+        gen.process_only_fallback
+            .as_deref()
+            .is_some_and(|r| r.contains("fake: no bubblewrap")),
+        "fallback: {:?}",
+        gen.process_only_fallback
+    );
     let warnings = process_only_warning(&sup, &p, &t);
     assert!(
         warnings.iter().any(|r| r.contains("fake: no bubblewrap")),
@@ -11605,7 +11624,15 @@ async fn process_only_fake_wrap_failure_falls_back_with_the_reason() {
     let (sup, _file) = fake_supervisor(&env, common::FakeProcessOnly::WrapFails, None).await;
     let (p, t) = ids("t1");
     let w = sup.spawn(env.request("t1")).await.unwrap();
-    assert_eq!(w.current.unwrap().process_only, Some(false));
+    let gen = w.current.unwrap();
+    assert_eq!(gen.process_only, Some(false));
+    assert!(
+        gen.process_only_fallback
+            .as_deref()
+            .is_some_and(|r| r.contains("wrapping failed")),
+        "fallback: {:?}",
+        gen.process_only_fallback
+    );
     let warnings = process_only_warning(&sup, &p, &t);
     assert!(
         warnings.iter().any(|r| r.contains("wrapping failed")),
@@ -11877,6 +11904,16 @@ async fn process_only_wrapped_start_retried_once_runs_the_agent_once() {
     let w = sup.spawn(env.request("t1")).await.unwrap();
     let g = w.current.unwrap();
     assert_eq!(g.process_only, Some(true));
+    // The second try succeeded, so the stored start is wrapped
+    // with the setting on and no fallback reason, and the API
+    // form says so with no reason.
+    assert_eq!(g.process_only_setting, Some(true));
+    assert_eq!(g.process_only_fallback, None);
+    assert_eq!(api_process_only(&g), quark_systems::ProcessOnly::wrapped());
+    assert_eq!(
+        serde_json::to_string(&api_process_only(&g)).unwrap(),
+        r#"{"state":"wrapped"}"#
+    );
     // The agent logged exactly one start, despite two bwrap tries.
     eventually("the agent to log its start", async || {
         received(&env, "t1", &g.id)
@@ -11907,6 +11944,27 @@ async fn process_only_wrapped_start_always_failing_falls_back_unwrapped_once() {
     let w = sup.spawn(env.request("t1")).await.unwrap();
     let g = w.current.unwrap();
     assert_eq!(g.process_only, Some(false));
+    // The stored start keeps the setting (from the last try) and
+    // the fallback reason, and the API form is a fallback with it.
+    assert_eq!(g.process_only_setting, Some(true));
+    let fallback = g.process_only_fallback.clone().expect("fallback reason");
+    assert!(
+        fallback.contains("could not start the wrapper after 3 tries"),
+        "fallback: {fallback}"
+    );
+    assert_eq!(
+        api_process_only(&g),
+        quark_systems::ProcessOnly::fallback(fallback.clone())
+    );
+    let api_json = serde_json::to_string(&api_process_only(&g)).unwrap();
+    assert!(
+        api_json.starts_with(r#"{"state":"fallback","reason":"#),
+        "{api_json}"
+    );
+    assert!(
+        api_json.contains("could not start the wrapper after 3 tries"),
+        "{api_json}"
+    );
     let warnings = process_only_warning(&sup, &p, &t);
     let warning = warnings
         .iter()
@@ -12432,6 +12490,16 @@ async fn process_only_inner_shell_that_never_claims_is_tried_again_then_unwrappe
     let w = sup.spawn(env.request("t1")).await.unwrap();
     let g = w.current.unwrap();
     assert_eq!(g.process_only, Some(false));
+    assert_eq!(g.process_only_setting, Some(true));
+    let fallback = g.process_only_fallback.clone().expect("fallback reason");
+    assert!(
+        fallback.contains("could not start the wrapper after 3 tries"),
+        "fallback: {fallback}"
+    );
+    assert_eq!(
+        api_process_only(&g),
+        quark_systems::ProcessOnly::fallback(fallback)
+    );
     let warnings = process_only_warning(&sup, &p, &t);
     assert!(
         warnings
@@ -12490,7 +12558,15 @@ async fn process_only_broken_setting_file_starts_unwrapped_with_a_warning_naming
         fake_supervisor(&env, common::FakeProcessOnly::Usable, Some("{not json")).await;
     let (p, t) = ids("t1");
     let w = sup.spawn(env.request("t1")).await.unwrap();
-    assert_eq!(w.current.unwrap().process_only, Some(false));
+    let gen = w.current.unwrap();
+    assert_eq!(gen.process_only, Some(false));
+    assert!(
+        gen.process_only_fallback
+            .as_deref()
+            .is_some_and(|r| r.contains(file.to_str().unwrap())),
+        "fallback: {:?}",
+        gen.process_only_fallback
+    );
     let warnings = process_only_warning(&sup, &p, &t);
     assert!(
         warnings.iter().any(|r| r.contains(file.to_str().unwrap())),
@@ -13119,4 +13195,115 @@ async fn a_recovered_worker_in_review_has_access_again() {
     let recovered = w.current.unwrap();
     assert_eq!(recovered.cause, Cause::Recover);
     access_works(&sup, &recovered).await;
+}
+
+/// A supervisor restarted over the same event log must read back
+/// exactly how each worker was started: wrapped, unwrapped because
+/// the setting is off, or unwrapped with the fallback reason.
+#[tokio::test]
+async fn process_only_start_survives_a_supervisor_restart() {
+    for (name, behaviour, file_text, want_wrapped, want_setting, want_reason) in [
+        (
+            "wrapped",
+            common::FakeProcessOnly::Usable,
+            None,
+            Some(true),
+            Some(true),
+            None,
+        ),
+        (
+            "fallback",
+            common::FakeProcessOnly::CheckNo,
+            None,
+            Some(false),
+            Some(true),
+            Some("fake: no bubblewrap"),
+        ),
+        (
+            "off",
+            common::FakeProcessOnly::Usable,
+            Some(r#"{"enabled": false}"#),
+            Some(false),
+            Some(false),
+            None,
+        ),
+    ] {
+        let env = Env::new();
+        let (sup, _file) = fake_supervisor(&env, behaviour, file_text).await;
+        let (p, t) = ids("t1");
+        sup.spawn(env.request("t1")).await.unwrap();
+        drop(sup);
+        // Restart: a fresh supervisor over the same event log.
+        let mut config = env.config();
+        config.process_only_file = Some(env.dir.path().join("process-only.json"));
+        let sup = env
+            .supervisor_with_isolation(
+                Arc::new(PtySupervisor::new()),
+                config,
+                Arc::new(common::FakeIsolation(behaviour)),
+            )
+            .await;
+        let gen = sup.task(&p, &t).unwrap().1.current.unwrap();
+        assert_eq!(gen.process_only, want_wrapped, "{name}");
+        assert_eq!(gen.process_only_setting, want_setting, "{name}");
+        if let Some(want) = want_reason {
+            assert!(
+                gen.process_only_fallback
+                    .as_deref()
+                    .is_some_and(|r| r.contains(want)),
+                "{name}: fallback {:?}",
+                gen.process_only_fallback
+            );
+        } else {
+            assert_eq!(gen.process_only_fallback, None, "{name}");
+        }
+    }
+}
+
+/// A worker on a worker host is not wrapped, even with the setting
+/// on: its start records neither wrapped nor a fallback.
+#[tokio::test]
+async fn process_only_worker_host_start_records_neither() {
+    let env = Env::new();
+    let file = env.dir.path().join("process-only.json");
+    quark_supervisor::process_only::write(&file, true).unwrap();
+    let mode = Arc::new(std::sync::Mutex::new(HostMode::Gone(
+        quark_harness::opencode::Claimed::Live,
+    )));
+    let place = Arc::new(ScriptedPlace {
+        dir: env.dir.path().join("host-state"),
+        mode: mode.clone(),
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let mut config = env.config();
+    config.process_only_file = Some(file);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await
+        .with_hosts(Arc::new(ScriptedHosts {
+            place: place.clone(),
+        }));
+    let gen = scripted_spawn(&env, &sup).await;
+    assert_eq!(gen.process_only, None);
+    assert_eq!(gen.process_only_fallback, None);
+}
+
+/// A launch without a setting file has no answer to "was it on":
+/// the record says neither wrapped nor that the setting was off.
+#[tokio::test]
+async fn process_only_without_a_setting_file_is_unknown() {
+    let env = Env::new();
+    let sup = env
+        .supervisor_with_isolation(
+            Arc::new(PtySupervisor::new()),
+            env.config(),
+            Arc::new(common::FakeIsolation(common::FakeProcessOnly::Usable)),
+        )
+        .await;
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    let gen = w.current.unwrap();
+    // Unwrapped, but with no setting recorded: not `off`, unknown.
+    assert_eq!(gen.process_only, Some(false));
+    assert_eq!(gen.process_only_setting, None);
+    assert_eq!(gen.process_only_fallback, None);
 }
