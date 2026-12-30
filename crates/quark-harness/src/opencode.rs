@@ -1025,6 +1025,10 @@ fn config(dir: &Path, variable: &str, allow_question: bool) -> String {
         permissions.push(json!({"action": "question", "resource": "*", "effect": "deny"}));
     }
     json!({
+        // No web search for a worker: first use would open a provider
+        // form nobody can answer at the worker's screen, and the answer
+        // would be stored for the person's whole OpenCode installation.
+        "websearch": false,
         "mcp": {"servers": {"quark": {
             "type": "remote",
             "url": "{env:QUARK_MCP_URL}",
@@ -1070,7 +1074,11 @@ mod tests {
         // (the `agents` entry only denies Quark's tools for the two built-in
         // subagents).
         let keys: Vec<&String> = c.as_object().unwrap().keys().collect();
-        assert_eq!(keys, ["agents", "mcp", "permissions", "plugins"]);
+        assert_eq!(
+            keys,
+            ["agents", "mcp", "permissions", "plugins", "websearch"]
+        );
+        assert_eq!(c["websearch"], false);
         let agents = c["agents"].as_object().unwrap();
         // Allowed only when asked for: the primary agents carry no
         // deny then, and neither do the built-in subagents.
