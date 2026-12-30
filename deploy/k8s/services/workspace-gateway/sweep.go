@@ -52,7 +52,10 @@ type sweepCandidate struct {
 type sweepStore interface {
 	Lease(ctx context.Context, holder string, until time.Time) (bool, error)
 	Release(ctx context.Context, holder string) error
-	MarkedClusters(ctx context.Context) ([]sweepCandidate, error)
+	// MarkedClusters returns one round's candidates and whether the round
+	// stopped at its page limit with more pages to come. A mid-round Scan
+	// error comes back with the candidates found so far.
+	MarkedClusters(ctx context.Context) ([]sweepCandidate, bool, error)
 	SweepEntry(ctx context.Context, dp string) (sweepEntry, error)
 	MarkSwept(ctx context.Context, dp string, at time.Time) error
 }
@@ -79,6 +82,9 @@ type clusterSweep struct {
 	mu         sync.Mutex
 	fails      map[string]*sweepFail // dp -> growing wait, in memory only
 	lastOrphan time.Time
+	// oversizedLogged: the "table larger than one round" line goes out once
+	// per process, not on every round.
+	oversizedLogged bool
 }
 
 type sweepFail struct {
@@ -136,11 +142,27 @@ func (s *clusterSweep) tick(ctx context.Context) {
 	if !ok {
 		return
 	}
-	cands, err := s.store.MarkedClusters(ctx)
+	cands, more, err := s.store.MarkedClusters(ctx)
 	if err != nil {
+		// What was found before the failure is still worked on below; the
+		// next round goes on from the last good page.
 		s.log("error", "deletion sweep marked clusters", "err", sanitizeSweepError(err))
-		return
+		if len(cands) == 0 {
+			return
+		}
 	}
+	if more {
+		s.mu.Lock()
+		already := s.oversizedLogged
+		s.oversizedLogged = true
+		s.mu.Unlock()
+		if !already {
+			s.log("info", "deletion sweep: users table is larger than one round", "pages", maxPages)
+		}
+	}
+	// The fails waits are kept for every Cluster, whether or not this
+	// round lists it: a round that stops at the page limit, or one that
+	// failed part-way, must not reset a wait or a failure count.
 	// One renewer for the whole pass: when the lease is lost, or renewing
 	// keeps failing until it would have run out, it cancels every running
 	// deletion and no more are started.
@@ -264,15 +286,17 @@ func (s *clusterSweep) finish(ctx context.Context, cand sweepCandidate) {
 	s.mu.Unlock()
 
 	if !s.c.isUpgrading(dp) {
-		// No upgrade or memory change is running here. Take the claim.
+		// Only this replica's claims are seen here. An upgrade on another
+		// replica that is still running minAge after the mark can have
+		// its actors deleted under it; the deletion's steps can be
+		// repeated, so the end state is the same.
 		if !s.c.beginUpgrade(dp) {
 			return // another claim appeared between the check and here
 		}
 		defer s.c.endUpgrade(dp)
 	} else if now.Sub(entry.deletingAt) < 2*upgradeTimeout {
-		// Marked while an upgrade or memory change ran: wait until it ends.
-		// A claim dies with its replica; one that hangs on this replica is
-		// passed after twice upgradeTimeout from the mark.
+		// Marked while an upgrade or memory change ran on this replica:
+		// wait until it ends, at most twice upgradeTimeout from the mark.
 		return
 	} else {
 		s.log("warn", "deletion sweep: claim hanging on this replica, going on without it",

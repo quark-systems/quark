@@ -593,6 +593,9 @@ type ddbIdleStore struct {
 	ddb             idleDDB
 	users, realtime string
 	now             func() time.Time
+
+	mu          sync.Mutex
+	markedStart map[string]types.AttributeValue // last good page of the previous MarkedClusters round; nil: start at the beginning
 }
 
 func (d *ddbIdleStore) lease() string {
@@ -629,18 +632,41 @@ func (d *ddbIdleStore) Entry(ctx context.Context, dp string) (bool, bool, error)
 
 // MarkedClusters lists the Clusters marked deleting_at, with their times:
 // the sweep that repeats a deletion's steps reads them.
-func (d *ddbIdleStore) MarkedClusters(ctx context.Context) ([]sweepCandidate, error) {
+//
+// One round reads at most maxPages pages. The key of the last page read is
+// kept in memory, so the next round goes on from there, and at the end of
+// the table it starts at the beginning again; every marked Cluster gets
+// its turn however many pages the table has. The second result reports
+// that the round stopped at the page limit with more pages to come. A
+// Scan that fails in the middle returns what was found so far with the
+// error, and the next round goes on from the last good page; a failure on
+// the first page, when a kept key was used, drops that key, so the next
+// round starts at the beginning instead of failing on it again.
+func (d *ddbIdleStore) MarkedClusters(ctx context.Context) ([]sweepCandidate, bool, error) {
+	d.mu.Lock()
+	start := d.markedStart
+	d.mu.Unlock()
 	in := &dynamodb.ScanInput{TableName: &d.users, ProjectionExpression: aws.String("pk, deleting_at, deleted_at, swept_at"),
 		FilterExpression: aws.String("begins_with(pk, :p) AND attribute_exists(deleting_at) AND attribute_not_exists(swept_at)"),
 		ExpressionAttributeValues: map[string]types.AttributeValue{
 			":p": &types.AttributeValueMemberS{Value: "CLUSTER#"},
 		}}
+	if len(start) > 0 {
+		in.ExclusiveStartKey = start
+	}
 	var out []sweepCandidate
+	pages := 0
 	for range maxPages {
 		page, err := d.ddb.Scan(ctx, in)
 		if err != nil {
-			return nil, err
+			if pages == 0 && len(start) > 0 {
+				d.mu.Lock()
+				d.markedStart = nil
+				d.mu.Unlock()
+			}
+			return out, false, err
 		}
+		pages++
 		for _, it := range page.Items {
 			if dp, ok := strings.CutPrefix(str(it, "pk"), "CLUSTER#"); ok && dataPlaneID.MatchString(dp) {
 				out = append(out, sweepCandidate{dp: dp, entry: sweepEntry{exists: true, marked: true,
@@ -648,11 +674,17 @@ func (d *ddbIdleStore) MarkedClusters(ctx context.Context) ([]sweepCandidate, er
 			}
 		}
 		if len(page.LastEvaluatedKey) == 0 {
-			return out, nil
+			d.mu.Lock()
+			d.markedStart = nil
+			d.mu.Unlock()
+			return out, false, nil
 		}
+		d.mu.Lock()
+		d.markedStart = page.LastEvaluatedKey
+		d.mu.Unlock()
 		in.ExclusiveStartKey = page.LastEvaluatedKey
 	}
-	return nil, fmt.Errorf("more than %d pages", maxPages)
+	return out, true, nil
 }
 
 // SweepEntry reads a Cluster's entry consistently for the sweep: whether it
