@@ -8,6 +8,11 @@ export type TaskState =
   | "queued" | "running" | "needs_decision" | "blocked" | "paused"
   | "in_review" | "done" | "failed" | "cancelled" | "unknown";
 export type TaskKind = "ship" | "scout" | "review";
+/** How the current worker, or the last one when it has ended, was started with respect to its own process list. `reason` is only sent for `fallback`. */
+export interface ProcessOnly {
+  state: "wrapped" | "off" | "fallback" | "unknown" | (string & {});
+  reason?: string | null;
+}
 export interface Task {
   id: string; project_id: string; title: string; state: TaskState;
   kind?: TaskKind | null; state_note?: string | null; harness?: string | null;
@@ -26,6 +31,8 @@ export interface Task {
   parked_at?: string | null;
   /** Non-fatal launch warnings for the current worker, such as a harness that may stop to ask before work outside its worktree, a prepare being retried, or OpenCode without Quark's tools. */
   warnings?: { reason: string; kind?: "launch" | "retry" | "opencode_config" | null }[];
+  /** How the current worker, or the last one when it has ended, was started with respect to its own process list; absent on an older Quark that does not send it. */
+  process_only?: ProcessOnly | null;
   /** What started this task, as a snapshot from its first start; absent when not known. */
   started_by?: StartedBy | null;
   /** Who is accountable for this task, as a snapshot from its first start; absent when not known. */
