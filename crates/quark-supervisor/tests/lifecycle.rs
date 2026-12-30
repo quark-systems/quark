@@ -10936,6 +10936,95 @@ async fn round_limit_told_events(env: &Env) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// A supervision pass that watches the new generation while its launch
+/// is still typing the brief must not lose that watch when the launch
+/// finishes: `launch` used to drop the watch unconditionally at its end,
+/// resetting the worker's idle clock. The agent never shows its idle
+/// pattern, so `type_brief` holds the launch for `ready_timeout` after
+/// `Launched` is recorded.
+#[tokio::test]
+async fn a_watch_made_while_a_launch_is_still_open_survives_the_launch() {
+    let mut env = Env::new();
+    paste_agent(
+        &mut env,
+        r#"#!/bin/sh
+dir=$(dirname "$QUARK_STATUS_FILE")
+echo "starting"
+while IFS= read -r line; do
+  clean=$(printf '%s' "$line" | tr -d '\033\r' | sed 's/\[20[01]~//g')
+  printf '%s\n' "$clean" >> "$dir/received"
+done
+"#,
+        "none",
+    );
+    let mut config = env.config();
+    config.ready_timeout = std::time::Duration::from_secs(3);
+    let sup = Arc::new(
+        env.supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await,
+    );
+    let (p, t) = ids("t1");
+    let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+
+    let sup2 = sup.clone();
+    let (p2, t2) = (p.clone(), t.clone());
+    let relaunch = tokio::spawn(async move { sup2.relaunch(&p2, &t2, Relaunch::default()).await });
+    // Wait for `Launched` (recorded before the brief is typed) without
+    // ticking: the launch is still held in `type_brief` then.
+    for _ in 0..300 {
+        if sup
+            .task(&p, &t)
+            .is_some_and(|(_, w)| w.current.is_some_and(|g| g.id != first.id))
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let new_id = sup.task(&p, &t).unwrap().1.current.unwrap().id;
+    assert_ne!(new_id, first.id, "the new generation was recorded");
+    // One pass watches the new generation, creating its watch.
+    sup.tick().await.unwrap();
+    let quiet = sup.quiet_workers();
+    assert_eq!(
+        quiet.len(),
+        1,
+        "the new generation is listed while the launch is held"
+    );
+    let idle_before = quiet[0].idle;
+    // Let the launch finish, without another tick.
+    relaunch.await.unwrap().unwrap();
+    let quiet = sup.quiet_workers();
+    assert_eq!(
+        quiet.len(),
+        1,
+        "the watch made during the launch survives the launch's end"
+    );
+    assert_eq!(quiet[0].generation, new_id);
+    assert!(
+        quiet[0].idle >= idle_before,
+        "idle was not reset by the launch's end: before {idle_before:?}, after {:?}",
+        quiet[0].idle
+    );
+}
+
+/// The launch itself makes the new generation's watch when it
+/// records `Launched`, so right after a relaunch returns — with no
+/// supervision pass in between — the worker is already in
+/// `quiet_workers` instead of going missing until the next pass.
+#[tokio::test]
+async fn a_relaunch_is_quiet_without_a_pass_in_between() {
+    let env = Env::new();
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let (p, t) = ids("t1");
+    let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    let new = sup.relaunch(&p, &t, Relaunch::default()).await.unwrap();
+    assert_ne!(new.id, first.id);
+    // No tick, no poll: the launch's own watch lists the worker.
+    let quiet = sup.quiet_workers();
+    assert_eq!(quiet.len(), 1, "the relaunched worker is quiet at once");
+    assert_eq!(quiet[0].generation, new.id);
+}
+
 #[tokio::test]
 async fn a_read_unanswered_steer_keeps_the_round_open_after_a_resume() {
     use quark_core::worker::Transport;

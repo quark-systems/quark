@@ -1200,6 +1200,11 @@ pub struct Supervisor {
     blocked_since: Arc<Mutex<HashMap<(Key, String), Instant>>>,
     blocked_told: Arc<Mutex<HashSet<(Key, String)>>>,
     watches: Arc<Mutex<HashMap<Key, Watch>>>,
+    /// Generations whose launch has made a watch but whose
+    /// `Launched` record is not yet in the fleet, so a poll for
+    /// the previous generation must not replace the new watch
+    /// while the fleet still names the previous one.
+    pending_watches: Arc<Mutex<HashSet<(ProjectId, TaskId, String)>>>,
     /// OpenCode workers' `serve --stdio` watch, by task and generation.
     server_watches: Arc<ServerWatches>,
     /// One local process-table scan, shared by every worker a pass
@@ -1454,6 +1459,7 @@ impl Supervisor {
             blocked_since: Arc::default(),
             blocked_told: Arc::default(),
             watches: Arc::default(),
+            pending_watches: Arc::default(),
             server_watches: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             scan_cache: Arc::new(tokio::sync::Mutex::new(None)),
             server_probe: None,
@@ -3520,25 +3526,63 @@ impl Supervisor {
             Cause::Wake => w.undelivered().next().and_then(|s| s.start_id.clone()),
             _ => None,
         });
-        self.record(
-            project,
-            task,
-            SupervisorEvent::Launched {
-                generation: generation.clone(),
-                session: info.id.clone(),
-                backend: self.sessions.name().to_string(),
-                cause,
-                dir: dir.clone(),
-                harness: manifest.id.clone(),
-                model,
-                effort,
-                agent_session,
-                token_hash: Some(token_hash),
-                start_id,
-                process_only,
-            },
-        )
-        .await?;
+        // Make this generation's watch before the record, so there
+        // is no moment at which a current, living generation has
+        // none: an observer can see the fleet replay `Launched`
+        // before a launch that inserts afterwards would run, on a
+        // multi-threaded runtime. The pending mark keeps a poll
+        // for the previous generation, which still sees it as
+        // current until the record lands, from replacing the new
+        // watch; a watch left for a generation the record then
+        // fails to make is replaced by the next poll of the
+        // current generation, and `quiet_workers` only reads a
+        // watch of the current generation.
+        {
+            let mut watches = self.watches.lock().unwrap();
+            if watches
+                .get(&(project.clone(), task.clone()))
+                .is_none_or(|w| w.generation != generation)
+            {
+                watches.insert(
+                    (project.clone(), task.clone()),
+                    Watch::new(task, &generation, &dir, Some(worktree.repo.as_path())),
+                );
+                self.pending_watches.lock().unwrap().insert((
+                    project.clone(),
+                    task.clone(),
+                    generation.clone(),
+                ));
+            }
+        }
+        let recorded = self
+            .record(
+                project,
+                task,
+                SupervisorEvent::Launched {
+                    generation: generation.clone(),
+                    session: info.id.clone(),
+                    backend: self.sessions.name().to_string(),
+                    cause,
+                    dir: dir.clone(),
+                    harness: manifest.id.clone(),
+                    model,
+                    effort,
+                    agent_session,
+                    token_hash: Some(token_hash),
+                    start_id,
+                    process_only,
+                },
+            )
+            .await;
+        // The record has landed (or failed): the fleet now names
+        // this generation, or never will, so polls decide by it
+        // alone again.
+        self.pending_watches.lock().unwrap().remove(&(
+            project.clone(),
+            task.clone(),
+            generation.clone(),
+        ));
+        recorded?;
         // The run is recorded: the hold lasts until its end.
         if let Some(guard) = &mut held_guard {
             guard.armed = false;
@@ -3640,10 +3684,6 @@ impl Supervisor {
                 answer_dialogs(sessions.as_ref(), &session, &manifest, wait).await;
             });
         }
-        self.watches
-            .lock()
-            .unwrap()
-            .remove(&(project.clone(), task.clone()));
         tracing::info!(%project, %task, %generation, harness = %manifest.id, ?cause, resume, "worker launched");
         Ok(self
             .worker(project, task)?
@@ -6273,17 +6313,49 @@ impl Supervisor {
         host: Option<HostId>,
         repo: Option<PathBuf>,
     ) -> bool {
+        // The current-generation check runs under the `watches` lock,
+        // right before the entry is replaced: a launch recorded
+        // between a check made outside the lock and the lock itself
+        // (by a delivery running beside this pass) would let the old
+        // record come back over the new generation's watch, losing
+        // its idle clock, prompt and stall count. Lock order is
+        // `watches`, then the fleet, as in `quiet_workers`.
         let mut status = {
             let mut watches = self.watches.lock().unwrap();
-            let watch = watches
-                .entry(key.clone())
-                .and_modify(|w| {
-                    if w.generation != g.id {
-                        *w = Watch::new(&key.1, g, repo.as_deref());
-                    }
-                })
-                .or_insert_with(|| Watch::new(&key.1, g, repo.as_deref()));
-            watch.status.clone()
+            let current = self
+                .fleet
+                .get(&key.0, &key.1)
+                .and_then(|w| w.current)
+                .is_some_and(|c| c.id == g.id);
+            match watches.get_mut(key) {
+                Some(w) if w.generation == g.id => w.status.clone(),
+                Some(w)
+                    if current
+                        && !self.pending_watches.lock().unwrap().contains(&(
+                            key.0.clone(),
+                            key.1.clone(),
+                            w.generation.clone(),
+                        )) =>
+                {
+                    *w = Watch::new(&key.1, &g.id, &g.dir, repo.as_deref());
+                    w.status.clone()
+                }
+                Some(_) => {
+                    // Stale caller: read this generation's file into
+                    // a throwaway reader, so a last line written
+                    // after its last poll is still recorded as it
+                    // was before, but the stored watch (the current
+                    // generation's) is not put back.
+                    fresh_status(&key.1, &g.id, &g.dir, repo.as_deref())
+                }
+                None if current => {
+                    let watch = Watch::new(&key.1, &g.id, &g.dir, repo.as_deref());
+                    let status = watch.status.clone();
+                    watches.insert(key.clone(), watch);
+                    status
+                }
+                None => fresh_status(&key.1, &g.id, &g.dir, repo.as_deref()),
+            }
         };
         let before = status.offset();
         // A worker on a worker host writes its status file there.
@@ -10541,17 +10613,24 @@ async fn settle_loop(
     }
 }
 
+/// A status-file reader for a generation, starting at the
+/// beginning of its file: the same reader a stored watch starts
+/// with, whether the watch is made by a launch or by a poll.
+/// `repo` is the primary checkout the worker's worktree was cut
+/// from: its `origin` names the repo a short `PR #12` refers to.
+fn fresh_status(task: &TaskId, id: &str, dir: &Path, repo: Option<&Path>) -> StatusFile {
+    StatusFile::new(
+        dir.join(launch::STATUS_FILE),
+        WorkerIdentity::new(task.clone(), id).via_file(),
+    )
+    .with_repo(repo.and_then(origin_web_url))
+}
+
 impl Watch {
-    /// `repo` is the primary checkout the worker's worktree was cut from:
-    /// its `origin` names the repo a short `PR #12` refers to.
-    fn new(task: &TaskId, g: &Generation, repo: Option<&Path>) -> Self {
+    fn new(task: &TaskId, id: &str, dir: &Path, repo: Option<&Path>) -> Self {
         Self {
-            generation: g.id.clone(),
-            status: StatusFile::new(
-                g.status_file(),
-                WorkerIdentity::new(task.clone(), &g.id).via_file(),
-            )
-            .with_repo(repo.and_then(origin_web_url)),
+            generation: id.to_string(),
+            status: fresh_status(task, id, dir, repo),
             screen: 0,
             active_at: Instant::now(),
             stale_reported: false,
