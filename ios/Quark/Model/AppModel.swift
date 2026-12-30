@@ -176,7 +176,7 @@ final class AppModel {
             guard let i = homes.firstIndex(where: { $0.id == home.id }) else {
                 // Removed while registering: end what was just registered,
                 // and write nothing into `homes`.
-                try? await client.unregister(device: said.id)
+                if let id = said.id { try? await client.unregister(device: id) }
                 return .registered(sends: said.notifications)
             }
             if homes[i].device != said.id {
@@ -296,7 +296,7 @@ final class AppModel {
     }
 
     /// A direct connection still to be ended at its server.
-    private struct Ending {
+    struct Ending {
         var client: QuarkClient
         var device: String?
     }
