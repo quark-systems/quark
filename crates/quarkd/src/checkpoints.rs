@@ -198,6 +198,12 @@ impl SavedAt {
             .collect()
     }
 
+    /// When the task's work was last saved.
+    pub fn of(&self, task: &TaskId) -> Option<SystemTime> {
+        let ms = *self.at_ms.lock().unwrap().get(task)?;
+        Some(SystemTime::UNIX_EPOCH + Duration::from_millis(ms))
+    }
+
     fn set(&self, task: &TaskId, at: Option<SystemTime>) {
         let mut at_ms = self.at_ms.lock().unwrap();
         match at {
@@ -378,13 +384,17 @@ async fn copy_conversation(
         return;
     };
     let saved = async {
-        match conversations::locate(rt, relay, format, &w.path, w.taken_at)
-            .await?
-            .path
-        {
-            Some(log) => to.save(rt, format, &w.path, &log).await,
-            None => Ok(Saved::Nothing),
+        let at = SystemTime::now();
+        let find = |since| conversations::locate(rt, relay, format, &w.path, since);
+        if let Some(log) = find(w.taken_at).await?.path {
+            return to.save(rt, format, &w.path, &log).await;
         }
+        // One from before the task took the worktree may be its own: it takes it again when its
+        // host went back.
+        if !find(None).await?.found {
+            to.none_there(&w.path, at)?;
+        }
+        Ok(Saved::Nothing)
     }
     .await;
     match saved {

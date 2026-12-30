@@ -2286,8 +2286,14 @@ impl Connection {
     /// its workers' worktrees and conversations come back from their copies.
     async fn retires(&self) -> bool {
         let on = (self.wiring.worktrees_on)(&self.host.id);
-        self.machine_is(crate::cluster_machines::REPLACE).await
-            && nothing_only_there(&self.quark_home, &self.host.id, &on)
+        if !self.machine_is(crate::cluster_machines::REPLACE).await {
+            return false;
+        }
+        let only_there = only_there(&self.quark_home, &self.host.id, &on);
+        if !only_there.is_empty() {
+            tracing::info!(host = %self.host.id, tasks = %only_there.join(", "), "idle worker machine kept without a disk: it may have the only copy of something");
+        }
+        only_there.is_empty()
     }
 
     /// Put the idle host's machine to sleep, or delete one that is to be made
@@ -2689,20 +2695,35 @@ async fn crossed(rt: &dyn Exec, quark_home: &Path, id: &HostId) -> anyhow::Resul
     Ok(said == "back")
 }
 
-/// Whether everything of the workers `on` host `id` is elsewhere too: their
-/// work on origin, their conversations here. IBM Bob's and Antigravity's
-/// conversations aren't copied, so their hosts stay until those tasks are
-/// cleared.
-fn nothing_only_there(
+/// What of the workers `on` host `id` may be on it alone, by task: work that
+/// isn't on origin, a conversation without a whole copy here. IBM Bob's and
+/// Antigravity's conversations aren't copied, so their hosts stay until those
+/// tasks are cleared.
+fn only_there(
     quark_home: &Path,
     id: &HostId,
     on: &[quark_supervisor::HostWorktree],
-) -> bool {
+) -> Vec<String> {
     let conversations = crate::conversations::Conversations::new(quark_home, id);
-    SavedAt::open(quark_home, id).missing(on).is_empty()
-        && on
-            .iter()
-            .all(|w| conversations.complete(&w.path, w.rested_at))
+    let saved = SavedAt::open(quark_home, id);
+    let unsaved = saved.missing(on);
+    on.iter()
+        .filter_map(|w| {
+            let what = if unsaved.contains(&w.task) {
+                "work"
+            } else if !conversations.complete(
+                &w.path,
+                // Not known to have ended a turn, on a host where nobody works: a copy made with
+                // the last save, or after it, has it all.
+                w.rested_at.or_else(|| saved.of(&w.task)),
+            ) {
+                "conversation"
+            } else {
+                return None;
+            };
+            Some(format!("{} ({what})", w.task))
+        })
+        .collect()
 }
 
 /// The relay this quarkd was built with.
@@ -3062,20 +3083,21 @@ pub(crate) mod tests {
     fn a_host_is_made_anew_only_when_nothing_is_only_there() {
         let tmp = tempfile::tempdir().unwrap();
         let id = HostId::from("m1");
-        let safe = |on: &[quark_supervisor::HostWorktree]| nothing_only_there(tmp.path(), &id, on);
+        let safe =
+            |on: &[quark_supervisor::HostWorktree]| only_there(tmp.path(), &id, on).is_empty();
         assert!(safe(&[]), "no worker has files there");
-        let on = [quark_supervisor::HostWorktree {
+        let mut on = [quark_supervisor::HostWorktree {
             task: "t1".into(),
             path: "/home/dev/.quark/work/p/t".into(),
             rested_at: Some(std::time::UNIX_EPOCH + Duration::from_millis(500)),
             harness: "claude".into(),
             taken_at: None,
         }];
-        assert!(!safe(&on), "neither saved nor copied");
+        assert_eq!(only_there(tmp.path(), &id, &on), ["t1 (work)"]);
         let dir = tmp.path().join("worker-hosts");
         std::fs::create_dir_all(dir.join("conversations/m1")).unwrap();
         std::fs::write(dir.join("m1.saved.json"), r#"{"t1":1000}"#).unwrap();
-        assert!(!safe(&on), "its conversation is only there");
+        assert_eq!(only_there(tmp.path(), &id, &on), ["t1 (conversation)"]);
         let copy = |ext| dir.join(format!("conversations/m1/+home+dev+.quark+work+p+t.{ext}"));
         std::fs::write(copy("tar.gz"), "").unwrap();
         let about = |at: u64| {
@@ -3085,6 +3107,11 @@ pub(crate) mod tests {
         about(400);
         assert!(!safe(&on), "its last turn isn't in the copy");
         about(600);
+        assert!(safe(&on));
+        // When its last turn ended isn't known: the copy is of the last save, at 1000.
+        on[0].rested_at = None;
+        assert!(!safe(&on));
+        about(1000);
         assert!(safe(&on));
     }
 
