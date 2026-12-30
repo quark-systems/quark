@@ -62,6 +62,7 @@ page lists every merged pull request.
 - When a finished task's issue still has open child issues, Quark now waits for them and closes it after the last one closes, instead of trying a close that Beads refuses every few minutes.
 - A worker's access ends with its work: its token stops working once the task's work has landed, the task was cancelled or cleared, or the worker's session ended or was parked, with a short grace for its last reports and hooks.
 - The iPhone and iPad app no longer shows its sign-in screen, with every connection gone, after a notification started it while the device was locked. Signing in there also replaced the other connections.
+- In the left list's drawer, Escape closes the drawer right after a menu in it was closed.
 - Pages start afresh after you sign in again in the app; typed drafts are kept.
 - Every open window starts afresh when the sign-in for its connection changes. A page on Quark Cloud reloads when its sign-in changes or ends in another tab.
 - Main is no longer called red hours after a failing check has passed on a later commit, and a person's "merge anyway" now covers only the failures named, so a new failure asks again.

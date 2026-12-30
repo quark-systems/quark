@@ -80,6 +80,82 @@ test("drawer at 390px: a menu inside stays on top; Escape closes the menu first"
   await expectClosed(page);
 });
 
+test("drawer at 390px: an Escape in the instant a menu in it closes still closes the drawer", async ({ page }) => {
+  await open(page, "#/");
+  await expect(page.getByTestId("project-card").first()).toBeVisible();
+  await page.getByTestId("left-list-opener").click();
+  await expectOpen(page);
+  await page.getByRole("button", { name: "App menu" }).click();
+  await expect(page.getByTestId("ui-menu")).toBeVisible();
+  // Press Escape to the focused element the moment the menu leaves the page:
+  // before Radix re-arms the drawer's own Escape listener, so only a handler
+  // on the drawer's content can take it. Without that handler the drawer
+  // stays open and expectClosed times out.
+  await page.evaluate(() => {
+    const observer = new MutationObserver(() => {
+      if (!document.querySelector('[data-testid="ui-menu"]')) {
+        observer.disconnect();
+        document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  });
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("ui-menu")).toHaveCount(0);
+  await expectClosed(page);
+});
+
+test("drawer at 390px: an Escape in the instant a menu in it closes still closes the drawer, focus on the body", async ({ page }) => {
+  await open(page, "#/");
+  await expect(page.getByTestId("project-card").first()).toBeVisible();
+  await page.getByTestId("left-list-opener").click();
+  await expectOpen(page);
+  await page.getByRole("button", { name: "App menu" }).click();
+  await expect(page.getByTestId("ui-menu")).toBeVisible();
+  // Same instant as the test above, but the press lands on the body, outside
+  // the drawer: focus may not have been restored into the drawer yet.
+  await page.evaluate(() => {
+    const observer = new MutationObserver(() => {
+      if (!document.querySelector('[data-testid="ui-menu"]')) {
+        observer.disconnect();
+        document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  });
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("ui-menu")).toHaveCount(0);
+  await expectClosed(page);
+});
+
+test("drawer at 390px: Escape over a dialog a collection menu opened closes only the dialog", async ({ page }) => {
+  await page.route("**/v1/collections", async (route) => {
+    if (route.request().method() === "GET") return route.fulfill({ json: [{ id: "col-1", name: "Office", position: 0, collapsed: false, projects: ["quark"], created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z" }] });
+    return route.continue();
+  });
+  await open(page, "#/", 390);
+  await expect(page.getByTestId("project-card").first()).toBeVisible();
+  await page.getByTestId("left-list-opener").click();
+  await expectOpen(page);
+  await page.getByTestId("ll-collection-menu").first().click();
+  await expect(page.getByTestId("ui-menu")).toBeVisible();
+  await page.getByRole("menuitem", { name: "Remove collection" }).click();
+  await expect(page.getByTestId("remove-collection")).toBeVisible();
+  await expect(page.getByTestId("remove-collection-name")).toBeFocused();
+  // The dialog's layer only takes Escape once it is registered as the
+  // highest layer, which also flips its pointer-events to auto: wait for
+  // that, or the press lands before the layer is armed.
+  await expect.poll(() => page.evaluate(() => {
+    const el = document.querySelector('[data-testid="remove-collection"]');
+    return el ? getComputedStyle(el).pointerEvents : "";
+  })).toBe("auto");
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("remove-collection")).toHaveCount(0);
+  await expect(page.getByTestId("left-list-drawer")).toBeVisible();
+  await expect(page.getByTestId("left-list-scrim")).toBeVisible();
+  await expect(page.getByTestId("left-list-opener")).toHaveAttribute("aria-expanded", "true");
+});
+
 test("drawer at 768px: opens and closes like at 390px", async ({ page }) => {
   await open(page, "#/inbox", 768);
   await expect(page.getByTestId("inbox-card").first()).toBeVisible();
@@ -149,7 +225,7 @@ test("scroll: down and back to the top in the drawer stays at the top when an ev
   await page.goto("/?daemon=http://127.0.0.1:7392#/");
   await expect(page.getByTestId("project-card").first()).toBeVisible();
   await page.getByTestId("left-list-opener").click();
-  await expect(page.getByTestId("left-list-drawer")).toBeVisible();
+  await expectOpen(page);
   await scrollList(page, -1);
   await expect.poll(() => listScroll(page)).toBeGreaterThan(0);
   await page.waitForTimeout(250); // let the scroll event land before scrolling back
@@ -160,7 +236,7 @@ test("scroll: down and back to the top in the drawer stays at the top when an ev
   expect(r.ok()).toBe(true);
   await page.waitForTimeout(500);
   expect(await listScroll(page)).toBe(0);
-  await expect(page.getByTestId("left-list-drawer")).toBeVisible();
+  await expectOpen(page);
 });
 
 test("scroll: a place in the middle is kept when the drawer closes and opens again", async ({ page }) => {
@@ -168,13 +244,13 @@ test("scroll: a place in the middle is kept when the drawer closes and opens aga
   await page.goto("/?daemon=http://127.0.0.1:7392#/");
   await expect(page.getByTestId("project-card").first()).toBeVisible();
   await page.getByTestId("left-list-opener").click();
-  await expect(page.getByTestId("left-list-drawer")).toBeVisible();
+  await expectOpen(page);
   await scrollList(page, -1);
   await expect.poll(() => listScroll(page)).toBeGreaterThan(0);
   await page.keyboard.press("Escape");
   await expectClosed(page);
   await page.getByTestId("left-list-opener").click();
-  await expect(page.getByTestId("left-list-drawer")).toBeVisible();
+  await expectOpen(page);
   await expect.poll(() => listScroll(page)).toBeGreaterThan(0);
 });
 
@@ -186,7 +262,7 @@ test("drawer: Escape in a rename field ends only the rename", async ({ page }) =
   await open(page, "#/", 390);
   await expect(page.getByTestId("project-card").first()).toBeVisible();
   await page.getByTestId("left-list-opener").click();
-  await expect(page.getByTestId("left-list-drawer")).toBeVisible();
+  await expectOpen(page);
   await page.getByTestId("ll-collection-menu").first().click();
   await page.getByRole("menuitem", { name: "Rename" }).click();
   const field = page.getByTestId("ll-collection-rename");
@@ -221,7 +297,7 @@ test("the Ungrouped fold survives the drawer closing and crossing 960px", async 
   await page.goto("/?daemon=http://127.0.0.1:7392#/");
   await expect(page.getByTestId("project-card").first()).toBeVisible();
   await page.getByTestId("left-list-opener").click();
-  await expect(page.getByTestId("left-list-drawer")).toBeVisible();
+  await expectOpen(page);
   await expect(ungroupedToggle).toHaveAttribute("aria-expanded", "true");
   await ungroupedToggle.click();
   await expect(ungroupedToggle).toHaveAttribute("aria-expanded", "false");
@@ -229,12 +305,22 @@ test("the Ungrouped fold survives the drawer closing and crossing 960px", async 
   await page.keyboard.press("Escape");
   await expectClosed(page);
   await page.getByTestId("left-list-opener").click();
+  await expectOpen(page);
   await expect(ungroupedToggle).toHaveAttribute("aria-expanded", "false");
-  // Grow past the breakpoint and back: still folded.
+  // Grow past the breakpoint: wait until the drawer and opener are gone and
+  // the wide list is there before looking at the fold. The fold alone also
+  // passes while the drawer is still open over the page.
   await page.setViewportSize({ width: 1400, height: 900 });
+  await expect(page.getByTestId("left-list-drawer")).toHaveCount(0);
+  await expect(page.getByTestId("left-list-opener")).toHaveCount(0);
+  await expect(page.getByRole("navigation", { name: "Projects" })).toHaveCount(1);
   await expect(ungroupedToggle).toHaveAttribute("aria-expanded", "false");
+  // Shrink back: wait until the drawer is closed before pressing the opener,
+  // or a still-open drawer intercepts the click.
   await page.setViewportSize({ width: 390, height: 844 });
+  await expectClosed(page);
   await page.getByTestId("left-list-opener").click();
+  await expectOpen(page);
   await expect(ungroupedToggle).toHaveAttribute("aria-expanded", "false");
 });
 
@@ -243,8 +329,11 @@ test("the list exists once, at 390px and at 1400px", async ({ page }) => {
   await expect(page.getByTestId("project-card").first()).toBeVisible();
   expect(await page.locator('nav[aria-label="Projects"]').count()).toBe(0);
   await page.getByTestId("left-list-opener").click();
+  await expectOpen(page);
   await expect(page.getByRole("navigation", { name: "Projects" })).toHaveCount(1);
   await page.setViewportSize({ width: 1400, height: 900 });
+  await expect(page.getByTestId("left-list-drawer")).toHaveCount(0);
+  await expect(page.getByTestId("left-list-opener")).toHaveCount(0);
   await expect(page.getByRole("navigation", { name: "Projects" })).toHaveCount(1);
   await expect(page.getByTestId("ll-inbox")).toHaveCount(1);
 });
