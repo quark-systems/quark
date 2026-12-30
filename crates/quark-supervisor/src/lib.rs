@@ -40,6 +40,8 @@ pub mod secrets;
 pub mod skills;
 mod stall;
 mod supervisor;
+#[cfg(test)]
+mod test_helpers;
 
 pub use events::{Assignment, Cause, SupervisorEvent};
 pub use fleet::{

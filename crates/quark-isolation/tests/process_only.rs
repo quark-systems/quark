@@ -20,6 +20,25 @@ use quark_isolation::{
     ISOLATION_ENV,
 };
 
+/// Write a stand-in script through a child process, so the
+/// file is closed (and executable) before any test runs it:
+/// writing it from this process and running it at once races
+/// with another thread's child still holding it open
+/// ("Text file busy").
+fn write_script(path: &Path, script: impl AsRef<str>) {
+    use std::io::Write;
+    let mut sh = std::process::Command::new("sh")
+        .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = sh.stdin.take().unwrap();
+    stdin.write_all(script.as_ref().as_bytes()).unwrap();
+    drop(stdin);
+    assert!(sh.wait().unwrap().success(), "writing {}", path.display());
+}
+
 async fn host() -> Option<HostIsolation> {
     let iso = HostIsolation::detect().await;
     match iso.check_process_only().await {
@@ -763,9 +782,7 @@ async fn check_reports_missing_and_failing_bwrap() {
     );
     let dir = scratch();
     let fake = dir.path().join("bwrap");
-    std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&fake, "#!/bin/sh\nexit 1\n");
     assert!(matches!(
         check_process_only(&fake).await,
         Err(ProcessOnlyCheck::BwrapFailed(_))

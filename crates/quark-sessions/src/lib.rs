@@ -19,4 +19,6 @@
 pub mod limits;
 pub mod pty;
 mod stream;
+#[cfg(test)]
+mod test_helpers;
 pub mod tmux;
