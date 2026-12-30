@@ -1,7 +1,8 @@
 // The left list: which connection the window shows, All projects, then each project with its coordinator pinned on top and its
 // workers under it, then Accounts and Hosts in the footer (plans/ui-shell-design.md). The app menu
 // (Appearance, Updates, Setup) is the gear in its head.
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Dialog as RDialog } from "radix-ui";
 import { href, Route, useRoute } from "../nav";
 import { api } from "../api";
 import { setCollections, useCapabilities, useStore } from "../store";
@@ -23,6 +24,8 @@ import { canSwitch } from "../connections";
 import { AppMenu } from "./AppMenu";
 import { cloudControl, consoleUrl } from "../cloud";
 import { openExternal } from "../links";
+import { useNarrowLayout } from "./breakpoint";
+import { closeLeftListDrawer, useLeftListDrawer } from "./LeftListDrawer";
 
 export function LeftList({ mod }: { mod: string }) {
   const route = useRoute();
@@ -52,8 +55,60 @@ export function LeftList({ mod }: { mod: string }) {
     } catch { /* the order stays as it was */ }
   };
 
-  return (
-    <nav className="left-list sidebar" aria-label="Projects">
+  // Below the breakpoint the same nav opens as a drawer over the page. Radix unmounts it
+  // while closed, so what a person left in it is kept here, in the part that stays
+  // mounted: the scroll of the project list and the fold of the Ungrouped section
+  // (teams' folds live in the browser, collections' with the daemon). This part is
+  // keyed by the sign-in, so the Ungrouped fold starts anew with a new sign-in.
+  const narrow = useNarrowLayout();
+  const drawerOpen = useLeftListDrawer();
+  const [ungroupedFolded, setUngroupedFolded] = useState(false);
+  const savedScroll = useRef(0);
+  const restoredFor = useRef<HTMLDivElement | null>(null);
+  const scrollEl = useRef<HTMLDivElement | null>(null);
+  const mountSeq = useRef(0);
+  const restoredSeq = useRef(0);
+  const opener = useRef<HTMLElement | null>(null);
+  const wasDrawerOpen = useRef(false);
+  if (drawerOpen && !wasDrawerOpen.current && typeof document !== "undefined") {
+    opener.current = document.activeElement as HTMLElement | null;
+  }
+  wasDrawerOpen.current = drawerOpen;
+  // Growing past the breakpoint shows the normal list again; a new place closes the drawer.
+  useEffect(() => { if (!narrow && drawerOpen) closeLeftListDrawer(); }, [narrow, drawerOpen]);
+  useEffect(() => { if (narrow) closeLeftListDrawer(); }, [route, narrow]);
+  // Crossing the breakpoint moves the list out of the portal, which resets its
+  // scrollTop without a ref call. Restore after the commit, before the async
+  // scroll event for the reset can overwrite what was saved.
+  useEffect(() => {
+    if (scrollEl.current && scrollEl.current.scrollTop !== savedScroll.current) {
+      scrollEl.current.scrollTop = savedScroll.current;
+    }
+    restoredSeq.current = mountSeq.current;
+  }, [narrow, drawerOpen]);
+  // Restore once, when the list element mounts (the drawer unmounts it while closed).
+  // A stable callback, so React does not call it at every render and throw the person
+  // back to the saved place. Detaching reads scrollTop at once: the scroll event for
+  // the last move may not have fired yet, and closing fires a 0 of its own.
+  const setScrollRef = useCallback((el: HTMLDivElement | null) => {
+    if (!el) {
+      // The node is already detached here, so its scrollTop has reset to 0: what
+      // onScroll saved while it was connected is the place to keep.
+      restoredFor.current = null;
+      scrollEl.current = null;
+      return;
+    }
+    scrollEl.current = el;
+    mountSeq.current++;
+    if (restoredFor.current !== el) {
+      restoredFor.current = el;
+      el.scrollTop = savedScroll.current;
+    }
+  }, []);
+
+  const nav = (
+    <nav id="left-list" className="left-list sidebar" aria-label="Projects"
+      onClick={(e) => { if ((e.target as HTMLElement).closest("a[href]")) closeLeftListDrawer(); }}>
       <div className="drag-strip" data-tauri-drag-region />
       <div className="ll-head">
         <ProductMark size={20} className="ll-logo" />
@@ -74,10 +129,18 @@ export function LeftList({ mod }: { mod: string }) {
         <Row href={href({ name: "libraries" })} current={route.name === "libraries"} title="Library" testid="nav-libraries"
           lead={<Icon name="library" />} />
       </div>
-      <div className="ll-projects">
+      <div className="ll-projects" ref={setScrollRef} onScroll={(e) => {
+        // Mounting fires a scroll with scrollTop 0 before this mount's restore
+        // effect runs; a 0 before then is the reset, not a scroll back to the top.
+        if (!e.currentTarget.isConnected) return;
+        if (e.currentTarget.scrollTop === 0 && mountSeq.current !== restoredSeq.current) return;
+        savedScroll.current = e.currentTarget.scrollTop;
+      }}>
         {grouped
           ? sections.map((s) => (
               <CollectionRows key={s.id ?? "ungrouped"} section={s} route={route}
+                ungroupedFolded={s.id === null ? ungroupedFolded : undefined}
+                onUngroupedFold={s.id === null ? setUngroupedFolded : undefined}
                 reorder={{ move: moveCollection, count: collections.length }} />
             ))
           : topLevel(groups).map((g) => <ProjectSection key={g.project.id} g={g} route={route} />)}
@@ -97,6 +160,36 @@ export function LeftList({ mod }: { mod: string }) {
         )}
       </div>
     </nav>
+  );
+
+  if (!narrow) return nav;
+  // Radix holds focus inside the drawer and keeps the page behind out of reach, and
+  // closes on Escape and the scrim; choosing a place closes it through the nav's click
+  // handler above. A menu opened inside is its own topmost layer, so Escape closes the
+  // menu first, then the drawer.
+  return (
+    <RDialog.Root open={drawerOpen} onOpenChange={(o) => {
+      if (!o) {
+        // Closing fires a scroll with scrollTop 0 before the list unmounts; keep
+        // the place it was at when the close began.
+        if (scrollEl.current) savedScroll.current = scrollEl.current.scrollTop;
+        closeLeftListDrawer();
+      }
+    }}>
+      <RDialog.Portal>
+        <RDialog.Overlay className="left-list-scrim" data-testid="left-list-scrim" />
+        <RDialog.Content className="left-list-drawer" data-testid="left-list-drawer"
+          onEscapeKeyDown={(e) => { if ((e.target as HTMLElement).closest?.("[data-rename-field]")) e.preventDefault(); }}
+          onOpenAutoFocus={(e) => {
+            e.preventDefault();
+            (e.currentTarget as HTMLElement).querySelector<HTMLElement>("a[href], button:not([disabled])")?.focus();
+          }}
+          onCloseAutoFocus={(e) => { e.preventDefault(); opener.current?.focus?.(); }}>
+          <RDialog.Title className="sr-only">Projects</RDialog.Title>
+          {nav}
+        </RDialog.Content>
+      </RDialog.Portal>
+    </RDialog.Root>
   );
 }
 
@@ -152,16 +245,18 @@ interface CollectionReorder {
   count: number;
 }
 
-function CollectionRows({ section, route, reorder }: { section: CollectionSection; route: Route; reorder: CollectionReorder }) {
+function CollectionRows({ section, route, reorder, ungroupedFolded, onUngroupedFold }: {
+  section: CollectionSection; route: Route; reorder: CollectionReorder;
+  /** Ungrouped only: its fold, held by LeftList so it survives the drawer closing. */
+  ungroupedFolded?: boolean; onUngroupedFold?: (next: boolean) => void;
+}) {
   const [dragging, setDragging] = useState<string | null>(null);
   const [over, setOver] = useState<string | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [draft, setDraft] = useState(section.name);
-  // Ungrouped has no collection behind it, so its fold is only for this run.
-  const [ungroupedFolded, setUngroupedFolded] = useState(false);
 
-  const collapsed = section.id ? section.collapsed : ungroupedFolded;
+  const collapsed = section.id ? section.collapsed : !!ungroupedFolded;
   const sortable = section.id !== null && section.groups.length > 1;
 
   const reload = async () => setCollections(await api.collections());
@@ -171,7 +266,7 @@ function CollectionRows({ section, route, reorder }: { section: CollectionSectio
     try { await api.updateCollection(section.id, { name }); await reload(); } catch { /* name kept */ }
   };
   const fold = async (next: boolean) => {
-    if (!section.id) { setUngroupedFolded(next); return; }
+    if (!section.id) { onUngroupedFold?.(next); return; }
     try { await api.updateCollection(section.id, { collapsed: next }); await reload(); } catch { /* stays open */ }
   };
 
@@ -195,7 +290,7 @@ function CollectionRows({ section, route, reorder }: { section: CollectionSectio
       onDrop={(e) => { if (sortable && dragging) { e.preventDefault(); drop(null); } }}>
       <div className="ll-collection-head">
         {renaming ? (
-          <TextInput autoFocus value={draft} aria-label={`Rename ${section.name}`} data-testid="ll-collection-rename"
+          <TextInput autoFocus value={draft} aria-label={`Rename ${section.name}`} data-testid="ll-collection-rename" data-rename-field="1"
             onChange={(e) => setDraft(e.target.value)}
             onBlur={() => setRenaming(false)}
             onKeyDown={(e) => {

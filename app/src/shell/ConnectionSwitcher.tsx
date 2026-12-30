@@ -83,13 +83,14 @@ function refresh(list: ShownConnection[]) {
   }
 }
 
-export function ConnectionSwitcher({ mod }: { mod: string }) {
-  const { list, current } = useConnections();
-  const { c, status } = current;
+/** The digit shortcuts that switch connection. Kept outside the left list so they still
+ *  reach it when the list is a closed drawer on a narrow window; the switcher itself is
+ *  only the menu. A browser keeps these keys for its own tabs, so they are the desktop
+ *  app's only. */
+export function useConnectionShortcuts(mod: string) {
+  const { list } = useConnections();
   const keys = canOpenWindows();
-
   useEffect(() => {
-    // A browser keeps these keys for its own tabs, so they are the desktop app's only.
     if (!keys) return;
     const onKey = (e: KeyboardEvent) => {
       const held = mod === "⌘" ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
@@ -103,6 +104,12 @@ export function ConnectionSwitcher({ mod }: { mod: string }) {
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [list, keys, mod]);
+}
+
+export function ConnectionSwitcher({ mod }: { mod: string }) {
+  const { list, current } = useConnections();
+  const { c, status } = current;
+  const keys = canOpenWindows();
 
   return (
     <div className="px-2.5 pb-2">

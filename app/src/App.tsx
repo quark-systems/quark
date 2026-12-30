@@ -8,6 +8,8 @@ import { ConnectionDownBar, ConnectionDownPage } from "./shell/ConnectionDown";
 import { APART, useDown } from "./shell/connectionStatus";
 import { watchDeviceLinks } from "./shell/deviceCode";
 import { LeftList } from "./shell/LeftList";
+import { LeftListOpener } from "./shell/LeftListDrawer";
+import { useConnectionShortcuts } from "./shell/ConnectionSwitcher";
 import { Dock } from "./shell/Dock";
 import { MOD } from "./shell/askContext";
 import { closeQuickAsk, QuickAsk, toggleQuickAsk } from "./shell/QuickAsk";
@@ -37,6 +39,7 @@ export function App() {
   const hasDock = route.name !== "project" && route.name !== "task" && route.name !== "sidechat";
   const health = useStore((s) => s.health);
   const caps = useCapabilities();
+  useConnectionShortcuts(MOD);
   // Nothing to show from this connection: its page says so, except on the screens that don't need it.
   const down = useDown();
   const downPage = down && !(down === "signed_out" && isHostedPage()) && (!APART.has(route.name) || (down === "needs_code" && isHostedPage())) ? down : null;
@@ -94,6 +97,7 @@ export function App() {
         {health && <TelemetryAsk />}
         <React.Fragment key={`${signinKey}:stage`}>
           <div className="main-stage">
+            <LeftListOpener />
             {caps.shells !== false && <ShellToggle />}
             <ScreenBoundary resetKey={JSON.stringify(route)}>{downPage ? <ConnectionDownPage why={downPage} /> : <RouteView />}</ScreenBoundary>
           </div>

@@ -1,6 +1,6 @@
 // A dropdown menu opened from a button: groups of actions and one-of-a-set choices, with
 // Radix's keyboard handling (arrows, type-ahead, Escape returns focus to the trigger).
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { DropdownMenu } from "radix-ui";
 import { cx } from "./cx";
 
@@ -90,11 +90,26 @@ export function Menu({ trigger, groups, align = "start", label, onOpen, width }:
   /** A fixed width, for rows whose names and second lines vary. */
   width?: number;
 }) {
+  // Controlled, so Escape closes the menu even nested inside a Dialog whose layer
+  // Radix still counts as highest: the drawer's Escape handler must not run then.
+  const [open, setOpen] = useState(false);
+  // Escape closes this menu and only this menu, even nested in a Dialog: at window
+  // capture it runs before Radix's document listeners, which may still see the
+  // Dialog's layer as the highest one.
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.stopPropagation(); setOpen(false); }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [open]);
   return (
-    <DropdownMenu.Root onOpenChange={(o) => { if (o) onOpen?.(); }}>
+    <DropdownMenu.Root open={open} onOpenChange={(o) => { setOpen(o); if (o) onOpen?.(); }}>
       <DropdownMenu.Trigger asChild>{trigger}</DropdownMenu.Trigger>
       <DropdownMenu.Portal>
         <DropdownMenu.Content align={align} sideOffset={6} aria-label={label} data-testid="ui-menu" style={{ width }}
+          onEscapeKeyDown={(e) => { e.preventDefault(); setOpen(false); }}
           className="z-50 min-w-56 max-w-[min(420px,var(--radix-dropdown-menu-content-available-width))] rounded-l bg-popover p-1.5 font-sans shadow-popover [animation:popover-open_var(--motion-panel-duration)_var(--motion-pop-ease)]">
           {groups.map((g, i) => (
             <React.Fragment key={i}>
