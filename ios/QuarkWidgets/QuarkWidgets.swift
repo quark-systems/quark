@@ -59,7 +59,7 @@ struct NeedsYouView: View {
         if let g = entry.glance {
             switch family {
             case .systemMedium, .systemLarge:
-                NeedsYouList(g.items, waiting: g.waiting, most: family == .systemLarge ? 7 : 3, now: entry.date, asOf: entry.asOf) { Glance.link($0) }
+                NeedsYouList(g.items, waiting: g.waiting, most: family == .systemLarge ? 7 : 3, now: entry.date, asOf: entry.asOf) { g.link($0) }
             case .accessoryCircular:
                 ZStack {
                     AccessoryWidgetBackground()
@@ -94,7 +94,7 @@ struct NeedsYouView: View {
 
     private func words(_ g: Glance) -> String { g.waiting == 0 ? "Nothing needs you" : g.waiting == 1 ? "1 needs you" : "\(g.waiting) need you" }
 
-    private func first(_ g: Glance) -> URL? { g.items.first.map { Glance.link($0) } }
+    private func first(_ g: Glance) -> URL? { g.items.first.map { g.link($0) } }
 }
 
 struct ProjectsWidget: Widget {
@@ -114,7 +114,7 @@ struct ProjectsView: View {
 
     var body: some View {
         if let g = entry.glance {
-            ProjectsGlance(g.projects, summary: entry.asOf, most: family == .systemLarge ? 8 : 3, now: entry.date) { Glance.link($0) }
+            ProjectsGlance(g.projects, summary: entry.asOf, most: family == .systemLarge ? 8 : 3, now: entry.date) { g.link($0) }
         } else {
             Unread(isShort: false)
         }

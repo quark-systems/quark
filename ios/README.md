@@ -54,8 +54,10 @@ CI (`.github/workflows/ios.yml`) runs them on an iPhone and an iPad and keeps th
   [Notifications on iPhone and iPad](../docs/engine/push.md).
 - **Widgets.** `QuarkWidgets`: Needs you (Home Screen and Lock Screen) and Projects. Only the app renews its sign-in, so
   a widget reads nothing itself: the app leaves it a `Glance` (QuarkKit) in the shared Keychain group each time it reads,
-  and `QuarkNotifications` adds what arrives while the app is closed. Once that is an hour old the widget says so. The
-  views are QuarkBar's own (QuarkUI).
+  and `QuarkNotifications` adds what arrives while the app is closed. A `Glance` names the sign-in it was read from, so
+  the widgets show only connections that are signed in: removing a connection takes its waiting things out of the
+  `Glance`, and a widget link names its sign-in, so the app opens the connection it came from. Once a `Glance` is an
+  hour old the widget says so. The views are QuarkBar's own (QuarkUI).
 - What was last read is kept on the device, unreadable while it is locked, and so is the list of connections. A silent
   notification can start the app then: it reads them once the device is unlocked (`AppModel.load`).
 

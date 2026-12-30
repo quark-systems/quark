@@ -69,6 +69,7 @@ final class AppModel {
         guard !isLoaded, let saved = try? files.load(Saved.self, "homes.json") ?? Saved(homes: []) else { return }
         isLoaded = true
         homes = saved.homes
+        notifications.syncRemoteRegistration()
         notifications.cleanUpKeys()
         guard let h = homes.first(where: { $0.id == saved.current }) ?? homes.first else { return }
         open(h)
@@ -129,7 +130,7 @@ final class AppModel {
         guard url.scheme == "quark", url.host() == "open", let link = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
         let said = { (name: String) in link.queryItems?.first { $0.name == name }?.value }
         guard let project = said("project"), let place = Place(link: link.percentEncodedPath, title: said("title") ?? "", project: project) else { return }
-        _ = await show(project: project, opening: place)
+        _ = await show(project: project, opening: place, signIn: said("signIn").map(PushSignIn.init(id:)))
     }
 
     /// Looks in what was read on this device, then asks each Quark Cloud: a Project may be new,
@@ -226,8 +227,10 @@ final class AppModel {
         if !replaced.isEmpty, replaced.first?.user?.id != account.user.id {
             let knownProjects = Set(replaced.flatMap { LiveQuark.knowsProjects(in: $0, files: files) })
             notifications.replaceSignIn(.cloud(control: control), knownProjects: knownProjects)
+            pruneGlance(removed: [.cloud(control: control)], knownProjects: knownProjects)
         }
         homes = homes.filter { $0.isDirect || $0.control != control } + found
+        notifications.registerAgain()
         open(found.first { $0.id == live?.home.id } ?? first)
         Task { await notifications.register() }
     }
@@ -256,14 +259,17 @@ final class AppModel {
         } else {
             homes.append(home)
         }
+        notifications.registerAgain()
         open(home)
     }
 
     func open(_ home: Home) {
-        live?.stop()
+        live?.end()
         let next = LiveQuark(home: home, cloud: cloud, files: files)
-        next.onHomeChanged = { [weak self] h in
-            guard let self, let i = self.homes.firstIndex(where: { $0.id == h.id }) else { return }
+        next.onHomeChanged = { [weak self, weak next] h in
+            // Only the connection now shown writes: a late answer of one
+            // replaced can still find the new home under the same id.
+            guard let self, self.live === next, let i = self.homes.firstIndex(where: { $0.id == h.id }) else { return }
             self.homes[i] = h
             self.save()
         }
@@ -301,6 +307,13 @@ final class AppModel {
         var device: String?
     }
 
+    /// Takes the removed sign-ins out of what the widgets show, before any
+    /// network work. The widgets reload when something changed.
+    private func pruneGlance(removed: Set<PushSignIn>, knownProjects: Set<String>) {
+        guard var glance = Glance.saved(), glance.remove(signIns: removed, knownProjects: knownProjects) else { return }
+        if glance.save() { WidgetCenter.shared.reloadAllTimelines() }
+    }
+
     /// Takes connections off this device, with what was read from them. Their Projects stay as they are.
     /// Everything on this device is finished before the first await; telling
     /// the servers and registering the remaining ones happen in a Task after
@@ -310,7 +323,7 @@ final class AppModel {
     func forget(_ gone: [Home], serverWork: Bool = true) -> [Ending] {
         let ids = Set(gone.map(\.id))
         if let id = live?.home.id, ids.contains(id) {
-            live?.stop()
+            live?.end()
             live = nil
         }
         // As kept here: the open connection's copy may be from before this device registered.
@@ -318,7 +331,13 @@ final class AppModel {
         // Before their cache files go: which Projects they knew, for what was
         // sealed to the old key.
         let knownProjects = Set(kept.flatMap { LiveQuark.knowsProjects(in: $0, files: files) })
+        // Another organization of the same Quark Cloud may remain: its
+        // sign-in's waiting things and rows stay.
+        let toForget = PushCleanup.signInsToForget(removed: kept.map(\.signIn),
+                                                   remaining: homes.filter { !ids.contains($0.id) }.map(\.signIn))
+        pruneGlance(removed: Set(toForget), knownProjects: knownProjects)
         homes.removeAll { ids.contains($0.id) }
+        notifications.syncRemoteRegistration()
         notifications.forgot(removed: kept.map(\.signIn), remaining: homes.map(\.signIn),
                              knownProjects: knownProjects, isLoaded: isLoaded)
         var ending: [Ending] = []

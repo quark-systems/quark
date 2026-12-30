@@ -98,6 +98,24 @@ public enum PushCleanup {
     public static func shownMatches(liveSignIn: PushSignIn?, asked: PushSignIn?) -> Bool {
         asked == nil || liveSignIn == asked
     }
+
+    /// What to ask Apple about remote notifications: nothing before `start()`;
+    /// ask when homes could not be read yet (a locked phone) or when they
+    /// were read, there are connections, and Apple has not been asked this
+    /// launch; switch off when homes were read and no connection is left;
+    /// nothing otherwise.
+    public enum RemoteAction: Sendable {
+        case ask, switchOff, nothing
+    }
+
+    public static func remoteAction(isStarted: Bool, isLoaded: Bool, hasHomes: Bool, hasAsked: Bool) -> RemoteAction {
+        // Before `start()` the app may not have a `UIApplication` yet: ask
+        // and switch off only once it has run.
+        guard isStarted else { return .nothing }
+        if isLoaded && !hasHomes { return .switchOff }
+        if hasAsked { return .nothing }
+        return .ask
+    }
 }
 
 /// What registering one sign-in came back with.

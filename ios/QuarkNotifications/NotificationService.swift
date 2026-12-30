@@ -14,7 +14,7 @@ final class NotificationService: UNNotificationServiceExtension {
         let (note, signIn) = opened
         note.fill(content, signIn: signIn)
         if var glance = Glance.saved() {
-            glance.add(note, at: Date())
+            glance.add(note, at: Date(), signIn: signIn)
             if glance.save() { WidgetCenter.shared.reloadAllTimelines() }
         }
         finish = { show(content) }

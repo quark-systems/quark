@@ -21,6 +21,12 @@ final class Notifications: NSObject {
     /// One that was out of reach is asked when its connection is next read.
     @ObservationIgnored private var askedCloud: Set<String> = []
     @ObservationIgnored private var sends = false
+    @ObservationIgnored private var hasAsked = false
+    @ObservationIgnored private var started = false
+    /// Stand-ins for the two `UIApplication` calls, for tests: a model is made
+    /// before `start()` runs, and tests count what would have been asked.
+    @ObservationIgnored static var askOverride: (() -> Void)?
+    @ObservationIgnored static var switchOffOverride: (() -> Void)?
     @ObservationIgnored private let center = UNUserNotificationCenter.current()
     @ObservationIgnored private lazy var registration = PushRegistration(
         signIns: { [weak self] in self?.model?.homes.map(\.signIn) ?? [] },
@@ -39,8 +45,41 @@ final class Notifications: NSObject {
 
     /// Asks Apple where to reach this device, which shows the person nothing.
     func start() {
+        started = true
         center.delegate = self
-        UIApplication.shared.registerForRemoteNotifications()
+        syncRemoteRegistration()
+    }
+
+    /// Asks Apple, switches off, or does nothing, as `PushCleanup.remoteAction`
+    /// says for what was read and whether Apple was already asked. Before
+    /// `start()` it does nothing, so no `UIApplication.shared` is reached
+    /// from making the model.
+    func syncRemoteRegistration() {
+        switch PushCleanup.remoteAction(isStarted: started, isLoaded: model?.isLoaded ?? false,
+                                        hasHomes: !(model?.homes.isEmpty ?? true), hasAsked: hasAsked) {
+        case .ask: askApple()
+        case .switchOff:
+            token = nil
+            hasAsked = false
+            if let switchOff = Self.switchOffOverride { switchOff() } else {
+                UIApplication.shared.unregisterForRemoteNotifications()
+            }
+        case .nothing: break
+        }
+    }
+
+    /// A connection was added: ask Apple again, so it hands this device a token.
+    /// Holds to `start()` too: before it, the decision is made then instead.
+    func registerAgain() {
+        guard started else { return }
+        askApple()
+    }
+
+    private func askApple() {
+        hasAsked = true
+        if let ask = Self.askOverride { ask() } else {
+            UIApplication.shared.registerForRemoteNotifications()
+        }
     }
 
     func reached(at token: Data) {
@@ -160,7 +199,7 @@ final class Notifications: NSObject {
         guard let sealed = userInfo[PushNote.sealedKey] as? String, let opened = PushKey.open(sealed),
               opened.note.about == .clear, let id = opened.note.id else { return }
         if var glance = Glance.saved() {
-            glance.settle(id)
+            glance.settle(id, signIn: opened.signIn)
             if glance.save() { WidgetCenter.shared.reloadAllTimelines() }
         }
         let old = await center.deliveredNotifications().filter {

@@ -43,6 +43,7 @@ Whoever is signed in to that Quark's [hosted listener](hosted-listener.md) can r
 - The text, the options and the ids are sealed. Quark Cloud and Apple see how urgent a notification is, when it was sent and how long it is. The id that lets a later one replace an earlier one is a hash.
 - The push key and push tokens are secrets. The key stays with Quark Cloud's other secrets, or in the file you gave `quarkd`; tokens are kept in its database. Agents run as the same user as `quarkd` and can read what it can. Neither is logged.
 - A notification belongs to the connection it came from: the key that opens it names the sign-in, and an answer or a Relaunch goes only to homes of that sign-in, the Project id deciding among the organizations of one Quark Cloud. A sign-in's notifications go with it when the sign-in ends on this device.
+- The widgets show only connections that are signed in. The app leaves the widgets a `Glance` naming the sign-in it was read from, and the notification extension adds what arrives under the sign-in of the key that opened it; removing a connection takes its waiting things out of the `Glance`, and a widget link names its sign-in. When no connection is left, the app switches remote notifications off and asks Apple again when a connection is added.
 - Sealing doesn't protect against whoever controls your Quark Cloud: they could register a device of their own.
 
 ## Turning it on
