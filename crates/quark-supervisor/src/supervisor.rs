@@ -1186,6 +1186,7 @@ pub struct Supervisor {
     isolation: Arc<dyn Isolation>,
     recorder: Arc<Recorder>,
     config: Config,
+    launch_grace: Duration,
     conversations: Option<Arc<dyn Conversations>>,
     launched: Option<Arc<dyn Launched>>,
     secrets: Option<Arc<dyn crate::Secrets>>,
@@ -1460,6 +1461,7 @@ impl Supervisor {
             isolation,
             recorder,
             config,
+            launch_grace: quark_worker::recorder::LAUNCH_GRACE,
             conversations: None,
             launched: None,
             secrets: None,
@@ -2223,12 +2225,20 @@ impl Supervisor {
         self
     }
 
+    /// How long a worker's call waits for its launch to be recorded. For tests.
+    pub fn with_launch_grace(mut self, grace: Duration) -> Self {
+        self.launch_grace = grace;
+        self.rebuild_recorder();
+        self
+    }
+
     fn rebuild_recorder(&mut self) {
         let mut recorder = Recorder::new(
             self.log.clone(),
             Arc::new(self.fleet.clone()),
             self.config.host.clone(),
-        );
+        )
+        .with_launch_grace(self.launch_grace);
         if let Some(m) = &self.memory {
             recorder = recorder.with_memory(m.clone());
         }
