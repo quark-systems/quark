@@ -45,6 +45,17 @@ pub trait Forge: Send + Sync {
     /// order. A method the forge does not report on (the account cannot
     /// read the repository's settings) counts as allowed.
     async fn merge_methods(&self, repo: &str) -> Result<Vec<MergeMethod>>;
+
+    /// `sha`'s first parent, subject and commit date in one read.
+    async fn commit_detail(&self, repo: &str, sha: &str) -> Result<CommitDetail>;
+}
+
+/// One commit's first parent, subject and commit date.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitDetail {
+    pub parent: Option<String>,
+    pub subject: String,
+    pub date: Option<String>,
 }
 
 /// Where a pull request stands.
@@ -210,6 +221,28 @@ struct CompareJson {
 }
 
 #[derive(Deserialize)]
+struct CommitDetailJson {
+    #[serde(default)]
+    parents: Vec<CommitJson>,
+    #[serde(default)]
+    commit: Option<CommitMetaJson>,
+}
+
+#[derive(Deserialize)]
+struct CommitMetaJson {
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    committer: Option<CommitterJson>,
+}
+
+#[derive(Deserialize)]
+struct CommitterJson {
+    #[serde(default)]
+    date: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct RepoJson {
     allow_squash_merge: Option<bool>,
     allow_merge_commit: Option<bool>,
@@ -332,6 +365,24 @@ impl Forge for GhForge {
         let r: RepoJson = self.api(&format!("repos/{repo}")).await?;
         Ok(r.allowed())
     }
+
+    async fn commit_detail(&self, repo: &str, sha: &str) -> Result<CommitDetail> {
+        check_repo(repo)?;
+        check_sha(sha)?;
+        let c: CommitDetailJson = self.api(&format!("repos/{repo}/commits/{sha}")).await?;
+        let subject = c
+            .commit
+            .as_ref()
+            .and_then(|m| m.message.as_deref())
+            .and_then(|m| m.lines().next())
+            .unwrap_or("")
+            .to_string();
+        Ok(CommitDetail {
+            parent: c.parents.first().map(|p| p.sha.clone()),
+            subject,
+            date: c.commit.and_then(|m| m.committer).and_then(|c| c.date),
+        })
+    }
 }
 
 /// `owner/repo` with GitHub's safe characters only.
@@ -385,8 +436,10 @@ pub struct FakeForge {
     failing: Mutex<usize>,
     /// Allowed merge methods by repo; a repo not set allows all three.
     methods: Mutex<HashMap<String, Vec<MergeMethod>>>,
+    details: Mutex<HashMap<String, CommitDetail>>,
     /// Whether reading a repo's merge methods fails.
     methods_fail: Mutex<bool>,
+    delay: Mutex<Duration>,
 }
 
 impl FakeForge {
@@ -435,6 +488,25 @@ impl FakeForge {
             .insert(repo.into(), methods.to_vec());
     }
 
+    /// Record `parent` as `sha`'s first parent (`None` for a root).
+    pub fn set_parent(&self, sha: &str, parent: Option<&str>) {
+        let mut details = self.details.lock().unwrap();
+        let d = details.entry(sha.into()).or_default();
+        d.parent = parent.map(str::to_string);
+    }
+
+    pub fn set_commit_info(&self, sha: &str, subject: &str, date: Option<&str>) {
+        let mut details = self.details.lock().unwrap();
+        let d = details.entry(sha.into()).or_default();
+        d.subject = subject.into();
+        d.date = date.map(str::to_string);
+    }
+
+    /// Answer every read after `delay`, to test callers that must not wait.
+    pub fn slow(&self, delay: Duration) {
+        *self.delay.lock().unwrap() = delay;
+    }
+
     /// Make reading any repo's merge methods fail.
     pub fn fail_merge_methods(&self, fail: bool) {
         *self.methods_fail.lock().unwrap() = fail;
@@ -456,14 +528,20 @@ impl FakeForge {
         *self.failing.lock().unwrap() = n;
     }
 
-    fn read(&self) -> Result<()> {
+    async fn read(&self) -> Result<()> {
         *self.reads.lock().unwrap() += 1;
-        let mut failing = self.failing.lock().unwrap();
-        if *failing > 0 {
-            *failing -= 1;
-            return Err(CoreError::Backend(
-                "fake forge: HTTP 502: Bad Gateway".into(),
-            ));
+        {
+            let mut failing = self.failing.lock().unwrap();
+            if *failing > 0 {
+                *failing -= 1;
+                return Err(CoreError::Backend(
+                    "fake forge: HTTP 502: Bad Gateway".into(),
+                ));
+            }
+        }
+        let delay = *self.delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
         }
         Ok(())
     }
@@ -487,7 +565,7 @@ fn missing(what: String) -> CoreError {
 #[async_trait]
 impl Forge for FakeForge {
     async fn branch_tip(&self, repo: &str, branch: &str) -> Result<String> {
-        self.read()?;
+        self.read().await?;
         self.tips
             .lock()
             .unwrap()
@@ -497,7 +575,7 @@ impl Forge for FakeForge {
     }
 
     async fn checks(&self, _repo: &str, sha: &str) -> Result<(Vec<CheckRun>, Vec<CommitStatus>)> {
-        self.read()?;
+        self.read().await?;
         self.checks
             .lock()
             .unwrap()
@@ -507,7 +585,7 @@ impl Forge for FakeForge {
     }
 
     async fn behind_by(&self, _repo: &str, base: &str, head: &str) -> Result<u64> {
-        self.read()?;
+        self.read().await?;
         if base == head {
             return Ok(0);
         }
@@ -520,7 +598,7 @@ impl Forge for FakeForge {
     }
 
     async fn pull_request(&self, repo: &str, number: u64) -> Result<PullHead> {
-        self.read()?;
+        self.read().await?;
         let key = (repo.to_string(), number);
         if self.no_pulls.lock().unwrap().contains(&key) {
             return Err(CoreError::NotFound(format!("pull request {repo}#{number}")));
@@ -557,6 +635,16 @@ impl Forge for FakeForge {
             .unwrap()
             .push((repo.into(), number, sha.into(), method));
         Ok(())
+    }
+
+    async fn commit_detail(&self, _repo: &str, sha: &str) -> Result<CommitDetail> {
+        self.read().await?;
+        self.details
+            .lock()
+            .unwrap()
+            .get(sha)
+            .cloned()
+            .ok_or_else(|| missing(format!("commit detail for {sha}")))
     }
 
     /// Not counted as a read, so it leaves [`FakeForge::fail_reads`] alone.
@@ -658,5 +746,22 @@ mod tests {
         // Without push access GitHub leaves the settings out.
         let r: RepoJson = serde_json::from_str("{}").unwrap();
         assert_eq!(r.allowed(), MergeMethod::PREFERENCE.to_vec());
+    }
+
+    #[test]
+    fn parses_a_real_commit_answer() {
+        // Shortened from `gh api repos/quark-systems/quark/commits/290542d4`:
+        // the message and date live under `commit`, the parent at top level.
+        let json = r#"{"sha":"290542d4a30cf2c6170aa12544dc5cc139adcb72","message":null,"parents":[{"sha":"044d90829c323b70eb10938de1a0629a71940ba7"}],"commit":{"message":"Never park a worker silently after a read message or running command (quark-564) (#924)\n\nBody.","committer":{"date":"2026-12-29T23:54:51Z"}}}"#;
+        let c: CommitDetailJson = serde_json::from_str(json).unwrap();
+        assert_eq!(c.parents[0].sha, "044d90829c323b70eb10938de1a0629a71940ba7");
+        assert_eq!(
+            c.commit.as_ref().unwrap().message.as_deref().unwrap().lines().next(),
+            Some("Never park a worker silently after a read message or running command (quark-564) (#924)")
+        );
+        assert_eq!(
+            c.commit.unwrap().committer.unwrap().date.as_deref(),
+            Some("2026-12-29T23:54:51Z")
+        );
     }
 }

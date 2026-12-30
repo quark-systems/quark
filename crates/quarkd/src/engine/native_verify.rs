@@ -614,25 +614,72 @@ impl NativeVerify {
     ) -> Result<Option<(String, String)>, EngineError> {
         self.merge.restore().await.map_err(core)?;
         let guard = self.merge.guard();
-        let Some(ep) = guard.episode(project) else {
+        // No merge target yet: no episode, so no question.
+        if guard.current_target(project).is_none() {
+            return Ok(None);
+        }
+        // Read main afresh before asking: a repair since the last merge
+        // closes the question here, and the words name the failures as
+        // they stand now.
+        let Some(ep) = guard.refresh_episode(project).await.map_err(core)? else {
             return Ok(None);
         };
-        let Some(decision) = ep.decision.filter(|d| !guard.is_answered(d)) else {
+        let Some(decision) = ep.decision.clone().filter(|d| !guard.is_answered(d)) else {
             return Ok(None);
         };
-        let short: String = ep.commit.chars().take(12).collect();
         // Name a target other than main, so the question is never read as
         // about main.
         let branch = match guard.current_target(project) {
             Some(t) if t.branch != "main" => format!("{} of {}", t.branch, t.repo),
             _ => "Main".to_string(),
         };
+        let mut parts = Vec::new();
+        for f in ep.failures() {
+            let short: String = f.commit.chars().take(12).collect();
+            let mut part = format!("`{}` failed on {short}", f.check);
+            if let Some(title) = &f.title {
+                if !title.is_empty() {
+                    part.push_str(&format!(" ({title})"));
+                }
+            }
+            if let Some(at) = &f.at {
+                part.push_str(&format!(" on {at}"));
+            }
+            if ep.unverified.contains(&f.check) {
+                part.push_str(" (could not be checked for a later pass)");
+            }
+            parts.push(part);
+        }
+        // Only claim no later run passed for checks the walk actually
+        // checked; an unverified one says so in its own part instead.
+        let since = if ep.unverified.is_empty() {
+            match (&ep.tip, ep.tip.as_deref() == Some(ep.commit.as_str())) {
+                (Some(tip), false) => {
+                    let short: String = tip.chars().take(12).collect();
+                    format!(
+                        " {branch} has since moved to {short}, and no run of {} since then has passed.",
+                        ep.checks.join(" or ")
+                    )
+                }
+                _ => format!(" No later run of {} has passed.", ep.checks.join(" or ")),
+            }
+        } else if let Some(tip) = &ep.tip {
+            if tip != &ep.commit {
+                let short: String = tip.chars().take(12).collect();
+                format!(" {branch} has since moved to {short}.")
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
         Ok(Some((
             decision,
             format!(
-                "{branch} is red at {short} (failing: {}). Merges into it wait until it is \
-                 green. Merge anyway until then?",
-                ep.checks.join(", ")
+                "{branch} is red: {}.{} Merges into it wait until each failure is repaired. \
+                 Merge anyway until then?",
+                parts.join("; "),
+                since
             ),
         )))
     }

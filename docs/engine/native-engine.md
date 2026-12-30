@@ -57,7 +57,7 @@ The pull request's own checks must be green, then `NativeGuard` re-reads main: w
 The forge merges exactly the verified head, the merge is a `verify.merged` event, and the task is marked landed. A pull request merged on the forge instead (a person pressing merge on GitHub, or the worker merging its own) is seen by the PR center, which tells the engine: the task is marked landed and the same event is recorded with `outside: true`, so the coordinator still wakes for it.
 A refusal is an engine command error that names the rule; the last run's gate evidence stays in `verify/<task>/evidence.json` with its logs.
 A merge a red main refuses files the episode's decision once, and it shows as a hold `red-main:<decision>` with no task.
-Answering it `merge anyway` overrides the guardrail until main is green again; any other answer is refused and the hold stays.
+Answering it `merge anyway` overrides the guardrail for exactly the failures named, until each is repaired on main; any other answer is refused and the hold stays.
 
 ## Dispatch
 

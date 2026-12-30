@@ -20,7 +20,7 @@
 //!    workflow, say), so the change can't prove it either way: it doesn't
 //!    block a change whose own checks all passed.
 //! 4. Only a person overrides rule 3, by answering the episode's one
-//!    decision; the override lasts until main is green again.
+//!    decision for exactly those failures; the override ends when they are repaired, and a new failure asks again.
 //! 5. A merge refuses when main's health can't be read; a dispatch goes ahead,
 //!    so a network blip never stops work.
 
@@ -58,22 +58,95 @@ impl MainStatus {
     }
 }
 
+/// One check's failure on main, pinned to the commit whose newest run of
+/// it failed. An override covers exactly these `(check, commit)` pairs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckFailure {
+    pub check: String,
+    pub commit: String,
+    /// The failing commit's subject, when the forge answered for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The failing commit's commit date, when the forge answered for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+}
+
+impl CheckFailure {
+    pub fn new(check: impl Into<String>, commit: impl Into<String>) -> Self {
+        Self {
+            check: check.into(),
+            commit: commit.into(),
+            title: None,
+            at: None,
+        }
+    }
+    pub fn key(&self) -> (String, String) {
+        (self.check.clone(), self.commit.clone())
+    }
+}
+
 /// An open red-main episode: one per repository and branch, from the first
-/// red read until a green one.
+/// red read until every failing check has passed on a later commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Episode {
     /// RFC 3339 time of the first red read.
     pub since: String,
-    /// The red tip.
+    /// The commit of the first failing check (see [`Episode::failures`]).
     pub commit: String,
     /// The checks failing on it; a fixing change must pass all of them.
     pub checks: Vec<String>,
+    /// Each failing check pinned to the commit where it failed, with that
+    /// commit's title and date when known. Empty in episodes recorded
+    /// before this field existed; [`Episode::failures`] synthesizes them
+    /// from `checks` and `commit`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<CheckFailure>,
+    /// The newest commit observed on the branch, when the forge answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip: Option<String>,
+    /// Checks kept failing because the walk back could not be read
+    /// (unreadable commit, history limit): no claim is made that no
+    /// later run of them passed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified: Vec<String>,
     /// The person's decision filed for this episode, once filed.
     #[serde(default)]
     pub decision: Option<String>,
     /// The one fix-main task, once dispatched.
     #[serde(default)]
     pub fix_task: Option<String>,
+}
+
+impl Episode {
+    /// The failing checks, synthesized from `checks`/`commit` for episodes
+    /// recorded before `failures` existed.
+    pub fn failures(&self) -> Vec<CheckFailure> {
+        if !self.failures.is_empty() {
+            return self.failures.clone();
+        }
+        self.checks
+            .iter()
+            .map(|c| CheckFailure::new(c.clone(), self.commit.clone()))
+            .collect()
+    }
+
+    /// Keep `checks` and `commit` in step with `failures`, for readers of
+    /// episodes recorded before `failures` existed.
+    pub fn sync(&mut self) {
+        let mut failures = self.failures();
+        failures.sort_by(|a, b| a.check.cmp(&b.check));
+        self.checks = failures.iter().map(|f| f.check.clone()).collect();
+        if let Some(first) = failures.first() {
+            self.commit = first.commit.clone();
+        }
+        self.failures = failures;
+    }
+
+    /// The `(check, commit)` pairs an override for this episode covers.
+    pub fn failure_keys(&self) -> std::collections::BTreeSet<(String, String)> {
+        self.failures().iter().map(CheckFailure::key).collect()
+    }
 }
 
 /// What one health read did to the episode.
@@ -107,11 +180,20 @@ pub fn observe(
                 since: now.to_string(),
                 commit: String::new(),
                 checks: Vec::new(),
+                failures: Vec::new(),
+                tip: None,
+                unverified: Vec::new(),
                 decision: None,
                 fix_task: None,
             });
             e.commit = r.tip.clone();
             e.checks = r.red.clone();
+            e.failures = r
+                .red
+                .iter()
+                .map(|c| CheckFailure::new(c.clone(), r.tip.clone()))
+                .collect();
+            e.tip = Some(r.tip.clone());
             (MainStatus::Red, Some(e), !had, false)
         }
         // Pending, and cancelled: a cancelled check stopped before it

@@ -343,6 +343,20 @@ impl GuardedMerge {
         self
     }
 
+    /// Re-read main at most every `interval` while a red-main question is
+    /// open (see [`NativeGuard::refresh_within`]).
+    pub fn refresh_within(mut self, interval: Duration) -> Self {
+        self.guard = self.guard.refresh_within(interval);
+        self
+    }
+
+    /// How long a cached check list with no decisive run of the
+    /// walked check may be used before it is read again.
+    pub fn cache_within(mut self, age: Duration) -> Self {
+        self.guard = self.guard.cache_within(age);
+        self
+    }
+
     /// Whether the forge reports `head` as pull request `number`'s head
     /// within [`Self::settle`].
     async fn settled(&self, repo: &str, number: u64, head: &str) -> Result<bool> {
@@ -625,9 +639,8 @@ impl GuardedMerge {
             // A red main asks a person once per episode whether to override.
             if let Some(ep) = self.guard.episode(&req.project) {
                 if ep.decision.is_none() {
-                    let short: String = ep.commit.chars().take(12).collect();
                     self.guard
-                        .decision_filed(&req.project, &format!("red-main-{short}"))
+                        .decision_filed(&req.project, &NativeGuard::decision_id(&ep))
                         .await?;
                 }
             }
@@ -913,9 +926,8 @@ impl GuardedMerge {
         if !decision.allow {
             if let Some(ep) = self.guard.episode(&req.project) {
                 if ep.decision.is_none() {
-                    let short: String = ep.commit.chars().take(12).collect();
                     self.guard
-                        .decision_filed(&req.project, &format!("red-main-{short}"))
+                        .decision_filed(&req.project, &NativeGuard::decision_id(&ep))
                         .await?;
                 }
             }
@@ -2249,10 +2261,13 @@ mod tests {
                     .unwrap(),
                 "still red"
             );
+            // The tip and its checks, plus one re-read of the recorded
+            // failing commit: the walk must go back past the new tip
+            // to look for a pass, and failed runs are not cached.
             assert_eq!(
                 r.forge.reads() - reads,
-                2,
-                "one question is the tip and its checks"
+                3,
+                "one question is the tip, its checks and the failing commit"
             );
             assert_eq!(r.origin_sha("b"), head, "no rebase was pushed");
             assert!(!marker.exists(), "no gates ran");
