@@ -20,13 +20,18 @@ permissions:
 jobs:
   test:
     # Both devices on one runner, one after the other: GitHub has too few Apple silicon runners
-    # and cancels a job that gets none in 15 minutes. Not macos-26-intel: its simulators are too
-    # slow to drive.
+    # and cancels a job that gets none in 15 minutes. On Intel Macs, measured 30 December 2026,
+    # the tests that drive the app took 10m34s to 15m46s each and failed 2 times out of 4, and
+    # a whole Intel job took 45m55s and 53m17s, so it stays on Apple silicon.
     name: iPhone and iPad
     # iOS 26's SDK needs Xcode 26.
     runs-on: macos-26
     timeout-minutes: 60
+    outputs:
+      started: ${{ steps.started.outputs.started }}
     steps:
+      - id: started
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build
         run: |
@@ -46,6 +51,34 @@ jobs:
           name: screenshots
           path: ${{ runner.temp }}/shots
           retention-days: 14
+  unit-without-apple-silicon:
+    # Only when "iPhone and iPad" got no Mac: cancelled before its first step,
+    # so `started` is unset. A job stopped after starting, or a run a person
+    # cancelled, does not start this. The unit tests passed 4 times out of 4 on
+    # Intel Macs, measured 30 December 2026 (build 2m20s and 2m22s; iPhone
+    # 2m42s and 6m14s; iPad 8m25s and 8m14s); the tests that drive the app stay
+    # on Apple silicon above. So a day without a Mac still checks the unit
+    # tests, and a normal day spends no Intel Mac minutes on them.
+    if: ${{ !cancelled() && needs.test.result == 'cancelled' && needs.test.outputs.started != 'true' }}
+    needs: test
+    name: Unit tests without Apple silicon
+    # iOS 26's SDK needs Xcode 26.
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -version
+          xcodebuild build-for-testing -project ios/Quark.xcodeproj -scheme Quark -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath "$RUNNER_TEMP/dd" ARCHS=x86_64 CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- 2>&1 \
+            | tee "$RUNNER_TEMP/build.log" | grep -E "(error|warning):|BUILD|TEST" || { tail -40 "$RUNNER_TEMP/build.log"; exit 1; }
+      - name: Unit tests on an iPhone
+        run: ios/scripts/test-on.sh "iPhone 17" QuarkTests
+      - name: Unit tests on an iPad
+        if: ${{ !cancelled() }}
+        run: ios/scripts/test-on.sh "iPad" QuarkTests
   device:
     # Release, unsigned: what an archive compiles.
     name: Build for a device

@@ -1,8 +1,11 @@
 #!/bin/bash
 # Runs the app's tests on one simulator, for .github/workflows/ios.yml, which built them.
-#   ios/scripts/test-on.sh "iPhone 17"
+#   ios/scripts/test-on.sh "iPhone 17" [QuarkTests|QuarkUITests]
+# With no second word it runs every test; with one, only that test bundle.
 set -uo pipefail
 device="$1"
+filter=""
+[ $# -ge 2 ] && filter="-only-testing:$2"
 out="$RUNNER_TEMP/$device"
 mkdir -p "$out"
 
@@ -15,6 +18,7 @@ xcrun simctl bootstatus "$id" -b > /dev/null
 node ios/scripts/stub.mjs & stub=$!
 xcodebuild test-without-building -project ios/Quark.xcodeproj -scheme Quark -destination "id=$id" \
   -derivedDataPath "$RUNNER_TEMP/dd" -resultBundlePath "$out/test.xcresult" -parallel-testing-enabled NO \
+  $filter \
   > "$out/test.log" 2>&1
 status=$?
 kill "$stub"
