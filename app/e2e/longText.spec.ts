@@ -118,6 +118,17 @@ test("long text stays inside its box: agent starts with a long name", async ({ p
   await page.screenshot({ path: "test-results/long-text-agent-starts.png" });
 });
 
+for (const width of [390, 1400]) test(`long text stays inside its box at ${width}px: process-only fallback reason`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 900 });
+  await open(page, "#/t/po-fallback");
+  await page.getByRole("tab", { name: "Why this agent" }).click();
+  const line = page.getByTestId("why-process-only");
+  await expect(line).toBeVisible();
+  await expect(line).toContainText("bwrap refused a new PID namespace");
+  await page.waitForTimeout(300);
+  expect(await findOverflows(page)).toEqual([]);
+});
+
 test("long text stays inside its box: dispatch candidate editor", async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 900 });
   await open(page, "#/p/longtext/settings/dispatch");

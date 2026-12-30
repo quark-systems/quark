@@ -7,6 +7,7 @@ import { href } from "../nav";
 import { ago, errText } from "../util";
 import { Unavailable } from "./Unavailable";
 import { AgentStarts } from "../ui";
+import { processOnlyLine } from "../processOnly";
 
 const NONE: DispatchRecord[] = [];
 
@@ -43,11 +44,19 @@ export function WhyThisAgent({ taskId }: { taskId: string }) {
 
   if (status === "unavailable") return <Unavailable what="Why this agent" endpoint={`GET /v1/tasks/${taskId}/dispatch`} />;
   const newest = [...records].reverse();
+  const po = processOnlyLine(task?.process_only);
   return (
     <div className="why" data-testid="why-this-agent">
       {status === "error" && <div className="form-error">{err}</div>}
       {status === "loading" && <div className="empty">Loading…</div>}
       {status === "ok" && !records.length && <div className="empty">No dispatch recorded yet: this task's worker has not started.</div>}
+      {po && (
+        <p className="why-process-only" data-testid="why-process-only" data-person-text="1" style={{ margin: "0 0 8px", overflowWrap: "anywhere" }}>
+          {po.kind === "wrapped"
+            ? "Started with its own process list."
+            : <>Started without its own process list. A worker works the same without one.{po.reason && <><br />{po.reason}</>}</>}
+        </p>
+      )}
       {newest.map((r, i) => <RecordView key={r.id} r={r} latest={i === 0} projectId={projectId} />)}
       {projectId && <AgentStarts projectId={projectId} taskId={taskId}
         watchKey={task ? `${task.state}:${task.updated_at}` : undefined} />}

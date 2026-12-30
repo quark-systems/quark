@@ -229,6 +229,7 @@ function addTask(projectId, t, { silent = false } = {}) {
     failovers: t.failovers ?? [], model: t.model ?? null, branch: t.branch ?? null,
     ...(t.parked_at ? { parked_at: t.parked_at } : {}),
     ...(t.warnings ? { warnings: t.warnings } : t.warning ? { warnings: [{ reason: t.warning, kind: "launch" }] } : {}),
+    ...(t.process_only ? { process_only: t.process_only } : {}),
     ...(t.started_by ? { started_by: t.started_by } : {}),
     ...(t.accountable ? { accountable: t.accountable } : {}),
   };
@@ -1790,6 +1791,19 @@ function seedAttribution() {
   seedCoordinatorProject("attribution-restart", "Restart demo");
   seedCoordinatorProject("attribution-slow", "Slow restart demo");
   seedCoordinatorProject("attribution-firstseen", "First seen at starting demo");
+  // Process-only demo: one worker per state of the task API's `process_only`,
+  // one without the field (an older Quark), and one that has ended, which
+  // keeps its line. Existing demo workers stay without the field.
+  const poProj = addProject({ id: "process-only", name: "Process only demo", agent_config: { harness: "claude-code" } });
+  const PO = (id, state, process_only, extra = {}) =>
+    addTask(poProj.id, { id, title: `Process only ${id.replace("po-", "")}`, state, harness: "claude-code", process_only, ...extra }, { silent: true });
+  PO("po-wrapped", "running", { state: "wrapped" });
+  PO("po-fallback", "running", { state: "fallback", reason: "check_process_only: bwrap refused a new PID namespace on this host (kernel pid-namespace limit reached after a very long unbroken host path /var/lib/quark/worktrees/some-worker-with-a-very-long-name-that-never-ends/deploy.sh)" });
+  PO("po-off", "running", { state: "off" });
+  PO("po-unknown", "running", { state: "unknown" });
+  PO("po-ended-wrapped", "done", { state: "wrapped" });
+  PO("po-ended-fallback", "done", { state: "fallback", reason: "check_process_only: bwrap refused a new PID namespace on this host (kernel pid-namespace limit reached after a very long unbroken host path /var/lib/quark/worktrees/some-worker-with-a-very-long-name-that-never-ends/deploy.sh)" });
+  addTask(poProj.id, { id: "po-no-field", title: "Process only no field", state: "running", harness: "claude-code" }, { silent: true });
   // More starts for the owner-fallback task, for the held-answer test.
   list.push(
     G("gen-22", "worker", "relaunch", "attr-owner-fallback", { kind: "person", person: grace }, ownerGrace, 22),
