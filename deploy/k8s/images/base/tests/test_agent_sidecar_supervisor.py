@@ -6,12 +6,15 @@ config file, restarts the sidecar with backoff and when the config changes, and 
 
 import json
 import os
+import re
 import signal
 import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
+
+from _requirements import require_jq
 
 SUPERVISOR = Path(__file__).resolve().parents[1] / "rootfs/usr/local/bin/agent-sidecar-supervisor"
 ENTRYPOINT = Path(__file__).resolve().parents[1] / "rootfs/usr/local/bin/workspace-entrypoint"
@@ -173,6 +176,7 @@ class Supervisor(unittest.TestCase):
 
     def test_setup_leaves_seeded_agent_config_to_its_own_command(self):
         """The supervisor adds no file of its own to the agents' config: only the setup command's own writes."""
+        require_jq()
         claude = self.home / ".claude.json"
         claude.write_text('{"mcpServers": {"chrome-devtools": {"command": "x"}}}')
         self.write_config(
@@ -189,13 +193,27 @@ class Entrypoint(unittest.TestCase):
 
     def test_started_in_core_and_worker_roles_before_anything_blocks(self):
         text = ENTRYPOINT.read_text()
-        line = 'case "${QUARK_ROLE:-}" in core | worker) /usr/local/bin/agent-sidecar-supervisor & ;; esac'
-        self.assertEqual(text.count(line), 1)
+        # Exactly one start, inside a `case` on the role: the pattern list is
+        # the set of roles, and the body is checked line by line below, so a
+        # reformatted case still passes and a start in any other role fails.
+        self.assertEqual(text.count("/usr/local/bin/agent-sidecar-supervisor"), 1)
+        match = re.search(
+            r'case\s+"\$\{QUARK_ROLE:-\}"\s+in\s+([^)]+)\)(.*?)\s*;;', text, re.S
+        )
+        self.assertIsNotNone(match, "no case on QUARK_ROLE starts the supervisor")
+        self.assertEqual({p.strip() for p in match.group(1).split("|")}, {"core", "worker"})
+        lines = [line.strip() for line in match.group(2).splitlines() if line.strip()]
+        # In the background, and its pid kept for the restore's keep file:
+        # the `keep+=("$!")` must be the line right after the start.
+        self.assertEqual(len(lines), 2, lines)
+        self.assertEqual(lines[0], "/usr/local/bin/agent-sidecar-supervisor &")
+        self.assertEqual(lines[1], 'keep+=("$!")')
+        start = text.index("/usr/local/bin/agent-sidecar-supervisor")
         # Before the core waits for core.env, so a missing settings file never delays it (or leaks into its env).
-        self.assertLess(text.index(line), text.index('until [ -s "$core_dir/core.env" ]'))
+        self.assertLess(start, text.index('until [ -s "$core_dir/core.env" ]'))
         # The case runs in the main shell: a quarkd or relay failure to start can't be hidden by it, and `$!` below
         # still names quarkd or the relay (the last background job in each branch).
-        self.assertLess(text.index(line), text.index("quark=$!"))
+        self.assertLess(start, text.index("quark=$!"))
 
     def test_syntax(self):
         for f in (ENTRYPOINT, SUPERVISOR):
