@@ -61,6 +61,8 @@ export const SETTINGS: SettingDef[] = [
   { id: "compaction", group: "coordinator", title: "Compact the conversation automatically", help: "Quark asks the coordinator to wrap up and save what it learned, then replaces its conversation with a summary.", keywords: "compaction context window summary tokens threshold percent" },
 
   { id: "dispatch-rules", group: "dispatch", title: "Dispatch rules", help: "Tried in order; the first that matches a task picks its candidates.", keywords: "routing worker model assign tier candidates default test reset copy app-wide classifier quota floor", commits: true, wide: true },
+  // Offered only when web search is offered (SettingsPage filters it in); no switch or key here.
+  { id: "web-search", group: "dispatch", title: "Web search for OpenCode workers", help: "One setting for all Projects: whether OpenCode workers may search the web, through which provider, and with how many searches a day.", keywords: "web search search provider tavily exa opencode workers settings app-wide" },
 
   { id: "delivery", group: "merging", title: "Delivery", help: "Chosen when the project was created.", keywords: "gated direct pull request pr" },
   { id: "gates", group: "merging", title: "Verification gates", help: "What each source must pass before its pull request merges. The coordinator keeps them; ask it for a change.", keywords: "checks journeys tests ci verify project.yaml" },

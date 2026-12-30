@@ -13,6 +13,7 @@ import { errText } from "../../util";
 import { Unavailable } from "../../components/Unavailable";
 import { Badge, Button, FilterChip, FormError, Highlight, Icon, SearchBox, SearchSuggestion, SectionNav, SettingGroup } from "../../ui";
 import { FILTERS, Filter, GROUPS, GroupId, groupOf, isGroup, passes, SETTINGS, settingById, SettingDef, suggest, visible } from "./registry";
+import { probeWebSearchOffered, useWebSearchOffered } from "../../webSearchOffer";
 import { SettingRowFor, SettingsCtx } from "./rows";
 import { cloudAccountState, hasCloudChoice, settingStates } from "./states";
 import "../dashboard/settings.css";
@@ -47,6 +48,8 @@ export function SettingsPage({ project: pid, group: groupParam, setting }: { pro
   const [cloud, setCloud] = useState<ProjectCloudAccount | null>(null);
   const reloadCloud = () => api.projectCloudAccount(pid).then((c) => setCloud(hasCloudChoice(c) ? c : null)).catch(() => setCloud(null));
   useEffect(() => { void reload(); void reloadAutomation(); void reloadCloud(); }, [pid, connected]);
+  const webSearchOffered = useWebSearchOffered();
+  useEffect(() => { void probeWebSearchOffered(); }, []);
 
   // Events carry no started_by/accountable, so a Project first learned of
   // through one has neither until asked. Once per opening, ask for this one;
@@ -84,7 +87,7 @@ export function SettingsPage({ project: pid, group: groupParam, setting }: { pro
   }
 
   const results = query.trim() !== "" || filter !== "all";
-  const availableSettings = SETTINGS.filter((d) => d.id !== "cloud-account" || cloud);
+  const availableSettings = SETTINGS.filter((d) => (d.id !== "cloud-account" || cloud) && (d.id !== "web-search" || webSearchOffered === true));
   const shown = results ? visible(query, filter, states, availableSettings) : availableSettings.filter((d) => d.group === group);
   const byGroup = (g: GroupId) => shown.filter((d) => d.group === g);
   const matching = visible(query, "all", states, availableSettings);

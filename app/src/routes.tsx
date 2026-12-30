@@ -84,7 +84,7 @@ export const SCREENS: Screens = {
   libraries: () => <AllLibraries />,
   pr: (r) => <PullRequestView key={r.id} id={r.id} />,
   accounts: () => <Accounts />,
-  defaults: () => <Dispatch key="defaults" />,
+  defaults: (r) => <Dispatch key="defaults" tab={r.tab} />,
   connections: (r) => <Connections id={r.id} />,
   hosts: () => <Hosts />,
   setup: () => <Setup />,

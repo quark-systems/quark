@@ -100,6 +100,10 @@ const PARTS: Record<string, (p: RowProps) => Parts> = {
   "issue-tracking": ({ ctx }) => ({ children: <IssueTracking project={ctx.project} /> }),
   secrets: ({ ctx }) => ({ children: <ProjectSecrets pid={ctx.pid} projectName={ctx.project.name} /> }),
   "cloud-account": ({ ctx }) => (ctx.cloud ? { control: <ProjectCloudAccountPicker pid={ctx.pid} cloud={ctx.cloud} onChange={ctx.setCloud} /> } : {}),
+  "web-search": () => ({
+    control: <ButtonLink kind="quiet" href={href({ name: "defaults", tab: "websearch" })} data-testid="setting-web-search-open">Open Web search</ButtonLink>,
+    children: <p className="m-0 font-sans text-s text-dim">This is one setting for all Projects, not for this one. Change it in the app-wide Dispatch, under Web search.</p>,
+  }),
 
   agent: ({ ctx }) => {
     const agent = ctx.settings?.agent_config ?? ctx.project.agent_config;

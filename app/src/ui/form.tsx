@@ -51,8 +51,8 @@ export function FieldHint({ children }: { children: React.ReactNode }) {
   return <div className="font-sans text-s text-faint [&_.mono]:font-mono [&_.mono]:text-dim">{children}</div>;
 }
 
-export function FieldError({ children }: { children: React.ReactNode }) {
-  return <div className="font-sans text-s text-red">{children}</div>;
+export function FieldError({ children, ...props }: { children: React.ReactNode; "data-testid"?: string }) {
+  return <div data-testid={props["data-testid"]} className="font-sans text-s text-red">{children}</div>;
 }
 
 type ControlProps = { invalid?: boolean; mono?: boolean };

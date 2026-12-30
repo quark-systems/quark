@@ -129,6 +129,21 @@ for (const width of [390, 1400]) test(`long text stays inside its box at ${width
   expect(await findOverflows(page)).toEqual([]);
 });
 
+for (const width of [1400, 390]) test(`long text stays inside its box at ${width}px: web search`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 900 });
+  const long = "A very long provider notice that keeps going and going with details of a Project and its search words and everything else that could be said about it. ".repeat(4);
+  await page.route(`${DAEMON}/v1/web-search`, async (r) => {
+    const body = await (await fetch(`${DAEMON}/v1/web-search`)).json();
+    for (const p of body.providers) { p.notice = long; p.data_use = long; p.name = "Tavily the search provider with a very long name"; }
+    await r.fulfill({ headers: { "access-control-allow-origin": "*" }, json: body });
+  });
+  await open(page, "#/dispatch");
+  await page.getByTestId("dispatch-tab-websearch").click();
+  await expect(page.getByTestId("web-search")).toBeVisible();
+  const found = await findOverflows(page);
+  expect(found, JSON.stringify(found, null, 1)).toEqual([]);
+});
+
 test("long text stays inside its box: dispatch candidate editor", async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 900 });
   await open(page, "#/p/longtext/settings/dispatch");

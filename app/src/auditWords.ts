@@ -138,6 +138,7 @@ const DOMAIN_WORDS: Record<string, string> = {
   account_key: "account key",
   account_host_token: "account host token",
   classifier_key: "classifier key",
+  web_search: "web search",
   auth: "sign-in",
   agent: "agent",
   decision: "decision",
@@ -237,7 +238,35 @@ export function entryWhatWords(e: AuditEntry): string {
     const m = /^retention:([^->]+)->([^->]+)$/.exec(e.target_id);
     if (m) return `Changed how long entries are kept: ${retentionShort(m[1])} to ${retentionShort(m[2])}`;
   }
+  if (e.action.startsWith("web_search.")) return webSearchWhatWords(e.action, e.target_id);
   return actionWords(e.action);
+}
+
+const WEB_SEARCH_PROVIDER_NAMES: Record<string, string> = { tavily: "Tavily", exa: "Exa" };
+/** A provider id as a person reads it: the known names, an unknown id as it comes. */
+const providerName = (id: string) => WEB_SEARCH_PROVIDER_NAMES[id] ?? id;
+
+/** Web-search actions in words. The provider (or from/to) rides in the target id,
+ *  as `tavily`, `tavily->exa`, `none->tavily` or `500->1000`; anything else stays a general word. */
+export function webSearchWhatWords(action: string, targetId: string): string {
+  const change = /^([^->]+)->([^->]+)$/.exec(targetId ?? "");
+  const single = /^[a-z][a-z0-9_-]*$/i.test(targetId ?? "");
+  switch (action) {
+    case "web_search.key_saved": return single ? `Saved a key for ${providerName(targetId)}` : "Saved a web search key";
+    case "web_search.key_replaced": return single ? `Replaced the key for ${providerName(targetId)}` : "Replaced a web search key";
+    case "web_search.key_removed": return single ? `Removed the key for ${providerName(targetId)}` : "Removed a web search key";
+    case "web_search.enabled": return "Turned on web search for OpenCode workers";
+    case "web_search.disabled": return "Turned off web search for OpenCode workers";
+    case "web_search.retried": return single ? `Tried ${providerName(targetId)} again` : "Tried web search again";
+    case "web_search.provider_changed":
+      if (!change) return "Changed the web search provider";
+      if (change[1] === "none") return `Selected ${providerName(change[2])} for web search`;
+      return `Changed the web search provider from ${providerName(change[1])} to ${providerName(change[2])}`;
+    case "web_search.daily_limit_changed":
+      return change && /^\d+$/.test(change[1]) && /^\d+$/.test(change[2])
+        ? `Changed the web search daily limit from ${change[1]} to ${change[2]}` : "Changed the web search daily limit";
+    default: return "Changed web search";
+  }
 }
 
 /** "365 days", "1 day", or "keep everything" — for from/to phrasing. */

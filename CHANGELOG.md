@@ -8,6 +8,10 @@ page lists every merged pull request.
 
 ## Unreleased
 
+### Added
+
+- Web search for OpenCode workers can be set up in Dispatch, for all Projects: one switch, a choice of search provider (Tavily or Exa) with a key for each kept only in the place Quark keeps keys, and a daily limit. Workers started afterwards search through the provider you picked.
+
 ### Fixed
 
 - A worker's header keeps room for its title and no longer draws the pull request link over the agent's name, in a narrow panel and in an expanded worker in a narrow window; there the work pane gives way so that the terminal stays usable.
