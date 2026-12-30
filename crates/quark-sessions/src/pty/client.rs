@@ -245,7 +245,22 @@ fn io(e: std::io::Error) -> CoreError {
 }
 
 fn unexpected(r: Response) -> CoreError {
-    CoreError::Backend(format!("unexpected reply from the PTY supervisor: {r:?}"))
+    CoreError::Backend(format!(
+        "unexpected reply from the PTY supervisor: {}",
+        kind_name(&r)
+    ))
+}
+
+/// The fixed name of a reply's kind, without any of its content.
+fn kind_name(r: &Response) -> &'static str {
+    match r {
+        Response::Done => "done",
+        Response::Session(_) => "session",
+        Response::Sessions(_) => "sessions",
+        Response::Snapshot { .. } => "snapshot",
+        Response::Hello { .. } => "hello",
+        Response::Error { .. } => "error",
+    }
 }
 
 struct Remote {
@@ -326,5 +341,75 @@ impl SessionBackend for PtyClient {
             Response::Sessions(s) => Ok(s),
             r => Err(unexpected(r)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::proto::ErrorKind;
+    use super::*;
+
+    const MARKER: &str = "made-up-terminal-content-7f3a";
+
+    fn info_with_marker() -> SessionInfo {
+        SessionInfo {
+            id: SessionId(format!("id-{MARKER}")),
+            name: format!("name-{MARKER}"),
+            task: None,
+            alive: true,
+            exit_code: None,
+            pid: Some(4242),
+        }
+    }
+
+    fn assert_kind_only(r: Response, kind: &str) {
+        let err = unexpected(r);
+        let text = err.to_string();
+        assert!(
+            text.ends_with(&format!("unexpected reply from the PTY supervisor: {kind}")),
+            "unexpected error text: {text}"
+        );
+        assert!(!text.contains(MARKER), "marker in error: {text}");
+        assert!(
+            !text.contains(&encode(MARKER.as_bytes())),
+            "encoded marker in error: {text}"
+        );
+        assert!(
+            !text.contains(&format!("{:?}", MARKER.as_bytes())),
+            "byte list of marker in error: {text}"
+        );
+        assert!(
+            !text.contains(&format!("{:?}", MARKER)),
+            "quoted marker in error: {text}"
+        );
+    }
+
+    #[test]
+    fn unexpected_names_only_the_kind_of_each_reply() {
+        assert_kind_only(Response::Done, "done");
+        assert_kind_only(Response::Session(info_with_marker()), "session");
+        assert_kind_only(Response::Sessions(vec![info_with_marker()]), "sessions");
+        assert_kind_only(
+            Response::Snapshot {
+                size: TermSize { cols: 40, rows: 10 },
+                data: encode(MARKER.as_bytes()),
+            },
+            "snapshot",
+        );
+        assert_kind_only(
+            Response::Hello {
+                protocol: 99,
+                version: format!("version-{MARKER}"),
+                build: Some(format!("build-{MARKER}")),
+            },
+            "hello",
+        );
+        assert_kind_only(
+            Response::Error {
+                kind: ErrorKind::Backend,
+                message: format!("message-{MARKER}"),
+            },
+            "error",
+        );
     }
 }
