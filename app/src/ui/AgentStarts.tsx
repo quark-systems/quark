@@ -3,13 +3,19 @@
 // model when known. One shared part for a worker's "Why this agent"
 // tab and for Project settings (the coordinator's own starts).
 //
-// Quiet, as the task view: an entry only declared or not known shows
-// nothing, so a Quark used alone gains no section. No entries, or an
-// older Quark that answers 404/501, shows nothing too; any other
-// failure shows one quiet line with Retry. There is no event for a
-// recorded start, so when the watched task changes the list is read
-// again a little later, at most three times with growing waits, and
-// stops as soon as a newer entry is there. No polling while idle.
+// A start with a person (confirmed by a sign-in, or with a proof
+// this version does not know) shows as before, with who started it
+// and who is accountable. A plain start — the person only declared,
+// not known, or missing — shows only when, why, the agent and the
+// model, with no person at all. The one
+// quiet case is a lone first start (cause `spawn`) read to the end of
+// the list: a single plain start adds no section, but two or more, or
+// one with another cause, show. No entries, or an older Quark that
+// answers 404/501, shows nothing too; any other failure shows one
+// quiet line with Retry. There is no event for a recorded start, so
+// when the watched task changes the list is read again a little
+// later, at most three times with growing waits, and stops as soon
+// as a newer entry is there. No polling while idle.
 // A late answer never lands after the sign-in, connection, task or
 // view changed: the sign-in guard, the mount flag and a generation
 // counter hold it back. A failed re-read or "Show more" never throws
@@ -18,7 +24,7 @@
 // analytics.
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError, ConnectionMovedError, NotAvailable, SigninMovedError, currentSignin, signinMovedSince, type AgentGeneration } from "../api";
-import { agentKindWords, generationCauseWords, generationSubject, taskViewShows } from "../attribution";
+import { agentKindWords, generationCauseWords, generationSubject, plainStart } from "../attribution";
 import { ago } from "../util";
 import { Attribution } from "./Attribution";
 import { cx } from "./cx";
@@ -38,11 +44,21 @@ const PAGE_LIMIT = 200;
 type Status = "loading" | "ok" | "error" | "unavailable";
 
 /** The entries a list shows: the coordinator's own for settings, else
- *  all of the task's, and only ones that say something (see the quiet
- *  rule in `taskViewShows`). Order is the daemon's: newest first. */
+ *  all of the task's, plain starts included. Order is the daemon's:
+ *  newest first. The lone-first-start quiet case is decided on the
+ *  visible list, in `quietSingleStart`, not here. */
 export function showableStarts(entries: AgentGeneration[], coordinatorOnly: boolean): AgentGeneration[] {
-  return entries.filter((e) => (!coordinatorOnly || e.kind === "coordinator")
-    && taskViewShows(e.started_by, e.accountable));
+  return entries.filter((e) => !coordinatorOnly || e.kind === "coordinator");
+}
+
+/** The one quiet case: exactly one visible start, read to the end of
+ *  the list (`exhausted`), a plain start, and a first start (cause
+ *  `spawn`). While an older page may still hold more, `exhausted` is
+ *  false and the list shows, so "nothing" is never said past the
+ *  pages read. */
+export function quietSingleStart(visible: AgentGeneration[], exhausted: boolean): boolean {
+  return exhausted && visible.length === 1 && visible[0].cause === "spawn"
+    && plainStart(visible[0].started_by, visible[0].accountable);
 }
 
 /** The newest entry of the wanted kind: the whole page for a task,
@@ -82,7 +98,12 @@ export async function rereadForNewEntry(beforeId: string | null,
   return delays.length;
 }
 
-/** One start. Names truncate with the full text on hover; no id is ever shown. */
+/** One start. Names truncate with the full text on hover; no id is ever shown.
+ *  A plain start (the person only declared, not known, or missing)
+ *  shows only the head line: no Attribution, so no person, "This
+ *  computer", or accountable wording appears. A person with a proof
+ *  this version does not know is not plain: the row names them and
+ *  says it is not known how they were confirmed. */
 export function AgentStartRow({ entry }: { entry: AgentGeneration }) {
   const harness = [entry.harness, entry.model].filter((v): v is string => !!v?.trim());
   return (
@@ -97,7 +118,9 @@ export function AgentStartRow({ entry }: { entry: AgentGeneration }) {
           </Fit>
         )}
       </div>
-      <Attribution startedBy={entry.started_by} accountable={entry.accountable} subject={generationSubject(entry.kind)} />
+      {!plainStart(entry.started_by, entry.accountable) && (
+        <Attribution startedBy={entry.started_by} accountable={entry.accountable} subject={generationSubject(entry.kind)} />
+      )}
     </li>
   );
 }
@@ -126,6 +149,10 @@ export function AgentStarts({ projectId, taskId, coordinatorOnly = false, watchK
   const firstId = useRef<string | null>(null);
   const matchingId = useRef<string | null>(null);
   const prevWatch = useRef<string | undefined>(undefined);
+  // Once a section has been shown for this task or Project, it stays
+  // until the view changes: reaching the end must not make a list the
+  // person can see vanish under their click.
+  const everShown = useRef(false);
   const gen = useRef(0);
   const entriesRef = useRef(entries);
   entriesRef.current = entries;
@@ -172,6 +199,12 @@ export function AgentStarts({ projectId, taskId, coordinatorOnly = false, watchK
       cursor.current = before;
       if (held.length) firstId.current = held[0].id;
       matchingId.current = newestMatchingId(held, coordinatorOnly);
+      // A section is remembered as shown only when the answer that
+      // lands actually shows one: a lone first plain start read to
+      // the end stays quiet, and the former view's entries (still in
+      // state for one render after a change) never count for the new one.
+      const v = showableStarts(held, coordinatorOnly);
+      if (v.length && !quietSingleStart(v, done)) everShown.current = true;
       setEntries(held);
       setExhausted(done);
       setStatus("ok");
@@ -199,6 +232,7 @@ export function AgentStarts({ projectId, taskId, coordinatorOnly = false, watchK
     setShown(STARTS_PAGE);
     setExhausted(false);
     setMoreError(false);
+    everShown.current = false;
     prevWatch.current = watchKey;
     void loadFromStart(STARTS_PAGE);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -252,12 +286,13 @@ export function AgentStarts({ projectId, taskId, coordinatorOnly = false, watchK
     );
   }
   const visible = showableStarts(entries, coordinatorOnly);
-  // No section once entries of the wanted kind were read and none of
-  // them says anything (a Quark used alone, however many quiet starts
-  // it has). Only when no entry of the wanted kind has been read yet
-  // and more pages may hold one does the title with "Show more" stay.
-  const wantedRead = entries.some((e) => !coordinatorOnly || e.kind === "coordinator");
-  if (!visible.length && (exhausted || !entries.length || wantedRead)) return null;
+  // A lone first plain start, read to the end, keeps the page quiet
+  // only if it was never shown: once shown, it stays (see `everShown`).
+  // With no visible start, show nothing once the list is read to the
+  // end or nothing was read at all; while an older page may hold one,
+  // the title with "Show more" stays instead.
+  if (!everShown.current && quietSingleStart(visible, exhausted)) return null;
+  if (!visible.length && (exhausted || !entries.length)) return null;
   const show = visible.slice(0, shown);
   const hasMore = visible.length > show.length || !exhausted;
   return (
