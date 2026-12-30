@@ -67,7 +67,7 @@ page lists every merged pull request.
 - The iPhone and iPad app no longer shows its sign-in screen, with every connection gone, after a notification started it while the device was locked. Signing in there also replaced the other connections.
 - In the left list's drawer, Escape closes the drawer right after a menu in it was closed.
 - Pages start afresh after you sign in again in the app; typed drafts are kept.
-- Every open window starts afresh when the sign-in for its connection changes. A page on Quark Cloud reloads when its sign-in changes or ends in another tab.
+- Every open window starts afresh when the sign-in for its connection changes. A page on Quark Cloud reloads when its sign-in changes or ends in another tab. A page served by a Quark itself does the same when another tab signs in with a different code.
 - Main is no longer called red hours after a failing check has passed on a later commit, and a person's "merge anyway" now covers only the failures named, so a new failure asks again.
 - Reading the stored events now skips types this version does not know and keeps going. So going back to a Quark with this change after a newer one stored an event of a new type no longer breaks the event stream.
 - On Linux, a worker started with its own process list now starts again when the wrapper fails before the agent runs, which can happen when a disk or a container is mounted at that moment. The agent itself is never started twice, and if it still fails the worker starts as before and the reason is shown, instead of the start failing.

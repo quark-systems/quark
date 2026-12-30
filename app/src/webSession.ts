@@ -4,6 +4,14 @@
 // id arriving after the page already loaded data without one starts the page
 // afresh in place instead, through the store's `start()`. Only the session's
 // id is kept, never the cookie or a token.
+//
+// Two sources say what sign-in the cookie belongs to. A page behind Quark
+// Cloud asks `POST /v1/auth/web/session`; a page served by a Quark itself,
+// where devices sign in with a code, has no such route, so after its 404 the
+// page asks `GET /v1/paired-devices` and keeps only the `id` of the entry
+// marked `current`. Once the second source has answered, the first is not
+// asked again on this page. Behind Quark Cloud the second source is never
+// asked, including when the first route fails with a 5xx.
 
 import { beginSignin, currentSignin, isHostedPage } from "./api/client";
 
@@ -23,6 +31,12 @@ let stoppedAtSignin: number | null = null;
 let askedWithoutKnown = false;
 /** Registered by the store: starts the page afresh for a first id that arrives late. */
 let unknownHandler: (() => void) | null = null;
+/** The second source answered once: the first is not asked again on this page. */
+let usePaired = false;
+/** The second source says this Quark signs nobody in with a code (409, 404, or a list with no current entry), seen before any id was known. */
+let pairedDisabled = false;
+/** The sign-in counter when `pairedDisabled` was set. Asking stays off until a new sign-in begins and moves the counter. */
+let pairedDisabledAtSignin: number | null = null;
 
 export function setUnknownWebSessionHandler(fn: (() => void) | null): void {
   unknownHandler = fn;
@@ -72,30 +86,63 @@ export function reloadAndHang(): Promise<never> {
   return new Promise<never>(() => {});
 }
 
+/** Whether this page is behind Quark Cloud: it is served at a `/dp/<id>/` base. Such a page's sign-in comes only from the session route, so a 404 there never switches to the paired-devices source (an older Quark Cloud may answer 404). */
+function isCloudPage(): boolean {
+  return typeof location !== "undefined" && /^\/dp\/[A-Za-z0-9_-]+\//.test(location.pathname ?? "");
+}
+
 /** How long a sign-in check may take before it counts as could-not-be-checked. */
 export const WEB_SESSION_CHECK_MS = 3_000;
 
+function markAskedWithoutKnown(): void {
+  if (known === undefined) askedWithoutKnown = true;
+}
+
+/** Whether a check ended without an id and data went on loading anyway; consumes the mark. */
+function takeAskedWithoutKnown(): boolean {
+  const was = askedWithoutKnown;
+  askedWithoutKnown = false;
+  return was;
+}
+
+function disablePaired(askedAt: number): void {
+  if (known === undefined) {
+    pairedDisabled = true;
+    pairedDisabledAtSignin = askedAt;
+  }
+}
+
+/** The error code a refusal carried, or null when it carried none that could be read. */
+async function refusalCode(r: Response): Promise<string | null> {
+  const v = (await r.clone().json().catch(() => null)) as { error?: { code?: unknown } } | null;
+  return typeof v?.error?.code === "string" ? v.error.code : null;
+}
+
 /**
- * Asks the page's own Quark Cloud what sign-in its cookie belongs to now.
- * Returns true only when the page is reloading for a different one. A failed,
- * unreachable or too slow check changes nothing, and the first answer just
- * records the sign-in this page loaded under. Calls made for load, connect,
- * a reconnect or a token trade share one running ask. A call marked as a
- * reason to look (`event: true`, from focus, visibility or online) that meets
- * a running ask does not take that ask's answer, which began before the
- * reason: once the running ask ends, exactly one more ask runs for every
- * reason that came meanwhile, and the caller waits for that later answer. A
- * reason that comes while the follow-up ask runs gets one more after it. A
- * first ask that reloads the page, stops asking (a 404 or a 401 with no id
- * known) or starts the page afresh leaves no follow-up, and a reason from
- * before a new sign-in began does not act on the new one. A 401 once an id
- * is known counts as the sign-in ending: the page reloads. A first id
- * arriving after data was loaded without one starts the page afresh, and a
- * 401 after such data does the same. A 401 with no id known and no data
- * loaded without one stops asking until a new sign-in begins; a 404 before
- * any id is known stops asking for the rest of the page's life while no id
- * is known. Once an id is known, by a check or by a token trade, the check
- * always asks again.
+ * Asks what sign-in this page's cookie belongs to now. Returns true only
+ * when the page is reloading for a different one. A failed, unreachable or
+ * too slow check changes nothing, and the first answer just records the
+ * sign-in this page loaded under. Calls made for load, connect, a reconnect
+ * or a token trade share one running ask. A call marked as a reason to look
+ * (`event: true`, from focus, visibility or online) that meets a running
+ * ask does not take that ask's answer, which began before the reason: once
+ * the running ask ends, exactly one more ask runs for every reason that
+ * came meanwhile, and the caller waits for that later answer. A reason that
+ * comes while the follow-up ask runs gets one more after it. A first ask
+ * that reloads the page, stops asking (a 404 behind Quark Cloud, a 401
+ * with no id known, or a paired-devices answer that stops asking) or
+ * starts the page afresh leaves no follow-up, and a reason from before a
+ * new sign-in began does not act on the new one. A 401 once an id is known
+ * counts as the sign-in ending: the page reloads. A first id arriving
+ * after data was loaded without one starts the page afresh, and a 401
+ * after such data does the same. A 401 with no id known and no data loaded
+ * without one stops asking until a new sign-in begins. A 404 before any
+ * id is known switches to the paired-devices source, except behind Quark
+ * Cloud, where it stops asking; a 409, 404 or list with no current entry
+ * on the paired source stops asking while no id is known. Once an id is
+ * known, by a check or by a token trade, the check always asks again. The
+ * sign-in counter is taken when the ask begins, so a new sign-in begun
+ * while the ask is under way is not stopped by its answer.
  */
 export function checkWebSession(opts: { event?: boolean } = {}): Promise<boolean> {
   if (!isHostedPage()) return Promise.resolve(false);
@@ -103,11 +150,18 @@ export function checkWebSession(opts: { event?: boolean } = {}): Promise<boolean
     // An id learned another way ends both pauses: a later change is noticed.
     noEndpoint = false;
     stoppedAtSignin = null;
+    pairedDisabled = false;
+    pairedDisabledAtSignin = null;
   } else {
-    if (noEndpoint) return Promise.resolve(false);
+    if (!usePaired && noEndpoint) return Promise.resolve(false);
     if (stoppedAtSignin !== null) {
       if (currentSignin() === stoppedAtSignin) return Promise.resolve(false);
       stoppedAtSignin = null;
+    }
+    if (pairedDisabled) {
+      if (currentSignin() === pairedDisabledAtSignin) return Promise.resolve(false);
+      pairedDisabled = false;
+      pairedDisabledAtSignin = null;
     }
   }
   if (checking) {
@@ -134,56 +188,138 @@ function launchWebSessionAsk(): Promise<boolean> {
   let suppressFollowup = false;
   let tracked!: Promise<boolean>;
   let ask!: Promise<boolean>;
-  ask = (async (): Promise<boolean> => {
+
+  const fetchTimed = (url: string, init: RequestInit): Promise<Response> => {
+    let inner: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      fetch(url, { ...init, signal: ctl.signal }),
+      new Promise<Response>((_, reject) => { inner = setTimeout(() => reject(new Error("sign-in check took too long")), WEB_SESSION_CHECK_MS); }),
+    ]).finally(() => { if (inner) clearTimeout(inner); });
+  };
+  const askPaired = async (): Promise<boolean> => {
+    let r: Response;
     try {
-      let inner: ReturnType<typeof setTimeout> | undefined;
-      const r = await Promise.race([
-        fetch("/v1/auth/web/session", { method: "POST", credentials: "same-origin", signal: ctl.signal }),
-        new Promise<Response>((_, reject) => { inner = setTimeout(() => reject(new Error("sign-in check took too long")), WEB_SESSION_CHECK_MS); }),
-      ]);
-      if (inner) clearTimeout(inner);
-      if (r.status === 404) {
-        if (known === undefined) { noEndpoint = true; suppressFollowup = true; }
-        return false;
-      }
-      if (r.status === 401) {
-        if (known !== undefined) { await reloadAndHang(); return true; }
-        if (askedWithoutKnown) {
-          askedWithoutKnown = false;
-          suppressFollowup = true;
-          // The fresh start's own check must be able to ask again.
-          if (checking === tracked) checking = null;
-          startFreshForUnknownWebSession();
-          return false;
-        }
-        stoppedAtSignin = askedAt;
-        suppressFollowup = true;
-        return false;
-      }
-      if (!r.ok) {
-        if (known === undefined) askedWithoutKnown = true;
-        return false;
-      }
-      const v = (await r.json().catch(() => null)) as { session?: string | null } | null;
-      if (known === undefined && !v?.session) askedWithoutKnown = true;
-      const seen = noteWebSession(v?.session ?? null);
-      if (seen === "changed") {
-        await reloadAndHang();
-        return true;
-      }
-      if (seen === "unknown") {
-        // The fresh start's own check must be able to ask again, and this
-        // ask settles rather than waiting on the new start.
+      r = await fetchTimed("/v1/paired-devices", { method: "GET", credentials: "same-origin", cache: "no-store" });
+    } catch {
+      markAskedWithoutKnown();
+      return false;
+    }
+    if (r.status === 404) {
+      disablePaired(askedAt); suppressFollowup = true;
+      return false;
+    }
+    if (r.status === 409) {
+      const code = await refusalCode(r);
+      if (code !== null && code !== "pairing_off") { markAskedWithoutKnown(); return false; }
+      disablePaired(askedAt); suppressFollowup = true;
+      return false;
+    }
+    if (r.status === 401) {
+      const code = await refusalCode(r);
+      if (code !== "pairing_required" && code !== "device_signed_out") { markAskedWithoutKnown(); return false; }
+      if (known !== undefined) { await reloadAndHang(); return true; }
+      if (takeAskedWithoutKnown()) {
+        // The fresh start's own check must be able to ask again.
         suppressFollowup = true;
         if (checking === tracked) checking = null;
         startFreshForUnknownWebSession();
         return false;
       }
-      return false;
-    } catch {
-      if (known === undefined) askedWithoutKnown = true;
+      stoppedAtSignin = askedAt;
+      suppressFollowup = true;
       return false;
     }
+    if (!r.ok) {
+      markAskedWithoutKnown();
+      return false;
+    }
+    let v: unknown;
+    try {
+      v = await r.json();
+    } catch {
+      markAskedWithoutKnown();
+      return false;
+    }
+    if (!Array.isArray(v)) { markAskedWithoutKnown(); return false; }
+    const current = v.find((d) => (d as { current?: unknown } | null)?.current === true && typeof (d as { id?: unknown } | null)?.id === "string");
+    if (!current) {
+      // This Quark signs nobody in with a code for this browser to be one.
+      disablePaired(askedAt); suppressFollowup = true;
+      return false;
+    }
+    const seen = noteWebSession((current as { id: string }).id);
+    if (seen === "changed") {
+      await reloadAndHang();
+      return true;
+    }
+    if (seen === "unknown") {
+      // The fresh start's own check must be able to ask again, and this
+      // ask settles rather than waiting on the new start.
+      suppressFollowup = true;
+      if (checking === tracked) checking = null;
+      startFreshForUnknownWebSession();
+      return false;
+    }
+    return false;
+  };
+  ask = (async (): Promise<boolean> => {
+    if (usePaired) return askPaired();
+    let r: Response;
+    try {
+      r = await fetchTimed("/v1/auth/web/session", { method: "POST", credentials: "same-origin" });
+    } catch {
+      markAskedWithoutKnown();
+      return false;
+    }
+    if (r.status === 404) {
+      if (known === undefined) {
+        if (isCloudPage()) { noEndpoint = true; suppressFollowup = true; return false; }
+        // This Quark has no session endpoint: the paired-devices list is
+        // the source for the rest of this page.
+        usePaired = true;
+        return askPaired();
+      }
+      return false;
+    }
+    if (r.status === 401) {
+      if (known !== undefined) { await reloadAndHang(); return true; }
+      if (takeAskedWithoutKnown()) {
+        // The fresh start's own check must be able to ask again.
+        suppressFollowup = true;
+        if (checking === tracked) checking = null;
+        startFreshForUnknownWebSession();
+        return false;
+      }
+      stoppedAtSignin = askedAt;
+      suppressFollowup = true;
+      return false;
+    }
+    if (!r.ok) {
+      markAskedWithoutKnown();
+      return false;
+    }
+    let v: { session?: string | null } | null;
+    try {
+      v = (await r.json()) as { session?: string | null } | null;
+    } catch {
+      markAskedWithoutKnown();
+      return false;
+    }
+    if (known === undefined && !v?.session) markAskedWithoutKnown();
+    const seen = noteWebSession(v?.session ?? null);
+    if (seen === "changed") {
+      await reloadAndHang();
+      return true;
+    }
+    if (seen === "unknown") {
+      // The fresh start's own check must be able to ask again, and this
+      // ask settles rather than waiting on the new start.
+      suppressFollowup = true;
+      if (checking === tracked) checking = null;
+      startFreshForUnknownWebSession();
+      return false;
+    }
+    return false;
   })();
   tracked = ask.finally(() => { clearTimeout(timer); if (checking === tracked) checking = null; });
   checking = tracked;
@@ -240,4 +376,7 @@ export function resetWebSessionForTests(): void {
   stoppedAtSignin = null;
   askedWithoutKnown = false;
   unknownHandler = null;
+  usePaired = false;
+  pairedDisabled = false;
+  pairedDisabledAtSignin = null;
 }
