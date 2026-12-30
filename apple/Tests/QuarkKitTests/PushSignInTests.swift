@@ -5,6 +5,32 @@ final class PushSignInTests: XCTestCase {
     let a = PushSignIn.cloud(control: "https://cloud.example")
     let b = PushSignIn.direct(control: "https://quark.example:7380")
 
+    func testRemoteNotificationsSwitchOffOnlyWhenReadAndEmpty() {
+        // Read and no connection left: switch off.
+        XCTAssertEqual(PushCleanup.remoteAction(isStarted: true, isLoaded: true, hasHomes: false, hasAsked: true), .switchOff)
+        // Read and connections left, already asked: nothing.
+        XCTAssertEqual(PushCleanup.remoteAction(isStarted: true, isLoaded: true, hasHomes: true, hasAsked: true), .nothing)
+        // Read and connections left, not yet asked: ask.
+        XCTAssertEqual(PushCleanup.remoteAction(isStarted: true, isLoaded: true, hasHomes: true, hasAsked: false), .ask)
+        // Not read yet (locked phone): ask, never switch off.
+        XCTAssertEqual(PushCleanup.remoteAction(isStarted: true, isLoaded: false, hasHomes: false, hasAsked: false), .ask)
+        XCTAssertEqual(PushCleanup.remoteAction(isStarted: true, isLoaded: false, hasHomes: false, hasAsked: true), .nothing)
+    }
+
+    func testNothingBeforeStartWhateverWasRead() {
+        // The app may be made before there is a UIApplication: nothing is
+        // asked or switched off, and nothing is marked asked.
+        for isLoaded in [false, true] {
+            for hasHomes in [false, true] {
+                for hasAsked in [false, true] {
+                    XCTAssertEqual(PushCleanup.remoteAction(isStarted: false, isLoaded: isLoaded, hasHomes: hasHomes, hasAsked: hasAsked), .nothing)
+                }
+            }
+        }
+        // Once started, read homes with connections and not asked: ask.
+        XCTAssertEqual(PushCleanup.remoteAction(isStarted: true, isLoaded: true, hasHomes: true, hasAsked: false), .ask)
+    }
+
     func testOnlyTheseAnswersAreFinal() {
         // A final answer replaced what the server held; the rest is still
         // out of reach, including 500, 501 and 503.

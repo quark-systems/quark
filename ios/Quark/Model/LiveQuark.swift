@@ -59,6 +59,9 @@ final class LiveQuark {
     @ObservationIgnored private var nap: Task<Void, Never>?
     @ObservationIgnored private var reload: Task<Void, Never>?
     @ObservationIgnored private var lastTouch = Date()
+    /// Ended for good: the connection was forgotten or replaced. `stop()`
+    /// only pauses for the background; after `end()` nothing writes.
+    @ObservationIgnored private(set) var ended = false
 
     init(home: Home, cloud: QuarkCloud, files: Files) {
         self.home = home
@@ -187,6 +190,7 @@ final class LiveQuark {
 
     /// Leaves what the widgets show for them.
     func share() {
+        guard !ended else { return }
         // Never read: the widgets must not say that nothing waits.
         guard cache.readAt != nil || !cache.states.isEmpty else {
             Glance.forget()
@@ -198,11 +202,12 @@ final class LiveQuark {
             return Glance.Row(id: p.id, name: p.name, tone: tone, line: known ?? (tone == .idle || tone == .unknown ? nil : tone.label),
                               lastActive: lastActive(p.id), attention: waiting.count { $0.projectId == p.id })
         }
-        if Glance(readAt: cache.readAt ?? Date(), items: waiting, projects: rows).save() { WidgetCenter.shared.reloadAllTimelines() }
+        if Glance(readAt: cache.readAt ?? Date(), items: waiting, projects: rows, signIn: home.signIn).save() { WidgetCenter.shared.reloadAllTimelines() }
     }
 
     private func delivered(_ out: Outgoing) {
         arrived.insert(out.id)
+        guard !ended else { return }
         if case let .decision(id) = out.target {
             answered.insert(id)
             share()
@@ -257,6 +262,13 @@ final class LiveQuark {
         if phase == .live { phase = .connecting }
     }
 
+    /// Ends it for good: forgotten or replaced. Unlike `stop()`, a read
+    /// already in flight writes nothing afterwards.
+    func end() {
+        ended = true
+        stop()
+    }
+
     func networkChanged() {
         outbox.resume()
         nap?.cancel()
@@ -305,6 +317,7 @@ final class LiveQuark {
                     outbox.isRetrySafe = health.has("idempotency_key")
                     if let why = health.tooOldOrNew { phase = .offline(why); continue }
                     await readAll()
+                    guard !ended else { return }
                     if phase != .signedOut { phase = .live }
                     share()
                     outbox.resume()
@@ -398,7 +411,7 @@ final class LiveQuark {
             next.readAt = Date()
             answered.formIntersection(s.attention.map(\.targetId))
         }
-        if Task.isCancelled { return }
+        if Task.isCancelled || ended { return }
         cache = next
         files.write(cache, Files.name("cache", home))
         share()
@@ -410,6 +423,7 @@ final class LiveQuark {
         do {
             if home.runtime?.address == nil || home.runtime?.status != "active" {
                 let runtime = try await cloud.runtime(home.control, org: org.id, of: user.id)
+                guard !ended else { return }
                 if runtime != home.runtime {
                     home.runtime = runtime
                     onHomeChanged?(home)
@@ -418,6 +432,7 @@ final class LiveQuark {
             }
             guard let runtime = home.runtime else { return }
             cache.states = try await cloud.projects(home.control, org: org.id, runtime: runtime.id)
+            guard !ended else { return }
             share()
         } catch CloudError.signedOut, CloudError.notSignedIn {
             phase = .signedOut

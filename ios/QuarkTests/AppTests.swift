@@ -147,6 +147,92 @@ final class LockedStartTests: XCTestCase {
         XCTAssertNil(unknown)
     }
 
+    /// A widget link naming a sign-in opens that connection, even when the
+    /// open one also knows the Project; an unknown sign-in opens nothing.
+    func testFollowCarriesTheSignIn() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let homes = #"{"homes":[{"control":"https://one.example"},{"control":"https://two.example"}],"current":"daemon:https://one.example"}"#
+        try Data(homes.utf8).write(to: dir.appending(path: "homes.json"))
+        let cache = #"{"projects":[{"id":"prj_1","name":"Orchard","status":"ready"}],"states":[],"decisions":[],"activity":[]}"#
+        for control in ["https://one.example", "https://two.example"] {
+            try Data(cache.utf8).write(to: dir.appending(path: Files.name("cache", Home(control: control))))
+        }
+        let model = AppModel(files: Files(dir: dir))
+        XCTAssertEqual(model.live?.home.id, "daemon:https://one.example")
+        let item = try JSONDecoder.quark.decode(AttentionItem.self, from: Data(#"{"key":"decision:dec_1","kind":"decision","target_id":"dec_1","title":"Ship it","project_id":"prj_1","project_name":"Orchard","since":""}"#.utf8))
+        await model.follow(Glance.link(item, signIn: .direct(control: "https://two.example")))
+        XCTAssertEqual(model.live?.home.id, "daemon:https://two.example")
+        // An empty or unknown sign-in opens nothing.
+        await model.follow(URL(string: "quark://open/inbox/dec_1?project=prj_1&title=Ship%20it&signIn=")!)
+        XCTAssertEqual(model.live?.home.id, "daemon:https://two.example")
+        await model.follow(Glance.link(item, signIn: .cloud(control: "https://cloud.example")))
+        XCTAssertEqual(model.live?.home.id, "daemon:https://two.example")
+    }
+
+    /// After `end()`, a connection no longer writes what the widgets show.
+    /// The seeded Glance goes through the Keychain, as the widgets read it.
+    func testShareAfterEndLeavesTheSavedGlance() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data(#"{"homes":[{"control":"https://one.example"}],"current":"daemon:https://one.example"}"#.utf8)
+            .write(to: dir.appending(path: "homes.json"))
+        let model = AppModel(files: Files(dir: dir))
+        let live = try XCTUnwrap(model.live)
+        let seededItem = try JSONDecoder.quark.decode(AttentionItem.self, from: Data(#"{"key":"decision:dec_9","kind":"decision","target_id":"dec_9","title":"Kept?","project_id":"prj_1","project_name":"Orchard","since":""}"#.utf8))
+        let seeded = Glance(readAt: Date(timeIntervalSince1970: 1_700_000_000), items: [seededItem], projects: [])
+        XCTAssertTrue(seeded.save())
+        live.end()
+        XCTAssertTrue(live.ended)
+        live.share()
+        XCTAssertEqual(Glance.saved()?.items.map(\.targetId), ["dec_9"])
+        Glance.forget()
+    }
+
+    /// `load()` runs while the model is made, before `start()`: it must not
+    /// ask Apple, and `start()` asks then. The two `UIApplication` calls
+    /// are counted through the stand-ins on `Notifications`.
+    func testLoadBeforeStartDoesNotAskApple() throws {
+        var asks = 0, switchesOff = 0
+        Notifications.askOverride = { asks += 1 }
+        Notifications.switchOffOverride = { switchesOff += 1 }
+        defer { Notifications.askOverride = nil; Notifications.switchOffOverride = nil }
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data(#"{"homes":[{"control":"https://one.example"}],"current":"daemon:https://one.example"}"#.utf8)
+            .write(to: dir.appending(path: "homes.json"))
+        let model = AppModel(files: Files(dir: dir))
+        XCTAssertTrue(model.isLoaded)
+        XCTAssertEqual(asks, 0)
+        XCTAssertEqual(switchesOff, 0)
+        model.notifications.start()
+        XCTAssertEqual(asks, 1)
+        XCTAssertEqual(switchesOff, 0)
+    }
+
+    /// A replaced connection's late `onHomeChanged` writes nothing: the new
+    /// connection under the same id keeps `homes` and homes.json as they are.
+    func testAReplacedConnectionsHomeChangeWritesNothing() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data(#"{"homes":[{"control":"https://one.example"}],"current":"daemon:https://one.example"}"#.utf8)
+            .write(to: dir.appending(path: "homes.json"))
+        let model = AppModel(files: Files(dir: dir))
+        let old = try XCTUnwrap(model.live)
+        model.open(model.homes[0])
+        XCTAssertNotIdentical(old, model.live)
+        var changed = model.homes[0]
+        changed.label = "Changed"
+        old.onHomeChanged?(changed)
+        XCTAssertNil(model.homes[0].label)
+        let onDisk = try String(contentsOf: dir.appending(path: "homes.json"), encoding: .utf8)
+        XCTAssertFalse(onDisk.contains("Changed"))
+    }
+
     /// After `forget`, before any network, `homes.json` on disk no longer has
     /// the removed connection, even with a device id on it and an address out
     /// of reach.
