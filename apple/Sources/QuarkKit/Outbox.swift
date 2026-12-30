@@ -28,6 +28,9 @@ public final class Outbox {
     @ObservationIgnored private let pause: Double
     @ObservationIgnored private var run: Task<Void, Never>?
     @ObservationIgnored private var nap: Task<Void, Never>?
+    /// Ended for good. After it, nothing is sent and nothing is written, except
+    /// settling the delivery that was already under way when it ended.
+    @ObservationIgnored private(set) var ended = false
 
     public init(file: URL, pause: Double = 3, deliver: @escaping @Sendable (Outgoing) async throws -> Void) {
         self.file = file
@@ -36,14 +39,19 @@ public final class Outbox {
         if let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode([Item].self, from: data) { items = saved }
     }
 
-    public func send(_ out: Outgoing) {
+    /// Whether it took the message. After `end()` it takes nothing and
+    /// writes nothing.
+    public func send(_ out: Outgoing) -> Bool {
+        guard !ended else { return false }
         items.append(Item(out: out))
         save()
         resume()
+        return true
     }
 
     /// Tries again one that failed.
     public func retry(_ id: String) {
+        guard !ended else { return }
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         items[i].failure = nil
         save()
@@ -51,16 +59,18 @@ public final class Outbox {
     }
 
     public func discard(_ id: String) {
+        guard !ended else { return }
         items.removeAll { $0.id == id }
         save()
     }
 
     /// Goes on now: the app opened or the network came back.
     public func resume() {
+        guard !ended else { return }
         nap?.cancel()
         guard run == nil else { return }
         run = Task { [weak self] in
-            while let self, !Task.isCancelled, let next = self.items.first(where: { $0.failure == nil }) {
+            while let self, !self.ended, !Task.isCancelled, let next = self.items.first(where: { $0.failure == nil }) {
                 await self.attempt(next.out)
             }
             self?.isWaking = false
@@ -73,15 +83,54 @@ public final class Outbox {
         nap?.cancel()
     }
 
+    /// Ends it for good, waiting at most `limit` seconds for a delivery
+    /// already under way to settle its own item, then starts nothing again.
+    /// Only the same person again waits: a hanging request must not hold a
+    /// sign-in. The item keeps its id, so quarkd takes it as one.
+    public func end(limit: TimeInterval = 10) async {
+        guard !ended else { return }
+        ended = true
+        nap?.cancel()
+        let started = Date()
+        while run != nil, !Task.isCancelled, Date().timeIntervalSince(started) < limit {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    /// Ends it for good without waiting: a delivery already under way
+    /// settles only its own id in the file, when the file still has it.
+    public func endNow() {
+        ended = true
+        nap?.cancel()
+    }
+
     private func attempt(_ out: Outgoing) async {
         do {
             try await deliver(out)
             isWaking = false
             items.removeAll { $0.id == out.id }
-            save()
+            if ended {
+                // Settling after `end()`: read the file as it is now, take
+                // out only this id, and write it back. Without a file, or
+                // without this id in it, write nothing, and never make a
+                // file: the next connection may already have read it.
+                if let data = try? Data(contentsOf: file), var saved = try? JSONDecoder().decode([Item].self, from: data),
+                   saved.contains(where: { $0.id == out.id }) {
+                    saved.removeAll { $0.id == out.id }
+                    if saved.isEmpty {
+                        try? FileManager.default.removeItem(at: file)
+                    } else if let data = try? JSONEncoder().encode(saved) {
+                        try? data.write(to: file, options: .private)
+                    }
+                }
+            } else {
+                save()
+            }
             onDelivered?(out)
         } catch {
-            if Task.isCancelled { return }
+            // After `end()`, leave the file as it was: the item is still
+            // there, waiting, for the next connection to the same person.
+            if ended || Task.isCancelled { return }
             isWaking = if case QuarkError.waking = error { true } else { false }
             switch verdict(error, out) {
             case .again:

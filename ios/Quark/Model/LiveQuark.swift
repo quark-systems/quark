@@ -63,12 +63,17 @@ final class LiveQuark {
     /// only pauses for the background; after `end()` nothing writes.
     @ObservationIgnored private(set) var ended = false
 
-    init(home: Home, cloud: QuarkCloud, files: Files) {
+    /// Whether a sign-in at this address is in progress: nothing reads or
+    /// sends until it is known who it is.
+    var isHeld = false
+
+    init(home: Home, cloud: QuarkCloud, files: Files, held: Bool = false) {
         self.home = home
         self.cloud = cloud
         self.files = files
+        isHeld = held
         cache = files.read(Cache.self, Files.name("cache", home)) ?? Cache()
-        let route = Route(home: home, cloud: cloud, signIns: DeviceSignIns(store: ConnectionStore(dir: files.dir)))
+        let route = Route(home: home, cloud: cloud, signIns: DeviceSignIns(store: ConnectionStore(dir: files.dir)), held: held)
         outbox = Outbox(file: files.dir.appending(path: Files.name("outbox", home))) { out in
             guard let client = await route.client else { throw URLError(.cannotFindHost) }
             try await client.deliver(out)
@@ -80,22 +85,40 @@ final class LiveQuark {
     /// How to reach this Quark; shared with the outbox, which outlives a change of it.
     actor Route {
         private var home: Home
+        private var held = false
         let cloud: QuarkCloud
         let signIns: DeviceSignIns
 
-        init(home: Home, cloud: QuarkCloud, signIns: DeviceSignIns) {
+        init(home: Home, cloud: QuarkCloud, signIns: DeviceSignIns, held: Bool = false) {
             self.home = home
+            self.held = held
             self.cloud = cloud
             self.signIns = signIns
         }
 
         func set(_ home: Home) { self.home = home }
 
+        /// Sends nothing while held: a sign-in at this address is in progress
+        /// and who it is is not known yet.
+        func setHeld(_ held: Bool) { self.held = held }
+
+        func isHeld() -> Bool { held }
+
         var client: QuarkClient? {
+            guard !held else { return nil }
             if home.isDirect { return home.directClient(signIns) }
             guard let runtime = home.runtime, let address = runtime.address, let base = URL(string: address), base.scheme != nil else { return nil }
             let control = home.control, cloud = self.cloud, id = runtime.id
-            return QuarkClient(base: base, bearer: { try await cloud.clusterToken(control, cluster: id).token })
+            let route = self
+            return QuarkClient(base: base, bearer: {
+                // A client made before the hold asks for its token later:
+                // while held it must not get the new sign-in's token.
+                if await route.isHeld() { throw URLError(.cannotConnectToHost) }
+                let token = try await cloud.clusterToken(control, cluster: id).token
+                // The hold may have come while the token was being minted.
+                if await route.isHeld() { throw URLError(.cannotConnectToHost) }
+                return token
+            })
         }
     }
 
@@ -164,7 +187,7 @@ final class LiveQuark {
         guard !text.isEmpty else { return nil }
         if case let .decision(id) = target, let old = answer(to: id) { outbox.discard(old.id) }
         let out = Outgoing(target, text: text, by: home.user?.name)
-        outbox.send(out)
+        guard outbox.send(out) else { return nil }
         lastTouch = Date()
         return out.id
     }
@@ -263,10 +286,43 @@ final class LiveQuark {
     }
 
     /// Ends it for good: forgotten or replaced. Unlike `stop()`, a read
-    /// already in flight writes nothing afterwards.
-    func end() {
+    /// already in flight writes nothing afterwards. Waits for a delivery
+    /// already under way to settle its own item, so the next connection
+    /// reads the file as it is.
+    func end() async {
         ended = true
+        await outbox.end()
         stop()
+    }
+
+    /// Ends it for good without waiting, used by `open`, by `forget`, and
+    /// by another person's sign-in: only the same person waits.
+    func endNow() {
+        ended = true
+        outbox.endNow()
+        stop()
+    }
+
+    /// Sends nothing until `release()`: somebody is signing in at this
+    /// address, and who it is is not known yet.
+    func hold() async {
+        isHeld = true
+        await route.setHeld(true)
+    }
+    func release() async {
+        isHeld = false
+        await route.setHeld(false)
+        nap?.cancel()
+        outbox.resume()
+    }
+
+    /// Signed out for good: stops, takes the hold away after `stop()` and
+    /// without resuming, so nothing sends again.
+    func markSignedOut() async {
+        stop()
+        isHeld = false
+        await route.setHeld(false)
+        phase = .signedOut
     }
 
     func networkChanged() {
@@ -295,10 +351,12 @@ final class LiveQuark {
     private func follow() async {
         var refused = 0
         while !Task.isCancelled {
+            if isHeld { phase = .connecting; await pause(30); continue }
             await readCloud()
             if phase == .signedOut { return }
             guard let client = await route.client else {
-                if case .offline = phase {} else { phase = .empty }
+                if isHeld { phase = .connecting }
+                else if case .offline = phase {} else { phase = .empty }
                 await pause(30)
                 continue
             }
@@ -335,10 +393,13 @@ final class LiveQuark {
                 return
             }
             if end == .signedOut {
+                // Held: go on with the loop instead of asking for a token.
+                if isHeld { continue }
                 // Its own token was refused; Quark Cloud has the last word on the sign-in.
                 do {
                     guard let id = home.runtime?.id else { continue }
                     _ = try await cloud.clusterToken(home.control, cluster: id, fresh: true)
+                    if isHeld { continue }
                     refused += 1
                     if refused > 1 { phase = .offline("Quark refused the sign-in") }
                     await pause(refused > 1 ? 30 : 1)
@@ -401,7 +462,9 @@ final class LiveQuark {
         var next = cache
         // Each on its own: an older quarkd may lack one, and the rest still count.
         if let p = try? await projects { next.projects = p }
-        if let d = try? await decisions {
+        let openDecisions = try? await decisions
+        guard !ended else { return }
+        if let d = openDecisions {
             next.decisions = d
             onRead?(Set(d.map(\.id)), Set(next.projects.map(\.id)))
         }
@@ -419,11 +482,13 @@ final class LiveQuark {
 
     /// The Projects' states, which Quark Cloud knows while this Quark sleeps.
     private func readCloud() async {
-        guard let org = home.org, let user = home.user else { return }
+        guard let org = home.org, let user = home.user, !ended else { return }
+        if await route.isHeld() { return }
         do {
             if home.runtime?.address == nil || home.runtime?.status != "active" {
                 let runtime = try await cloud.runtime(home.control, org: org.id, of: user.id)
-                guard !ended else { return }
+                let held = await route.isHeld()
+                guard !ended, !held else { return }
                 if runtime != home.runtime {
                     home.runtime = runtime
                     onHomeChanged?(home)
@@ -431,8 +496,10 @@ final class LiveQuark {
                 }
             }
             guard let runtime = home.runtime else { return }
-            cache.states = try await cloud.projects(home.control, org: org.id, runtime: runtime.id)
-            guard !ended else { return }
+            let states = try await cloud.projects(home.control, org: org.id, runtime: runtime.id)
+            let held = await route.isHeld()
+            guard !ended, !held else { return }
+            cache.states = states
             share()
         } catch CloudError.signedOut, CloudError.notSignedIn {
             phase = .signedOut

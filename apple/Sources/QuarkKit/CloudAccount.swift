@@ -169,6 +169,13 @@ extension QuarkCloud {
 
     /// Signs this device out. The sign-in is gone here even when Quark Cloud can't be told.
     public func signOut(_ control: String) async {
+        let refresh = signOutLocal(control)
+        await signOutServer(control, refresh: refresh)
+    }
+
+    /// The local part of signing out: the sign-in is gone on this device at
+    /// once. Returns the refresh token, for `signOutServer`.
+    public func signOutLocal(_ control: String) -> String? {
         forget(control)
         let account = ConnectionStore.cloudAccount(control)
         let store = self.store, secrets = self.secrets
@@ -178,9 +185,14 @@ extension QuarkCloud {
             try secrets.delete(account)
         }
         markSignedIn(control, false)
-        if let refresh, let body = try? JSONSerialization.data(withJSONObject: ["refresh_token": refresh]) {
-            _ = try? await request("POST", control, "/v1/auth/logout", body: body, bearer: nil)
-        }
+        return refresh
+    }
+
+    /// Tells Quark Cloud the sign-in ended. The caller decides whether to
+    /// wait for it.
+    public func signOutServer(_ control: String, refresh: String?) async {
+        guard let refresh, let body = try? JSONSerialization.data(withJSONObject: ["refresh_token": refresh]) else { return }
+        _ = try? await request("POST", control, "/v1/auth/logout", body: body, bearer: nil)
     }
 
     public func account(_ control: String) async throws -> CloudAccount {

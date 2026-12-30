@@ -126,23 +126,27 @@ private struct StatusLine: View {
 
     var body: some View {
         Group {
-            switch live.phase {
-            case .live, .empty: EmptyView()
-            case .connecting:
-                if live.readAt == nil { EmptyView() } else { row("Updating…", busy: true) }
-            case .waking: row("Quark is waking. This can take a minute.", busy: true)
-            case .asleep:
-                if live.outbox.isWaking {
-                    row("Waking Quark for what you sent…", busy: true)
-                } else {
-                    row(live.wakeError.map { "Quark did not wake: \($0)" } ?? "Quark is asleep\(age)", icon: "moon.zzz") {
-                        Button("Wake") { Task { await live.wake() } }
+            if live.isHeld {
+                row("Signing in…", busy: true)
+            } else {
+                switch live.phase {
+                case .live, .empty: EmptyView()
+                case .connecting:
+                    if live.readAt == nil { EmptyView() } else { row("Updating…", busy: true) }
+                case .waking: row("Quark is waking. This can take a minute.", busy: true)
+                case .asleep:
+                    if live.outbox.isWaking {
+                        row("Waking Quark for what you sent…", busy: true)
+                    } else {
+                        row(live.wakeError.map { "Quark did not wake: \($0)" } ?? "Quark is asleep\(age)", icon: "moon.zzz") {
+                            Button("Wake") { Task { await live.wake() } }
+                        }
                     }
+                case let .offline(why):
+                    row("\(why)\(age)" + (live.home.isOnTailnet ? " · Check that Tailscale is on" : ""), icon: "wifi.exclamationmark")
+                case .signedOut:
+                    row(live.home.isDirect ? "This \(UIDevice.current.model) is not signed in to this Quark." : "You are signed out.", icon: "person.crop.circle.badge.xmark") { Button("Sign in") { isSigningIn = true } }
                 }
-            case let .offline(why):
-                row("\(why)\(age)" + (live.home.isOnTailnet ? " · Check that Tailscale is on" : ""), icon: "wifi.exclamationmark")
-            case .signedOut:
-                row(live.home.isDirect ? "This \(UIDevice.current.model) is not signed in to this Quark." : "You are signed out.", icon: "person.crop.circle.badge.xmark") { Button("Sign in") { isSigningIn = true } }
             }
         }
         .sheet(isPresented: $isSigningIn) { NavigationStack { SignInView(again: live.home) } }

@@ -12,6 +12,7 @@ struct PullRequestView: View {
     @State private var problem: String?
     /// The request to fix it, once sent from here.
     @State private var asked: String?
+    @State private var notSent = false
     /// The latest message written here. It leaves the request to fix it alone.
     @State private var said: String?
     @State private var isClosing = false
@@ -35,7 +36,7 @@ struct PullRequestView: View {
         .overlay { if pr == nil, problem == nil { ProgressView() } }
         .safeAreaInset(edge: .bottom) {
             if let pr, pr.isOpen {
-                Composer(prompt: pr.taskId == nil ? "Message the coordinator" : "Message its worker") { said = live.send(target(pr), about(pr, $0)) }
+                Composer(prompt: pr.taskId == nil ? "Message the coordinator" : "Message its worker") { said = live.send(target(pr), about(pr, $0)); return said != nil }
             }
         }
         .navigationTitle("PR")
@@ -85,7 +86,11 @@ struct PullRequestView: View {
         if let asked, live.arrived.contains(asked) || live.outbox.items.contains(where: { $0.id == asked }) {
             delivery(asked, pr)
         } else if let text = pr.fixRequest {
-            Button { asked = live.send(target(pr), text) } label: {
+            if notSent { Text("Your request was not sent.").font(.footnote).foregroundStyle(.red) }
+            Button {
+                asked = live.send(target(pr), text)
+                notSent = asked == nil
+            } label: {
                 Text(pr.taskId == nil ? "Ask the coordinator to fix it" : "Ask its worker to fix it")
                     .fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 28)
             }

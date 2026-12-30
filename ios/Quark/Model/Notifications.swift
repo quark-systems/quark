@@ -102,7 +102,12 @@ final class Notifications: NSObject {
     /// One sign-in, with its own key. A Keychain failure makes no key and
     /// counts as unreachable, so a later pass tries again.
     private func registerOne(_ signIn: PushSignIn) async -> RegistrationOutcome {
-        guard let token, let model, let key = try? PushKey.own(for: signIn) else { return .unreachable }
+        guard let token, let model else { return .unreachable }
+        // Held: a sign-in at this address is in progress. Register nothing
+        // there, and leave what was asked and what sends as they are, so
+        // the key is not deleted either.
+        if signIn.isCloud, model.heldAddresses.contains(signIn.control) { return .unreachable }
+        guard let key = try? PushKey.own(for: signIn) else { return .unreachable }
         if signIn.isCloud {
             guard let registered = try? await model.registerCloud(control: signIn.control, token: token, sandbox: isSandbox, key: key.publicKey) else {
                 askedCloud.remove(signIn.control)
@@ -226,7 +231,9 @@ final class Notifications: NSObject {
             var arrived = false
             switch action {
             case let .answer(text):
-                guard let sent = live.send(.decision(id), text) else { return }
+                guard let sent = live.send(.decision(id), text) else {
+                    await sayUnsent(action, note, signIn: signIn, isKept: false); return
+                }
                 arrived = await live.arrives(sent, within: until.timeIntervalSinceNow)
             case .relaunch:
                 arrived = await Self.within(until) { try await live.client.relaunch(worker: id) } != nil

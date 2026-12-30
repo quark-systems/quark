@@ -104,6 +104,7 @@ struct DecisionAnswer: View {
     let decision: Decision
     /// On a card: labels only.
     var isCompact = false
+    @State private var notSent = false
 
     var body: some View {
         if let item = live.answer(to: decision.id) {
@@ -113,9 +114,12 @@ struct DecisionAnswer: View {
             }
         } else {
             VStack(spacing: 8) {
+                if notSent { Text("Your answer was not sent.").font(.footnote).foregroundStyle(.red) }
                 ForEach(decision.options, id: \.label) { option in
                     let picked = decision.isRecommended(option)
-                    Button { live.send(.decision(decision.id), option.label) } label: {
+                    Button {
+                        notSent = live.send(.decision(decision.id), option.label) == nil
+                    } label: {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
                                 Text(option.label).fontWeight(.semibold).multilineTextAlignment(.leading)
@@ -184,7 +188,7 @@ struct DecisionView: View {
         }
         .safeAreaInset(edge: .bottom) {
             if decision?.state == .open, live.answer(to: id) == nil {
-                Composer(prompt: "Answer in your own words") { live.send(.decision(id), $0) }
+                Composer(prompt: "Answer in your own words") { live.send(.decision(id), $0) != nil }
             }
         }
         .navigationTitle("Decision")

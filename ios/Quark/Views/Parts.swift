@@ -142,7 +142,8 @@ struct Sending: View {
 /// The box to write to an agent in.
 struct Composer: View {
     let prompt: String
-    let send: (String) -> Void
+    /// Whether it took the text. The field keeps it when it did not.
+    let send: (String) -> Bool
     @State private var text = ""
 
     var body: some View {
@@ -154,8 +155,7 @@ struct Composer: View {
                 .background(.background.secondary, in: .rect(cornerRadius: 20))
                 .accessibilityIdentifier("composer")
             Button {
-                send(text)
-                text = ""
+                if send(text) { text = "" }
             } label: {
                 Image(systemName: "arrow.up.circle.fill").font(.system(size: 32))
             }

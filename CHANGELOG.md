@@ -29,6 +29,7 @@ page lists every merged pull request.
 - A pull request that changes Rust code is now also checked for the Mac release target (`aarch64-apple-darwin`), so a break in Mac-only code fails before merge instead of only at release time.
 - iPhone and iPad: a notification belongs to the connection it came from, and an answer goes only there.
 - iPhone and iPad: the widgets show only connections that are signed in, and notifications are switched off when none is left.
+- iPhone and iPad: a new person signing in at the same Quark Cloud starts with nothing left over from the person before, including messages they had not sent yet.
 - Quark now keeps a private record of who changed a secret — a Project secret, a Project credential, an account key or host token, or the classifier key — when it knows the person from a verified sign-in. No sign-in token is stored.
 - Quark's private record of who changed a secret is now an audit log with one format, and it also names who is accountable for each change: the person who asked, or else the Project's owner. Older records are carried over.
 - The audit log now also records when a person or a paired device first appears after 12 hours away, and refused sign-in attempts, at most once an hour per kind. No sign-in token is stored.

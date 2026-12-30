@@ -59,7 +59,9 @@ CI (`.github/workflows/ios.yml`) runs them on an iPhone and an iPad and keeps th
   `Glance`, and a widget link names its sign-in, so the app opens the connection it came from. Once a `Glance` is an
   hour old the widget says so. The views are QuarkBar's own (QuarkUI).
 - What was last read is kept on the device, unreadable while it is locked, and so is the list of connections. A silent
-  notification can start the app then: it reads them once the device is unlocked (`AppModel.load`).
+  notification can start the app then: it reads them once the device is unlocked (`AppModel.load`). Signing in as
+  another person at the same Quark Cloud removes the former person's kept cache and waiting answers and messages,
+  so the new person starts with nothing left over; signing in again as the same person keeps them.
 
 ## Layout
 
