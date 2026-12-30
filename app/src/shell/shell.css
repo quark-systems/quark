@@ -124,12 +124,12 @@
 .panel-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .panel-body > .since { flex: 1; border-left: none; }
 /* A worker in the panel: header, its views as tabs, and its message box. */
-.worker-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.worker-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; container-type: inline-size; }
 .worker-panel > .header { height: 52px; flex: none; }
-/* Long text in a narrow worker panel: the title keeps the room; the state word (the dot says it too)
-   and the harness chip step aside. */
-.worker-panel { container-type: inline-size; }
-@container (max-width: 560px) { .worker-head > .pill, .worker-head > .harness-chip { display: none; } }
+/* The worker head takes at most two rows: dot, title, state pill and pull
+   request on the first; harness chip, Discuss and the controls on the second.
+   At 560px and below the state pill and harness chip step aside (the dot says
+   the state, "Why this agent" names the agent); the pull request link stays. */
 .worker-panel > .tabs { height: 40px; box-sizing: border-box; align-items: center; padding: 0 10px; background: var(--surface-1); }
 .worker-panel > .tabs button { height: 28px; padding: 0 10px; border-bottom: none; border-radius: var(--radius-m); font: 13px var(--sans); }
 .worker-panel > .tabs button:hover { background: var(--selection-subtle); color: var(--fg); }
@@ -215,8 +215,41 @@ button.since-item { width: 100%; font: inherit; text-align: left; cursor: pointe
 .worker-pane .tabs button.on { background: var(--selection-strong); }
 .worker-center > .header { height: 52px; }
 .ll-trail { font-size: 12px; color: var(--fg-faint); }
-.worker-head { gap: 10px; }
-.wh-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+/* Two groups that do not wrap themselves: the header wraps only between them,
+   so there are never more than two rows, and one row as soon as both fit. In
+   .wh-main only the title gives way; in .wh-side only the harness chip (its
+   model truncates, the name stays). */
+/* The expanded worker's center is a query container too, so the same 560px
+   rule applies there as in the panel; the composer hint hides at 420px there
+   as well. */
+.worker-center { container-type: inline-size; }
+.worker-head { gap: 6px 10px; flex-wrap: wrap; }
+.worker-panel > .header.worker-head, .worker-center > .header.worker-head { height: auto; min-height: 52px; padding-top: 6px; padding-bottom: 6px; }
+/* Each group's minimum is what its unshrinkable items need: the line breaks
+   before anything overlaps, whatever the state label's length. The title and
+   model count only their floors (120px and 0) through size containment, so
+   min-content is the fixed items plus those floors, never the full text. */
+.worker-head > .wh-main { flex: 1 1 320px; min-width: min-content; max-width: 100%; display: flex; flex-wrap: nowrap; align-items: center; gap: 10px; }
+.worker-head > .wh-side { flex: 1 1 380px; min-width: min-content; max-width: 100%; display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; }
+.wh-main > * { flex-shrink: 0; }
+.wh-main > .wh-text { flex: 1 1 120px; min-width: 120px; contain: inline-size; display: flex; flex-direction: column; gap: 1px; }
+.wh-side > * { flex-shrink: 0; min-width: 0; }
+.wh-side > .harness-chip { flex: 1 1 100px; min-width: 88px; max-width: 320px; overflow: hidden; }
+/* A 0% basis, so the model contributes nothing to the chip's min-content and
+   the chip can shrink to logo and name alone; it grows to take the chip's free
+   room, truncated with the full name on hover. */
+.wh-side .harness-chip > [data-testid="task-model"] { flex: 1 1 0%; contain: inline-size; }
+.wh-side .wh-name { flex: none; }
+/* At 560px and below the state pill and harness chip step aside (the dot says
+   the state, "Why this agent" names the agent); the pull request link stays. */
+@container (max-width: 560px) {
+  .worker-head > .wh-main > [data-testid="task-state"], .worker-head > .wh-side > .harness-chip { display: none; }
+}
+/* Below 360px of container width both groups may wrap inside themselves
+   instead of overflowing; at 360px and more the groups always fit. */
+@container (max-width: 359px) {
+  .worker-head > .wh-main, .worker-head > .wh-side { flex-wrap: wrap; }
+}
 .wh-text h1 { margin: 0; font-size: 15px; }
 .wh-sub { font-size: 12px; color: var(--fg-faint); }
 .wh-sub a { color: inherit; }
@@ -369,10 +402,8 @@ button.since-item { width: 100%; font: inherit; text-align: left; cursor: pointe
 /* Project tabs: one row that scrolls sideways inside its own strip on narrow windows,
    instead of wrapping to several rows. The current tab is scrolled into view. */
 @media (max-width: 599px) {
-  /* The worker's buttons go on the row under its title instead of squeezing it. */
+  /* The worker head already wraps in two rows (see .worker-head above). */
   .worker-panel > .header { height: auto; }
-  .worker-head { flex-wrap: wrap; }
-  .worker-head > .wh-text { flex: 1 1 100%; }
 }
 @media (max-width: 959px) {
   .project-header { flex-wrap: wrap; }

@@ -226,21 +226,25 @@ function WorkerHead({ task, children }: { task: Task; children?: ReactNode }) {
   const st = stateMeta(task.state);
   return (
     <div className="header worker-head">
-      <StatusDot tone={taskTone(task.state)} label={TONE_LABEL[taskTone(task.state)]} />
-      <div className="wh-text">
-        <h1 className="ellipsis" title={task.title}><BeadText text={task.title} project={task.project_id} link /></h1>
-        <span className="wh-sub ellipsis">
-          {task.branch ? <>branch <span className="mono">{task.branch}</span> · </> : null}
-          started {ago(task.created_at)}
-        </span>
+      <div className="wh-main">
+        <StatusDot tone={taskTone(task.state)} label={TONE_LABEL[taskTone(task.state)]} />
+        <div className="wh-text">
+          <h1 className="ellipsis" title={task.title}><BeadText text={task.title} project={task.project_id} link /></h1>
+          <span className="wh-sub ellipsis">
+            {task.branch ? <>branch <span className="mono">{task.branch}</span> · </> : null}
+            started {ago(task.created_at)}
+          </span>
+        </div>
+        <span className="pill" style={{ color: st.color }} data-testid="task-state">{st.label}</span>
+        {task.pull_request_url && <a className="pill green" {...externalLink(task.pull_request_url)} data-testid="worker-pr-link">pull request</a>}
       </div>
-      <span className="pill" style={{ color: st.color }} data-testid="task-state">{st.label}</span>
-      {task.harness && (
-        <span className="harness-chip" data-testid="task-harness"><HarnessLogo harness={task.harness} size={14} />{harnessMark(task.harness).name}<span className="faint" data-testid="task-model" title={task.model ? `Model: ${task.model}` : "No model was named, so the harness started on its own default. Its model shows here once the harness reports it."}> · {task.model ?? "harness default"}</span></span>
-      )}
-      {task.pull_request_url && <a className="pill green" {...externalLink(task.pull_request_url)} data-testid="worker-pr-link">pull request</a>}
-      <Discuss pid={task.project_id} anchor={{ kind: "worker", id: task.id, title: task.title }} />
-      {children}
+      <div className="wh-side">
+        {task.harness && (
+          <span className="harness-chip" data-testid="task-harness"><HarnessLogo harness={task.harness} size={14} /><span className="wh-name">{harnessMark(task.harness).name}</span><span className="faint" data-testid="task-model" title={task.model ? `Model: ${task.model}` : "No model was named, so the harness started on its own default. Its model shows here once the harness reports it."}> · {task.model ?? "harness default"}</span></span>
+        )}
+        <Discuss pid={task.project_id} anchor={{ kind: "worker", id: task.id, title: task.title }} />
+        {children}
+      </div>
     </div>
   );
 }

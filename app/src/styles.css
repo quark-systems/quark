@@ -479,7 +479,10 @@ a.side-item { text-decoration: none; }
 /* ---------- worker view ---------- */
 .state-note { flex: none; padding: 6px 14px; border-bottom: 1px solid var(--line); color: var(--fg-dim); font-size: 12px; background: var(--bg-1); }
 .controls { display: flex; gap: 6px; align-items: center; }
-.worker { display: grid; grid-template-columns: minmax(0, 1fr) minmax(360px, var(--work-pane-width)); }
+/* The pane gives way to the center: at least 360px for the center where there
+   is room for both, half of the room otherwise. A remembered pane width counts
+   again once the window is wide enough for it. */
+.worker { display: grid; grid-template-columns: minmax(0, 1fr) clamp(min(360px, 50%), var(--work-pane-width), max(50%, calc(100% - 360px))); }
 .worker-center { display: flex; flex-direction: column; min-height: 0; min-width: 0; border-right: 1px solid var(--line); }
 .worker-pane { position: relative; display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--surface-1); }
 .pane-resizer { position: absolute; top: 0; bottom: 0; left: -4px; width: 8px; cursor: col-resize; z-index: 5; }

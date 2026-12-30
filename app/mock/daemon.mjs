@@ -1927,6 +1927,17 @@ function seedLongText() {
   const t1 = T(long("Ship the iris gateway release"), "running", { branch: "claude/" + LONG_PATH.replace(/[/.]/g, "-"), model: "claude-sonnet-5-5-with-a-long-model-name", updated_at: minutesAgo(2) });
   T(long("Investigate the 401 responses"), "needs_decision", { state_note: long("Asked") + " " + LONG_URL, updated_at: minutesAgo(5) });
   T(long("Roll out to dev"), "in_review", { pull_request_url: "https://github.com/acme/prism-deploy/pull/190", updated_at: minutesAgo(9) });
+  // Worker-head stress cases: a pull request with an OpenCode harness and a long model
+  // name, once in review (Cancel/Relaunch) and once done (Clear/Relaunch).
+  addTask(proj.id, { id: "lt-review-opencode", title: long("Review the iris gateway release with a very long title"), state: "in_review",
+    harness: "opencode", model: "genesis/glimmer-with-a-long-model-name-that-needs-to-truncate",
+    pull_request_url: "https://github.com/acme/prism-deploy/pull/191", updated_at: minutesAgo(9) }, { silent: true });
+  addTask(proj.id, { id: "lt-done-opencode", title: long("Land the iris gateway release with a very long title"), state: "done",
+    harness: "opencode", model: "genesis/glimmer-with-a-long-model-name-that-needs-to-truncate",
+    pull_request_url: "https://github.com/acme/prism-deploy/pull/192", updated_at: minutesAgo(9) }, { silent: true });
+  addTask(proj.id, { id: "lt-review-opencode-short", title: long("Review the iris gateway release with a very long title"), state: "in_review",
+    harness: "opencode", model: "genesis/glimmer",
+    pull_request_url: "https://github.com/acme/prism-deploy/pull/193", updated_at: minutesAgo(9) }, { silent: true });
   T(long("Old attempt"), "failed", { state_note: "Build failed: " + LONG_PATH, updated_at: minutesAgo(30) });
   T(LONG_PATH, "queued", { state_note: "waiting for its agent to be chosen: " + LONG_SENTENCE + " " + LONG_URL, updated_at: minutesAgo(40) });
   recordDispatch(t1, "coordinator", { silent: true, ts: minutesAgo(3) });
@@ -4089,6 +4100,15 @@ const server = http.createServer(async (req, res) => {
     }
   }
   if (p === "/mock/long-text" && req.method === "POST") return send(res, 201, seedLongText());
+  // Move a task to another state through the demo server, as an event would: the
+  // open page follows the state change without a reload (used by the worker-head sweep).
+  if (p === "/mock/task-state" && req.method === "POST") {
+    const b = await readJson(req);
+    const task = b?.id && tasks.get(b.id);
+    if (!task || typeof b?.state !== "string") return notFound(res);
+    setState(task, b.state);
+    return send(res, 200, { ...task });
+  }
   if (p === "/mock/restart-slow" && req.method === "POST") {
     const b = await readJson(req);
     if (b?.pid) slowRestarts.add(b.pid);

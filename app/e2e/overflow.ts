@@ -52,9 +52,21 @@ export async function findOverflows(page: Page, root = "body"): Promise<Overflow
           return ks.position === "static" && ks.display !== "none" && (k.textContent ?? "").trim() && !skip(k);
         }).map((k) => [k, k.getBoundingClientRect()] as const).filter(([, b]) => b.width > 1 && b.height > 1);
         for (let i = 1; i < kids.length; i++) {
-          const [, a] = kids[i - 1], [k, b] = kids[i];
+          const [prevEl, a] = kids[i - 1], [k, b] = kids[i];
           const x = Math.min(a.right, b.right) - Math.max(a.left, b.left), y = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
-          if (x > 1 && y > 1) out.push({ kind: "overlap", where: describe(k), text: snippet(k), by: Math.round(x) });
+          if (x > 1 && y > 1) { out.push({ kind: "overlap", where: describe(k), text: snippet(k), by: Math.round(x) }); continue; }
+          // A shrunk flex item's box can stop short while its own text, with
+          // nothing clipping it, paints on over the next item (the harness
+          // chip over the pull-request pill). The box check above sees no
+          // crossing; the text itself does.
+          const own = [...prevEl.childNodes].filter((n) => n.nodeType === 3 && n.textContent!.trim());
+          if (!own.length || getComputedStyle(prevEl).overflowX !== "visible" || y <= 1) continue;
+          const range = document.createRange();
+          range.setStartBefore(own[0]); range.setEndAfter(own[own.length - 1]);
+          const t = range.getBoundingClientRect();
+          if (t.right > b.left + 1 && Math.min(t.bottom, b.bottom) - Math.max(t.top, b.top) > 1) {
+            out.push({ kind: "overlap", where: describe(prevEl), text: snippet(prevEl), by: Math.round(t.right - b.left) });
+          }
         }
       }
 
