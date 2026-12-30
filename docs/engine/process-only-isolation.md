@@ -115,10 +115,9 @@ interactive shell with job control in between (the Engine trial).
 
 `--die-with-parent` is a caller choice, off by default. The man page
 ties it to the thread that started the process (`PR_SET_PDEATHSIG`),
-not only to the process: Quark starts sessions on a blocking thread
-that ends after about 10 seconds idle, so with the flag on a worker
-would be killed shortly after launch. A caller that starts the
-process on a thread that outlives the worker may ask for it.
+not only to the process. Sessions are started on a thread that lives
+exactly as long as the program; the flag stays off unless a caller
+asks for it.
 
 ### ssh configuration
 

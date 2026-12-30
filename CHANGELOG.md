@@ -74,6 +74,7 @@ page lists every merged pull request.
 - Main is no longer called red hours after a failing check has passed on a later commit, and a person's "merge anyway" now covers only the failures named, so a new failure asks again.
 - Reading the stored events now skips types this version does not know and keeps going. So going back to a Quark with this change after a newer one stored an event of a new type no longer breaks the event stream.
 - On Linux, a worker started with its own process list now starts again when the wrapper fails before the agent runs, which can happen when a disk or a container is mounted at that moment. The agent itself is never started twice, and if it still fails the worker starts as before and the reason is shown, instead of the start failing.
+- On Linux, a worker started in the Sandbox no longer ends after about 10 seconds.
 - A worker that ends before its brief can be typed now fails with a reason naming the exit code and the last screen lines.
 - A worker in review that was lost while still working on a message is now started again by itself, with its conversation and the unanswered message, instead of being left parked with nobody to wake it.
 - The clean-up of deleted Clusters now goes on in tables of any size, round by round through the whole table.

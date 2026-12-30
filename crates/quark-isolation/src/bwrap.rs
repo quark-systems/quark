@@ -121,10 +121,8 @@ pub struct ProcessOnlyOptions {
     /// parent dies. Off by default, deliberately: bubblewrap ties this
     /// to the *thread* that started the process (via `PR_SET_PDEATHSIG`,
     /// man bwrap 0.6.1 and upstream 0.13.1), not only to the process.
-    /// Quark starts sessions on a blocking thread that goes away after
-    /// about 10 seconds idle, so with the flag on every worker would be
-    /// killed shortly after launch. Only a caller that starts the
-    /// process on a thread that outlives the worker may ask for it.
+    /// Sessions are started on a thread that lives exactly as long as
+    /// the program, so the flag stays off unless a caller asks for it.
     pub die_with_parent: bool,
 }
 
