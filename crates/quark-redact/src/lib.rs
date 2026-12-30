@@ -61,6 +61,8 @@ const SHAPES: &[&str] = &[
     r"\b(?:dc|inv|lc|pv|reg|rt|st|x)_[A-Za-z0-9_\-]{43}",
     // A device's sign-in to a person's own Quark (quarkd's devices).
     r"\bqkd_[A-Za-z0-9_\-]{43}",
+    // A worker's access token (the supervisor mints one per generation).
+    r"\bqkw_[A-Za-z0-9_\-]{43}",
 ];
 
 fn shapes() -> &'static Regex {
@@ -519,6 +521,37 @@ mod tests {
         ] {
             assert_eq!(redact(&text), want);
         }
+    }
+
+    #[test]
+    fn a_worker_token_is_struck_out_bare_in_text_and_json() {
+        let token = format!("qkw_{}", "Ab-_".repeat(11).split_at(43).0);
+        assert_eq!(token.len(), 47);
+        assert_eq!(
+            redact(&format!("the worker showed {token} on its screen")),
+            "the worker showed [redacted] on its screen"
+        );
+        assert_eq!(
+            redact(&format!(r#"{{"token":"{token}","n":7}}"#)),
+            r#"{"token":"[redacted]","n":7}"#
+        );
+    }
+
+    #[test]
+    fn a_worker_token_split_between_pieces_loses_its_second_half() {
+        let token = format!("qkw_{}", "Ab-_".repeat(11).split_at(43).0);
+        let mut m = TerminalMask::new();
+        // Split inside the token: the first piece holds only its start.
+        let first = format!("key {token} done").into_bytes();
+        let split = 20; // "key " + the first 16 characters of the token
+        let mut first_piece = first[..split].to_vec();
+        m.mask(&mut first_piece);
+        let mut second_piece = first[split..].to_vec();
+        m.mask(&mut second_piece);
+        assert_eq!(
+            String::from_utf8(second_piece).unwrap(),
+            format!("{} done", "*".repeat(token.len() - 16))
+        );
     }
 
     #[test]

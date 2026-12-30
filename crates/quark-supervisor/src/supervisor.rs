@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use base64::Engine as _;
 use quark_core::harness::HarnessManifest;
 use quark_core::isolation::ProcessSpec;
 use quark_core::session::Snapshot;
@@ -178,6 +179,23 @@ fn local_work_key(
             query.base.as_deref().unwrap_or("")
         ),
     )
+}
+
+/// A worker's access token: `qkw_` plus 43 base64url characters of 32
+/// random bytes, so its form alone marks it for redaction wherever it
+/// appears bare. Only its hash is recorded. A failure of the random
+/// source fails the launch rather than minting a weaker token.
+fn new_worker_token() -> std::result::Result<String, LaunchError> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| {
+        LaunchError::Failed(CoreError::Backend(format!(
+            "worker token: the random source failed: {e}"
+        )))
+    })?;
+    Ok(format!(
+        "qkw_{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    ))
 }
 
 /// How a [`Supervisor::launch`] failed. A failed `prepare` on a worker
@@ -3147,11 +3165,7 @@ impl Supervisor {
         // 256 bits of token, in the environment only. Only its hash is
         // recorded, so a restart can still check it without the log ever
         // holding the token.
-        let token = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
+        let token = new_worker_token()?;
         let token_hash = quark_worker::hash_token(&token);
         let dir = place
             .as_ref()
@@ -11002,6 +11016,30 @@ async fn answer_dialogs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_minted_worker_token_has_its_own_form_and_is_struck_out_bare() {
+        let token = new_worker_token().map_err(|_| ()).unwrap();
+        let (prefix, body) = token.split_once('_').expect("qkw_ prefix");
+        assert_eq!(prefix, "qkw");
+        assert_eq!(body.len(), 43, "{token}");
+        assert!(
+            body.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "{token}"
+        );
+        assert_ne!(token, new_worker_token().map_err(|_| ()).unwrap());
+        let sentence = format!("the worker showed {token} on its screen");
+        assert_eq!(
+            quark_redact::redact(&sentence),
+            "the worker showed [redacted] on its screen"
+        );
+        let json = format!(r#"{{"token":"{token}","n":7}}"#);
+        assert_eq!(
+            quark_redact::redact(&json),
+            r#"{"token":"[redacted]","n":7}"#
+        );
+    }
 
     #[test]
     fn catalog_env_is_the_assignments_only_for_a_local_worker() {
