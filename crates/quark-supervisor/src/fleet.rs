@@ -17,9 +17,9 @@ use quark_core::event::kinds;
 use quark_core::session::SessionId;
 use quark_core::worker::{WorkerEnvelope, WorkerMessage};
 use quark_core::worktree::{ReturnOutcome, Worktree};
-use quark_core::{Event, ProjectId, ReadModel, Result, Seq, TaskId};
+use quark_core::{Event, ProjectId, ReadModel, Result, Seq, TaskEvent, TaskId};
 use quark_harness::ManifestRegistry;
-use quark_worker::{Binding, TaskDirectory};
+use quark_worker::{Binding, PreviousGeneration, TaskDirectory};
 use serde::{Deserialize, Serialize};
 
 use crate::events::{Assignment, Cause, SupervisorEvent, PREFIX};
@@ -425,6 +425,27 @@ pub struct Worker {
     /// a later `working` is then a new round, not the first.
     #[serde(default)]
     pub done_seen: bool,
+    /// The pull requests the task has named, minus ones taken off it.
+    /// A `Completed` with one in the set is a merge landing; a `done`
+    /// without one is not. Read only by the worker-access check.
+    #[serde(default)]
+    pub pull_requests: std::collections::BTreeSet<String>,
+    /// Pull requests taken off the task: a url stays out once removed.
+    #[serde(default)]
+    pub removed_pull_requests: std::collections::BTreeSet<String>,
+    /// The task was cancelled; cleared by a new start or a landing.
+    #[serde(default)]
+    pub cancelled: bool,
+    /// When the task's work landed: a `Completed` while the task had
+    /// a pull request. Cleared by a new start.
+    #[serde(default)]
+    pub landed_at: Option<SystemTime>,
+    /// Generations replaced by the current one, by generation id:
+    /// only their token hash and end, for the worker-access check.
+    /// The hashes stay in this in-memory model only; nothing serves
+    /// or exports them.
+    #[serde(default)]
+    pub previous: BTreeMap<String, PreviousGeneration>,
     /// The current generation was woken about stopping before reporting
     /// done, after the fleet check nudged it and it still did not report:
     /// parking may then go ahead. Recorded so a restart keeps the gate.
@@ -543,6 +564,22 @@ impl Worker {
             .filter(|s| {
                 s.delivered_to.as_deref() == Some(current.id.as_str()) && s.answered_at.is_none()
             })
+    }
+
+    /// When the current generation ended: the earlier of its
+    /// session's exit and its parking (of that same generation),
+    /// or `None` while neither is recorded.
+    pub fn current_end(&self) -> Option<SystemTime> {
+        let current = self.current.as_ref()?;
+        let parked = self
+            .parked
+            .as_ref()
+            .filter(|p| p.generation == current.id)
+            .map(|p| p.since);
+        match (current.exited_at, parked) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// When the current generation was parked, while it is.
@@ -744,6 +781,10 @@ impl Worker {
                 process_only,
                 ..
             } => {
+                // The replaced generation's end, before `parked`
+                // is cleared below: a parked generation whose exit
+                // was never recorded ends at its parking, not here.
+                let old_end = self.current_end();
                 self.unhealthy = None;
                 self.parked = None;
                 self.resume_pending = None;
@@ -786,6 +827,20 @@ impl Worker {
                         self.recoveries = 0;
                         self.host_losses = 0;
                         self.last_exit_screen = None;
+                    }
+                }
+                // Keep the replaced generation's token hash and end
+                // for the worker-access check; only the hash is kept.
+                if let Some(old) = &self.current {
+                    if !old.id.is_empty() && !self.previous.contains_key(&old.id) {
+                        let ended = old_end.unwrap_or(at);
+                        self.previous.insert(
+                            old.id.clone(),
+                            PreviousGeneration {
+                                token_hash: old.token_hash.clone(),
+                                ended_at: Some(ended),
+                            },
+                        );
                     }
                 }
                 self.current = Some(Generation {
@@ -1137,6 +1192,50 @@ impl ReadModel for Fleet {
             return Ok(());
         }
         inner.applied = event.seq;
+        if event.kind.as_str() == kinds::TASK {
+            // The worker-access check needs only: does the task have a
+            // pull request (so a `Completed` is a landing, not a local
+            // `done`), and was it cancelled? No state machine here:
+            // `Queued` is recorded before `Assigned` creates the
+            // Worker, so a state folded from the log would start
+            // wrong. A `done` with a pull request is recorded as
+            // `InReview`, never `Completed`, so the set is exact.
+            if let (Some(task), Ok(ev)) = (event.task.clone(), event.decode::<TaskEvent>()) {
+                if let Some(w) = inner
+                    .workers
+                    .get_mut(&(event.project.clone(), task.clone()))
+                {
+                    let at = SystemTime::from(event.ts);
+                    match ev {
+                        TaskEvent::Started { .. } => {
+                            w.landed_at = None;
+                            w.cancelled = false;
+                        }
+                        TaskEvent::Cancelled => w.cancelled = true,
+                        TaskEvent::Completed => {
+                            if !w.pull_requests.is_empty() && w.landed_at.is_none() {
+                                w.landed_at = Some(at);
+                            }
+                            w.cancelled = false;
+                        }
+                        TaskEvent::InReview {
+                            pull_request: Some(url),
+                        }
+                        | TaskEvent::PullRequest { url } => {
+                            if !w.removed_pull_requests.contains(&url) {
+                                w.pull_requests.insert(url);
+                            }
+                        }
+                        TaskEvent::PullRequestRemoved { url } => {
+                            w.pull_requests.remove(&url);
+                            w.removed_pull_requests.insert(url);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return Ok(());
+        }
         if is_worker_message(event) {
             // A worker reacting to its steering messages.
             if let Ok(env) = event.decode::<WorkerEnvelope>() {
@@ -1297,6 +1396,11 @@ impl ReadModel for Fleet {
                         released: None,
                         last_report: None,
                         done_seen: false,
+                        pull_requests: Default::default(),
+                        removed_pull_requests: Default::default(),
+                        cancelled: false,
+                        landed_at: None,
+                        previous: BTreeMap::new(),
                         mid_round_woken: None,
                         round_limit_told: None,
                     },
@@ -1320,20 +1424,27 @@ impl TaskDirectory for Fleet {
         let Some(w) = self.by_task(task) else {
             return Ok(None);
         };
-        let Some(g) = w.current else {
+        let Some(g) = w.current.clone() else {
             return Ok(None);
         };
+        let released = w.is_released();
         let hook_events = self
             .manifests
             .resolve(&g.harness)
             .and_then(|m| m.hooks.as_ref())
             .map(|h| h.events.clone())
             .unwrap_or_default();
+        let ended_at = w.current_end();
         Ok(Some(Binding {
             project: w.project,
             generation: g.id,
             token_hash: g.token_hash,
             hook_events,
+            ended_at,
+            landed_at: w.landed_at,
+            cancelled: w.cancelled,
+            released,
+            previous: w.previous.clone(),
         }))
     }
 }
@@ -1494,6 +1605,322 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    fn task_event(seq: u64, task: &str, at: SystemTime, ev: TaskEvent) -> Event {
+        let mut e = NewEvent::typed(
+            HostId::from("h"),
+            ProjectId::from("p"),
+            Some(TaskId::from(task)),
+            kinds::TASK,
+            &ev,
+        )
+        .unwrap()
+        .with_seq(Seq(seq));
+        e.ts = at.into();
+        e
+    }
+
+    // The real order: `Queued` is recorded before `Assigned`, so
+    // the Worker only exists from `Assigned` on.
+    #[tokio::test]
+    async fn binding_landing_uses_the_pull_request_set_in_real_order() {
+        let pr = "https://github.com/o/r/pull/1";
+        // (a) Completed without a pull request is not landed.
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        let [assigned, launched] = assign_and_launch("t1", "g1", 2, sys_ts(100));
+        fleet
+            .apply(&task_event(
+                1,
+                "t1",
+                sys_ts(90),
+                TaskEvent::Queued { title: "t1".into() },
+            ))
+            .await
+            .unwrap();
+        fleet.apply(&assigned).await.unwrap();
+        fleet.apply(&launched).await.unwrap();
+        fleet
+            .apply(&task_event(
+                4,
+                "t1",
+                sys_ts(110),
+                TaskEvent::Started {
+                    generation: "g1".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&task_event(5, "t1", sys_ts(300), TaskEvent::Completed))
+            .await
+            .unwrap();
+        let b = fleet.binding(&TaskId::from("t1")).await.unwrap().unwrap();
+        assert!(b.landed_at.is_none(), "local done must not land");
+        assert!(!b.cancelled);
+
+        // (b) InReview with a pull request, then Completed: landed.
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        let [assigned, launched] = assign_and_launch("t2", "g1", 2, sys_ts(100));
+        fleet
+            .apply(&task_event(
+                1,
+                "t2",
+                sys_ts(90),
+                TaskEvent::Queued { title: "t2".into() },
+            ))
+            .await
+            .unwrap();
+        fleet.apply(&assigned).await.unwrap();
+        fleet.apply(&launched).await.unwrap();
+        fleet
+            .apply(&task_event(
+                4,
+                "t2",
+                sys_ts(110),
+                TaskEvent::Started {
+                    generation: "g1".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&task_event(
+                5,
+                "t2",
+                sys_ts(200),
+                TaskEvent::InReview {
+                    pull_request: Some(pr.into()),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&task_event(6, "t2", sys_ts(500), TaskEvent::Completed))
+            .await
+            .unwrap();
+        let b = fleet.binding(&TaskId::from("t2")).await.unwrap().unwrap();
+        assert_eq!(b.landed_at, Some(sys_ts(500)));
+
+        // (c) Started again after InReview, then Completed: still landed.
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        let [assigned, launched] = assign_and_launch("t3", "g1", 2, sys_ts(100));
+        fleet
+            .apply(&task_event(
+                1,
+                "t3",
+                sys_ts(90),
+                TaskEvent::Queued { title: "t3".into() },
+            ))
+            .await
+            .unwrap();
+        fleet.apply(&assigned).await.unwrap();
+        fleet.apply(&launched).await.unwrap();
+        fleet
+            .apply(&task_event(
+                4,
+                "t3",
+                sys_ts(110),
+                TaskEvent::Started {
+                    generation: "g1".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&task_event(
+                5,
+                "t3",
+                sys_ts(200),
+                TaskEvent::InReview {
+                    pull_request: Some(pr.into()),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&task_event(
+                6,
+                "t3",
+                sys_ts(300),
+                TaskEvent::Started {
+                    generation: "g1".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&task_event(7, "t3", sys_ts(500), TaskEvent::Completed))
+            .await
+            .unwrap();
+        let b = fleet.binding(&TaskId::from("t3")).await.unwrap().unwrap();
+        assert_eq!(b.landed_at, Some(sys_ts(500)));
+
+        // (d) The only pull request removed, then Completed: not landed.
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        let [assigned, launched] = assign_and_launch("t4", "g1", 2, sys_ts(100));
+        fleet
+            .apply(&task_event(
+                1,
+                "t4",
+                sys_ts(90),
+                TaskEvent::Queued { title: "t4".into() },
+            ))
+            .await
+            .unwrap();
+        fleet.apply(&assigned).await.unwrap();
+        fleet.apply(&launched).await.unwrap();
+        fleet
+            .apply(&task_event(
+                4,
+                "t4",
+                sys_ts(110),
+                TaskEvent::Started {
+                    generation: "g1".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&task_event(
+                5,
+                "t4",
+                sys_ts(200),
+                TaskEvent::PullRequest { url: pr.into() },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&task_event(
+                6,
+                "t4",
+                sys_ts(300),
+                TaskEvent::PullRequestRemoved { url: pr.into() },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&task_event(7, "t4", sys_ts(500), TaskEvent::Completed))
+            .await
+            .unwrap();
+        let b = fleet.binding(&TaskId::from("t4")).await.unwrap().unwrap();
+        assert!(b.landed_at.is_none());
+
+        // (e) Cancelled, then Started: not cancelled. A second launch
+        // keeps the first generation in `previous`.
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        let [assigned, launched] = assign_and_launch("t5", "g1", 2, sys_ts(100));
+        fleet
+            .apply(&task_event(
+                1,
+                "t5",
+                sys_ts(90),
+                TaskEvent::Queued { title: "t5".into() },
+            ))
+            .await
+            .unwrap();
+        fleet.apply(&assigned).await.unwrap();
+        fleet.apply(&launched).await.unwrap();
+        fleet
+            .apply(&task_event(
+                4,
+                "t5",
+                sys_ts(110),
+                TaskEvent::Started {
+                    generation: "g1".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&task_event(5, "t5", sys_ts(200), TaskEvent::Cancelled))
+            .await
+            .unwrap();
+        let b = fleet.binding(&TaskId::from("t5")).await.unwrap().unwrap();
+        assert!(b.cancelled);
+        let [_, launched2] = assign_and_launch("t5", "g2", 10, sys_ts(300));
+        fleet.apply(&launched2).await.unwrap();
+        fleet
+            .apply(&task_event(
+                12,
+                "t5",
+                sys_ts(310),
+                TaskEvent::Started {
+                    generation: "g2".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        let b = fleet.binding(&TaskId::from("t5")).await.unwrap().unwrap();
+        assert!(!b.cancelled);
+        assert!(b.previous.contains_key("g1"));
+        assert_eq!(b.previous["g1"].ended_at, Some(sys_ts(300)));
+    }
+
+    #[tokio::test]
+    async fn a_parked_generation_ends_at_its_parking_not_the_next_launch() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        let [assigned, launched] = assign_and_launch("t1", "g1", 1, sys_ts(100));
+        fleet.apply(&assigned).await.unwrap();
+        fleet.apply(&launched).await.unwrap();
+        // Parked at 200, session exit never recorded.
+        fleet
+            .apply(&supervisor_event(
+                3,
+                "t1",
+                sys_ts(200),
+                SupervisorEvent::Parked {
+                    generation: "g1".into(),
+                    idle_secs: 0,
+                    stopped_mid: false,
+                    background_command: None,
+                },
+            ))
+            .await
+            .unwrap();
+        let [_, launched2] = assign_and_launch("t1", "g2", 4, sys_ts(600));
+        fleet.apply(&launched2).await.unwrap();
+        let b = fleet.binding(&TaskId::from("t1")).await.unwrap().unwrap();
+        assert_eq!(b.previous["g1"].ended_at, Some(sys_ts(200)));
+    }
+
+    #[tokio::test]
+    async fn a_generation_parked_and_exited_ends_at_the_earlier() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        let [assigned, launched] = assign_and_launch("t1", "g1", 1, sys_ts(100));
+        fleet.apply(&assigned).await.unwrap();
+        fleet.apply(&launched).await.unwrap();
+        fleet
+            .apply(&supervisor_event(
+                3,
+                "t1",
+                sys_ts(200),
+                SupervisorEvent::Parked {
+                    generation: "g1".into(),
+                    idle_secs: 0,
+                    stopped_mid: false,
+                    background_command: None,
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&supervisor_event(
+                4,
+                "t1",
+                sys_ts(203),
+                SupervisorEvent::Exited {
+                    generation: "g1".into(),
+                    code: Some(0),
+                    screen: None,
+                },
+            ))
+            .await
+            .unwrap();
+        let [_, launched2] = assign_and_launch("t1", "g2", 5, sys_ts(600));
+        fleet.apply(&launched2).await.unwrap();
+        let b = fleet.binding(&TaskId::from("t1")).await.unwrap().unwrap();
+        assert_eq!(b.previous["g1"].ended_at, Some(sys_ts(200)));
     }
 
     #[tokio::test]

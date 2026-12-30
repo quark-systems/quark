@@ -12,7 +12,7 @@ use quark_core::CoreError;
 use serde_json::{json, Value};
 
 use crate::artifacts::{ArtifactRequest, ArtifactSource};
-use crate::recorder::{Recorder, WorkerIdentity};
+use crate::recorder::{Access, Recorder, WorkerIdentity};
 
 /// Protocol versions this server speaks, newest first.
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -84,7 +84,7 @@ impl McpServer {
     }
 
     async fn call(&self, who: &WorkerIdentity, params: &Value) -> Result<Value, (i64, String)> {
-        if let Err(e) = self.recorder.authorize(who).await {
+        if let Err(e) = self.recorder.authorize(who, Access::Report).await {
             return Ok(tool_result(true, &e.to_string()));
         }
         let name = params
@@ -603,12 +603,7 @@ mod tests {
         let (rec, log, tasks) = setup();
         tasks.bind(
             "review.t1.1",
-            crate::recorder::Binding {
-                project: "p".into(),
-                generation: "g1".into(),
-                token_hash: None,
-                hook_events: BTreeMap::new(),
-            },
+            crate::recorder::Binding::live("p", "g1", None),
         );
         let mcp = McpServer::new(rec);
         let who = WorkerIdentity::new("review.t1.1", "g1");
@@ -721,7 +716,7 @@ mod tests {
 
         let r = mcp
             .handle(
-                &WorkerIdentity::new("t1", "g1"),
+                &WorkerIdentity::new("t1", "g1").with_token("tok-g1"),
                 req(
                     "tools/call",
                     json!({ "name": "learned", "arguments": { "fact": "x" } }),
@@ -734,6 +729,19 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("replaced"));
+        assert_eq!(log.events().len(), 1);
+        // Without its own token it is refused before recording.
+        let r = mcp
+            .handle(
+                &WorkerIdentity::new("t1", "g1"),
+                req(
+                    "tools/call",
+                    json!({ "name": "learned", "arguments": { "fact": "x" } }),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r["result"]["isError"], true);
         assert_eq!(log.events().len(), 1);
     }
 
@@ -942,7 +950,7 @@ mod tests {
         assert!(r["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("replaced"));
+            .contains("unauthorized"));
         let kinds: Vec<_> = log
             .events()
             .iter()

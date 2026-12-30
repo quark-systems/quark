@@ -188,6 +188,18 @@ accepted by generation id alone, only while they are current; a new
 generation's id without its token is refused, and a replaced
 generation's token stops working when its replacement launches.
 
+A worker's access ends with its work. The token is checked before
+anything the worker sends is recorded, and it stops working once the
+task's work has landed (a merged pull request), the task was
+cancelled or its worktree given back, or the generation's session
+ended or was parked. Reports and hooks keep a short grace (30
+seconds, from the recorded end) after an end or a landing, so the
+last messages a worker sends while finishing are still recorded;
+reading memory and publishing artifacts get no grace. A replaced
+generation must show its own token, and only within the same grace
+after its end. The status file is unchanged: quarkd reads it itself,
+with no token.
+
 ## Host tokens
 
 An account's lease env carries `QUARK_HOST_SECRET_<var>=keychain:<service>`

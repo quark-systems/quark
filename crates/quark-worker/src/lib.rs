@@ -45,5 +45,6 @@ pub use http::router;
 pub use mcp::McpServer;
 pub use memory::ProjectMemory;
 pub use recorder::{
-    hash_token, token_matches, Binding, MemoryTasks, Recorder, TaskDirectory, WorkerIdentity,
+    hash_token, token_matches, Binding, MemoryTasks, PreviousGeneration, Recorder, TaskDirectory,
+    WorkerIdentity,
 };

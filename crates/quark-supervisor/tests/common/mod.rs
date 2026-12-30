@@ -27,6 +27,9 @@ use quark_supervisor::{Assignment, Config, SpawnRequest, Supervisor};
 /// is logged as `<interrupt>` first.
 const AGENT: &str = r#"#!/bin/sh
 dir=$(dirname "$QUARK_STATUS_FILE")
+# Tests read the token the supervisor gave this worker, and only
+# this; it is never printed and no hash is compared.
+if [ -n "$QUARK_WORKER_TOKEN" ]; then printf '%s' "$QUARK_WORKER_TOKEN" > "$dir/token.tmp" && mv -f "$dir/token.tmp" "$dir/token"; fi
 echo "args: $*" >> "$dir/received"
 echo "fake agent ready"
 esc=$(printf '\033')

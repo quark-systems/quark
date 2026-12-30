@@ -19,7 +19,7 @@ use quark_core::worker::{Transport, WorkerMessage};
 use quark_core::{CoreError, EventId, Result};
 use serde_json::Value;
 
-use crate::recorder::{Recorder, WorkerIdentity};
+use crate::recorder::{Access, Recorder, WorkerIdentity};
 
 /// The neutral signal meaning "the body is a worker message".
 pub const REPORT: &str = "report";
@@ -78,7 +78,7 @@ pub async fn ingest(
     body: &Value,
     id: Option<EventId>,
 ) -> Result<EventId> {
-    let binding = recorder.authorize(who).await?;
+    let binding = recorder.authorize(who, Access::Report).await?;
     let message = hook_message(&binding.hook_events, event, body)?;
     recorder
         .receive_as(
