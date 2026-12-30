@@ -92,4 +92,43 @@ pub trait Isolation: Send + Sync {
             "process-only isolation is not available on this host".into(),
         ))
     }
+
+    /// Which backend holds [`IsolationMode::Sandbox`] on this host,
+    /// as found at start-up. A bubblewrap host whose `bwrap` has
+    /// since gone still reports [`SandboxBackend::Bubblewrap`] here;
+    /// [`Self::sandbox_exe`] re-checks afresh.
+    fn sandbox_backend(&self) -> SandboxBackend {
+        SandboxBackend::None
+    }
+
+    /// The `bwrap` path a fresh probe just proved usable for the
+    /// Sandbox mode, detected afresh on every call (throttled by
+    /// the implementation). The error names the reason: no `bwrap`,
+    /// or `bwrap`'s own last line, redacted and cut.
+    async fn sandbox_exe(&self) -> Result<PathBuf, String> {
+        Err("this host has no usable sandbox".into())
+    }
+
+    /// Wrap `spec` in the bubblewrap Sandbox at `exe`, proved usable
+    /// by a fresh [`Self::sandbox_exe`] call, with the start token at
+    /// `token` already claimed into `spec.argv`. Returns a wrapped
+    /// command or an error only: there is no unwrapped answer.
+    async fn wrap_sandbox_at(
+        &self,
+        _spec: &ProcessSpec,
+        _exe: &Path,
+        _token: &Path,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        Err(crate::CoreError::Unsupported(
+            "sandbox isolation is not available on this host".into(),
+        ))
+    }
+}
+
+/// The backend holding [`IsolationMode::Sandbox`] on a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxBackend {
+    None,
+    Seatbelt,
+    Bubblewrap,
 }

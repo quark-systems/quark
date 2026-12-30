@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 quark-core.workspace = true
+quark-redact.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["process"] }
 

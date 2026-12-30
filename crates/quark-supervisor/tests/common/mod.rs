@@ -509,6 +509,24 @@ impl Isolation for RealIsolation {
         <quark_isolation::HostIsolation as Isolation>::wrap_process_only_at(&self.0, spec, exe)
             .await
     }
+
+    fn sandbox_backend(&self) -> quark_core::SandboxBackend {
+        self.0.sandbox_backend()
+    }
+
+    async fn sandbox_exe(&self) -> Result<PathBuf, String> {
+        <quark_isolation::HostIsolation as Isolation>::sandbox_exe(&self.0).await
+    }
+
+    async fn wrap_sandbox_at(
+        &self,
+        spec: &ProcessSpec,
+        exe: &std::path::Path,
+        token: &std::path::Path,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        <quark_isolation::HostIsolation as Isolation>::wrap_sandbox_at(&self.0, spec, exe, token)
+            .await
+    }
 }
 
 /// What a fake process-only host answers, so the supervisor's

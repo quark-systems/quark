@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use crate::policy::Resolved;
 
 /// Writable on every host, as on macOS.
-const TEMP_DIRS: [&str; 2] = ["/tmp", "/var/tmp"];
+pub(crate) const TEMP_DIRS: [&str; 2] = ["/tmp", "/var/tmp"];
 
 fn base() -> Vec<String> {
     [

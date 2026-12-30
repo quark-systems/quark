@@ -2103,6 +2103,7 @@ dependencies = [
  "async-trait",
  "libc",
  "quark-core",
+ "quark-redact",
  "rustix",
  "tempfile",
  "tokio",
