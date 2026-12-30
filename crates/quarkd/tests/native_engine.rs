@@ -1443,6 +1443,159 @@ async fn a_red_main_becomes_a_hold_that_merge_anyway_overrides() {
     assert_eq!(state(&engine, &ws, "t1").await, TaskState::Done);
 }
 
+#[tokio::test]
+async fn a_new_failure_after_an_override_files_a_new_hold_on_retry() {
+    use quark_verify::health::CheckRun;
+    use quark_verify::{FakeForge, PullHead, PullState, RefusalCause};
+
+    let env = Env::new();
+    let origin = env.dir.path().join("origin.git");
+    common::git(
+        env.dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "origin.git"],
+    );
+    common::git(
+        &env.repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    common::git(&env.repo, &["push", "-q", "origin", "main"]);
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let forge = Arc::new(FakeForge::new());
+    let engine = NativeEngine::with_forge(env.log(), sup.clone(), forge.clone());
+    let ws = ws(&env);
+
+    sup.spawn(env.request("t1")).await.unwrap();
+    engine
+        .send_message(&ws, "t1", "commit", None)
+        .await
+        .unwrap();
+    eventually("a commit", async || {
+        sha(&env.repo, "quark/t1") != sha(&env.repo, "main")
+    })
+    .await;
+    common::git(&env.repo, &["push", "-q", "origin", "quark/t1"]);
+    engine
+        .send_message(&ws, "t1", "ship it", None)
+        .await
+        .unwrap();
+    eventually("review", async || {
+        state(&engine, &ws, "t1").await == TaskState::InReview
+    })
+    .await;
+    let url = "https://github.com/o/r/pull/7";
+    let (main, head) = (sha(&env.repo, "main"), sha(&env.repo, "quark/t1"));
+    forge.set_tip("o/r", "main", &main);
+    forge.set_checks(
+        &main,
+        vec![CheckRun::new(1, "ci", "completed", Some("failure"))],
+        vec![],
+    );
+    forge.set_checks(&head, vec![], vec![]);
+    forge.set_behind(&main, &head, 0);
+    forge.set_pull(
+        "o/r",
+        7,
+        PullHead {
+            sha: head.clone(),
+            branch: "quark/t1".into(),
+            base: "main".into(),
+            state: PullState::Open,
+        },
+    );
+    let refused = engine.merge_pull_request(&ws, "t1", url, None).await;
+    assert!(refused.unwrap_err().to_string().contains("main is red"));
+    let first = engine
+        .holds(&ws)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.id.starts_with("red-main:"))
+        .expect("a red-main hold");
+    engine
+        .answer(&ws, &first.id, "Merge anyway", "matt", None)
+        .await
+        .unwrap();
+    assert!(!engine
+        .holds(&ws)
+        .await
+        .unwrap()
+        .iter()
+        .any(|h| h.id.starts_with("red-main:")));
+
+    // A new failure appears on a newer main. Only the retry path
+    // (holds) runs: it must file and list a new hold by itself.
+    // Commit on main without checking it out (quark/t1 is checked
+    // out in the worker's worktree): a tree commit on main's parent.
+    let new_main = common::git(
+        &env.repo,
+        &[
+            "commit-tree",
+            "-p",
+            &main,
+            "-m",
+            "fix",
+            &format!("{main}^{{tree}}"),
+        ],
+    )
+    .trim()
+    .to_string();
+    common::git(&env.repo, &["update-ref", "refs/heads/main", &new_main]);
+    common::git(&env.repo, &["push", "-q", "origin", "main"]);
+    forge.set_parent(&new_main, Some(&main));
+    forge.set_checks(
+        &new_main,
+        vec![CheckRun::new(2, "lint", "completed", Some("failure"))],
+        vec![],
+    );
+    forge.set_tip("o/r", "main", &new_main);
+    forge.set_behind(&new_main, &head, 0);
+    // The retry path asks only how the base stands; that read files
+    // the new decision, and the hold then shows it.
+    assert!(!engine.base_clear("p", "o/r", "main").await.unwrap());
+    let second = engine
+        .holds(&ws)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|h| h.id.starts_with("red-main:"))
+        .expect("a new red-main hold");
+    assert_ne!(second.id, first.id);
+    engine
+        .answer(&ws, &second.id, "Merge anyway", "matt", None)
+        .await
+        .unwrap();
+    // The head is behind the new main, so it is rebased and waits;
+    // the rebased head then merges.
+    let rebased = match engine.merge_pull_request(&ws, "t1", url, None).await {
+        Err(EngineError::MergeRefused {
+            cause: RefusalCause::RebasedWaiting(head),
+            ..
+        }) => head,
+        other => panic!("expected a rebase wait, got {other:?}"),
+    };
+    forge.set_pull(
+        "o/r",
+        7,
+        PullHead {
+            sha: rebased.clone(),
+            branch: "quark/t1".into(),
+            base: "main".into(),
+            state: PullState::Open,
+        },
+    );
+    forge.set_checks(
+        &rebased,
+        vec![CheckRun::new(3, "ci", "completed", Some("success"))],
+        vec![],
+    );
+    forge.set_behind(&new_main, &rebased, 0);
+    engine
+        .merge_pull_request(&ws, "t1", url, None)
+        .await
+        .unwrap();
+    assert_eq!(state(&engine, &ws, "t1").await, TaskState::Done);
+}
+
 fn tmux_installed() -> bool {
     std::process::Command::new("tmux")
         .arg("-V")

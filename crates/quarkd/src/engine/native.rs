@@ -58,12 +58,15 @@ fn red_main_brief() -> quark_systems::DecisionBrief {
     quark_systems::DecisionBrief {
         context: Some(
             "Merges wait while main is red, except a change that fixes it. \
-             Overriding lets every green, verified pull request merge until main is green again."
+             Overriding lets every green, verified pull request merge until \
+             the named failures are repaired on main."
                 .into(),
         ),
         options: vec![quark_systems::DecisionOption {
             label: MERGE_ANYWAY.into(),
-            consequence: Some("Green pull requests merge until main is green.".into()),
+            consequence: Some(
+                "Green pull requests merge until the named failures are repaired.".into(),
+            ),
         }],
         asked_by: Some("merge guard".into()),
         ..Default::default()
@@ -588,7 +591,7 @@ impl EngineAdapter for NativeEngine {
             // green.
             if !answer.trim().to_lowercase().starts_with(MERGE_ANYWAY) {
                 return Err(EngineError::Invalid(format!(
-                    "answer \"{MERGE_ANYWAY}\" to override a red main; it clears when main is green"
+                    "answer \"{MERGE_ANYWAY}\" to override a red main; it clears when the named failures are repaired"
                 )));
             }
             return self.verify.override_red_main(key).await;

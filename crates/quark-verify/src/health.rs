@@ -260,7 +260,7 @@ pub fn status_outcome(state: &str) -> CheckOutcome {
 }
 
 /// The newest run of each check name.
-fn newest_runs(runs: &[CheckRun]) -> Vec<&CheckRun> {
+pub fn newest_runs(runs: &[CheckRun]) -> Vec<&CheckRun> {
     let mut by_name: BTreeMap<&str, &CheckRun> = BTreeMap::new();
     for run in runs {
         let key = run.name.as_deref().unwrap_or("");
@@ -274,47 +274,98 @@ fn newest_runs(runs: &[CheckRun]) -> Vec<&CheckRun> {
     by_name.into_values().collect()
 }
 
-/// Classify the checks on `tip`.
-pub fn classify(tip: &str, runs: &[CheckRun], statuses: &[CommitStatus]) -> HealthRead {
-    let mut red = BTreeSet::new();
-    let mut cancelled = BTreeSet::new();
-    let mut pending = false;
-    let mut any = false;
+/// What every newest run and status of one cleaned name says on a
+/// commit, together: [`classify`] and [`outcome_for_name`] both read
+/// this, so a name cannot mean one thing to the tip read and another
+/// to a history walk.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct NameState {
+    failed: bool,
+    pending: bool,
+    cancelled: bool,
+    passed: bool,
+}
+
+fn add_name_state(states: &mut BTreeMap<String, NameState>, name: String, outcome: CheckOutcome) {
+    let state = states.entry(name).or_default();
+    match outcome {
+        CheckOutcome::Failed => state.failed = true,
+        CheckOutcome::Running => state.pending = true,
+        CheckOutcome::Cancelled => state.cancelled = true,
+        CheckOutcome::Passed => state.passed = true,
+        _ => {}
+    }
+}
+
+fn name_states(runs: &[CheckRun], statuses: &[CommitStatus]) -> BTreeMap<String, NameState> {
+    let mut states: BTreeMap<String, NameState> = BTreeMap::new();
     for run in newest_runs(runs) {
         if run.is_dependabot() {
             continue;
         }
-        any = true;
-        let name = clean(run.name.as_deref().unwrap_or("(unnamed check)"));
-        match check_outcome(
-            run.status.as_deref().unwrap_or(""),
-            run.conclusion.as_deref(),
-        ) {
-            CheckOutcome::Failed => {
-                red.insert(name);
-            }
-            CheckOutcome::Cancelled => {
-                cancelled.insert(name);
-            }
-            CheckOutcome::Running => pending = true,
-            _ => {}
-        }
+        add_name_state(
+            &mut states,
+            clean(run.name.as_deref().unwrap_or("(unnamed check)")),
+            check_outcome(
+                run.status.as_deref().unwrap_or(""),
+                run.conclusion.as_deref(),
+            ),
+        );
     }
     for status in statuses {
         if status.context.as_deref().is_some_and(is_own_status) {
             continue;
         }
-        any = true;
-        let name = clean(status.context.as_deref().unwrap_or("(unnamed status)"));
-        match status_outcome(status.state.as_deref().unwrap_or("")) {
-            CheckOutcome::Failed => {
-                red.insert(name);
-            }
-            CheckOutcome::Cancelled => {
-                cancelled.insert(name);
-            }
-            CheckOutcome::Running => pending = true,
-            _ => {}
+        add_name_state(
+            &mut states,
+            clean(status.context.as_deref().unwrap_or("(unnamed status)")),
+            status_outcome(status.state.as_deref().unwrap_or("")),
+        );
+    }
+    states
+}
+
+/// The one judgment of `check` on one commit: every newest run and
+/// every status whose cleaned name is `check` counts together.
+/// Any failure makes it [`CheckOutcome::Failed`]; else a running or
+/// pending entry, or a cancelled one, says nothing yet; else a pass
+/// makes it [`CheckOutcome::Passed`]; else `None`.
+pub fn outcome_for_name(
+    runs: &[CheckRun],
+    statuses: &[CommitStatus],
+    check: &str,
+) -> Option<CheckOutcome> {
+    let states = name_states(runs, statuses);
+    let state = states.get(check)?;
+    if state.failed {
+        Some(CheckOutcome::Failed)
+    } else if state.pending {
+        Some(CheckOutcome::Running)
+    } else if state.cancelled {
+        Some(CheckOutcome::Cancelled)
+    } else if state.passed {
+        Some(CheckOutcome::Passed)
+    } else {
+        None
+    }
+}
+
+/// Classify the checks on `tip`.
+pub fn classify(tip: &str, runs: &[CheckRun], statuses: &[CommitStatus]) -> HealthRead {
+    let states = name_states(runs, statuses);
+    let mut red = BTreeSet::new();
+    let mut cancelled = BTreeSet::new();
+    let mut pending = false;
+    let any = !states.is_empty();
+    for (name, state) in &states {
+        if state.failed {
+            red.insert(name.clone());
+        }
+        if state.cancelled {
+            cancelled.insert(name.clone());
+        }
+        if state.pending {
+            pending = true;
         }
     }
     let state = if !red.is_empty() {
@@ -427,6 +478,36 @@ pub fn ran_checks(runs: &[CheckRun], statuses: &[CommitStatus]) -> (BTreeSet<Str
 
 fn clean(name: &str) -> String {
     name.replace(['\n', '\r'], " ")
+}
+
+/// A check name as [`classify`] records it, so a recorded name and a
+/// raw run name compare equal.
+pub fn clean_name(name: &str) -> String {
+    clean(name)
+}
+
+/// Whether a commit's checks may be remembered for history walks: the
+/// list is not empty, every newest run has finished, and none failed
+/// or was cancelled. A failed or cancelled run can be re-run on the
+/// same commit, and an empty list usually means no checks existed yet,
+/// so those commits are read again every time.
+pub fn checks_are_cacheable(runs: &[CheckRun], statuses: &[CommitStatus]) -> bool {
+    if runs.is_empty() && statuses.is_empty() {
+        return false;
+    }
+    let run_ok = newest_runs(runs).iter().all(|run| {
+        let outcome = check_outcome(
+            run.status.as_deref().unwrap_or(""),
+            run.conclusion.as_deref(),
+        );
+        outcome.is_finished() && !matches!(outcome, CheckOutcome::Failed | CheckOutcome::Cancelled)
+    });
+    run_ok
+        && statuses.iter().all(|s| {
+            let outcome = status_outcome(s.state.as_deref().unwrap_or(""));
+            outcome.is_finished()
+                && !matches!(outcome, CheckOutcome::Failed | CheckOutcome::Cancelled)
+        })
 }
 
 #[cfg(test)]
@@ -652,6 +733,76 @@ mod tests {
         assert_eq!(
             g.into_iter().collect::<Vec<_>>(),
             vec!["ci".to_string(), "ext".to_string()]
+        );
+    }
+
+    #[test]
+    fn one_name_judgment_agrees_with_classify_when_red() {
+        // Every run conclusion against every status state for one name:
+        // when classify calls the commit red for that name, the
+        // one-name judgment must say Failed, and never Passed.
+        let run_states = [
+            ("completed", Some("success")),
+            ("completed", Some("failure")),
+            ("completed", Some("skipped")),
+            ("completed", Some("neutral")),
+            ("completed", Some("cancelled")),
+            ("in_progress", None),
+            ("queued", None),
+        ];
+        let status_states = [
+            "success",
+            "failure",
+            "pending",
+            "neutral",
+            "skipped",
+            "cancelled",
+        ];
+        for (status, conclusion) in run_states {
+            for state in status_states {
+                let runs = vec![run(1, "x", status, conclusion)];
+                let statuses = vec![CommitStatus::new("x", state)];
+                let r = classify("t", &runs, &statuses);
+                let outcome = outcome_for_name(&runs, &statuses, "x");
+                if r.red.contains(&"x".to_string()) {
+                    assert_eq!(
+                        outcome,
+                        Some(CheckOutcome::Failed),
+                        "run {status}/{conclusion:?} status {state}: {r:?}"
+                    );
+                    assert_ne!(
+                        outcome,
+                        Some(CheckOutcome::Passed),
+                        "run {status}/{conclusion:?} status {state} while red: {r:?}"
+                    );
+                }
+            }
+        }
+        // A pass in one source and a failure in the other is Failed.
+        assert_eq!(
+            outcome_for_name(
+                &[run(1, "x", "completed", Some("success"))],
+                &[CommitStatus::new("x", "failure")],
+                "x"
+            ),
+            Some(CheckOutcome::Failed)
+        );
+        assert_eq!(
+            outcome_for_name(
+                &[run(1, "x", "completed", Some("failure"))],
+                &[CommitStatus::new("x", "success")],
+                "x"
+            ),
+            Some(CheckOutcome::Failed)
+        );
+        // Pending outranks a pass: says nothing yet.
+        assert_eq!(
+            outcome_for_name(
+                &[run(1, "x", "completed", Some("success"))],
+                &[CommitStatus::new("x", "pending")],
+                "x"
+            ),
+            Some(CheckOutcome::Running)
         );
     }
 }

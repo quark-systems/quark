@@ -12,12 +12,15 @@ use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use crate::forge::Forge;
-use crate::health::{classify, green_checks, ran_checks, skipped_checks};
+use crate::forge::{CommitDetail, Forge};
+use crate::health::{
+    checks_are_cacheable, classify, green_checks, ran_checks, skipped_checks, CheckOutcome,
+    CheckRun, CommitStatus,
+};
 use crate::kinds;
 use crate::rules::{
-    dispatch_decision, merge_decision, observe, Decision, DispatchFacts, Episode, Freshness,
-    MainStatus, MergeFacts, Observation, Reason,
+    dispatch_decision, merge_decision, observe, CheckFailure, Decision, DispatchFacts, Episode,
+    Freshness, MainStatus, MergeFacts, Observation, Reason,
 };
 
 /// Which repository and branch a Project merges into.
@@ -44,6 +47,11 @@ pub struct EpisodeChange {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Override {
     pub decision: String,
+    /// The failures the answer covered, pinned to their commits. Absent
+    /// in overrides recorded before the field existed: those are read as
+    /// covering whatever the episode held when they were answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failures: Option<Vec<CheckFailure>>,
 }
 
 /// Payload of a [`kinds::DECISION`] event: one native guard answer.
@@ -70,13 +78,22 @@ pub struct GuardDecision {
 /// an `opened` change, file it, and report the id with
 /// [`NativeGuard::decision_filed`]; the answer comes back through
 /// [`NativeGuard::answer`].
+/// What an answered decision covered: the `(check, commit)` failures
+/// it was asked about, pinned to their commits.
+type Coverage = BTreeSet<(String, String)>;
+/// Finished check runs per `(repo, sha)`, for history walks.
+type ChecksCache =
+    HashMap<(String, String), (Vec<CheckRun>, Vec<CommitStatus>, std::time::Instant)>;
+
 pub struct NativeGuard {
     forge: Arc<dyn Forge>,
     log: Arc<dyn EventLog>,
     host: HostId,
     targets: Mutex<HashMap<ProjectId, Target>>,
     episodes: Mutex<HashMap<(String, String), Episode>>,
-    answered: Mutex<HashSet<String>>,
+    /// Answered decision ids and the `(check, commit)` failures each
+    /// answer covered.
+    answered: Mutex<HashMap<String, Coverage>>,
     fix_main: Mutex<HashSet<TaskId>>,
     live: Mutex<HashSet<TaskId>>,
     /// Serializes read-advance-record so two callers never open one episode
@@ -84,6 +101,16 @@ pub struct NativeGuard {
     turn: tokio::sync::Mutex<()>,
     /// The pause before a merge reads the forge again after a failed read.
     read_pause: Duration,
+    /// Finished runs per `(repo, sha)`: a commit's checks never change
+    /// once every run has finished, so history walks reuse them.
+    checks_cache: Mutex<ChecksCache>,
+    /// First parent, subject and date per `(repo, sha)`, read together.
+    details: Mutex<HashMap<(String, String), CommitDetail>>,
+    /// When each branch was last read afresh for an open question, so
+    /// polling the question does not hammer the forge.
+    last_refresh: Mutex<HashMap<(String, String), std::time::Instant>>,
+    refresh_interval: Duration,
+    cache_age: Duration,
 }
 
 /// How many times a merge reads main and its head's freshness from the forge
@@ -93,10 +120,40 @@ const READ_ATTEMPTS: u32 = 3;
 /// A forge that dropped a request usually answers a moment later.
 const READ_PAUSE: Duration = Duration::from_secs(2);
 
+/// How far back a repair walk goes along first parents from the tip.
+/// A path-filtered check (the browser suite, main only, on `app/**`) may
+/// skip many commits before it runs again, but a repair that old is
+/// indistinguishable from the failure never having been seen again; 50
+/// first-parent steps covers weeks of main on a busy repo while bounding
+/// a walk to at most 50 cached-or-fresh check reads plus 50 parent reads.
+pub const HISTORY_LIMIT: usize = 50;
+/// How often an open red-main question re-reads main, at most.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+/// Bound on the finished-checks cache; past it the cache clears, so a
+/// long-lived daemon cannot grow it without limit.
+const CHECKS_CACHE_MAX: usize = 256;
+/// How long a question's background refresh may wait on the forge.
+const REFRESH_READ_LIMIT: Duration = Duration::from_secs(3);
+/// How long a cached list with no decisive run of the walked check
+/// may be trusted: the check may be created later on that commit.
+const CACHE_AGE: Duration = Duration::from_secs(5 * 60);
+
 fn now() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_default()
+}
+
+enum Walk {
+    Repaired,
+    StillFailing(String),
+    Unknown,
+}
+
+/// `check`'s outcome on one commit, by the one judgment
+/// [`crate::health::classify`] uses.
+fn outcome_for(runs: &[CheckRun], statuses: &[CommitStatus], check: &str) -> Option<CheckOutcome> {
+    crate::health::outcome_for_name(runs, statuses, check)
 }
 
 impl NativeGuard {
@@ -112,7 +169,25 @@ impl NativeGuard {
             live: Mutex::default(),
             turn: tokio::sync::Mutex::new(()),
             read_pause: READ_PAUSE,
+            checks_cache: Mutex::default(),
+            details: Mutex::default(),
+            last_refresh: Mutex::default(),
+            refresh_interval: REFRESH_INTERVAL,
+            cache_age: CACHE_AGE,
         }
+    }
+
+    /// How long a cached check list with no decisive run of the
+    /// walked check may be used before it is read again.
+    pub fn cache_within(mut self, age: Duration) -> Self {
+        self.cache_age = age;
+        self
+    }
+
+    /// Re-read main at most every `interval` while a question is open.
+    pub fn refresh_within(mut self, interval: Duration) -> Self {
+        self.refresh_interval = interval;
+        self
     }
 
     /// Pause `pause` before a merge reads the forge again after a failed
@@ -145,17 +220,42 @@ impl NativeGuard {
                             });
                         let mut eps = self.episodes.lock().unwrap();
                         match c.episode {
-                            Some(ep) => {
+                            Some(mut ep) => {
+                                ep.sync();
                                 eps.insert((c.repo, c.branch), ep);
                             }
                             None => {
-                                eps.remove(&(c.repo, c.branch));
+                                // The episode (and any override for it) is
+                                // over: an override never outlives its
+                                // failure, even across a restart.
+                                let key = (c.repo.clone(), c.branch.clone());
+                                if let Some(prev) = eps.remove(&key) {
+                                    if let Some(d) = prev.decision {
+                                        self.answered.lock().unwrap().remove(&d);
+                                    }
+                                }
                             }
                         }
                     }
                     kinds::OVERRIDE => {
                         let o: Override = e.decode()?;
-                        self.answered.lock().unwrap().insert(o.decision);
+                        let coverage = match o.failures {
+                            Some(fs) => fs.iter().map(CheckFailure::key).collect(),
+                            // An old override carries no failures: pin
+                            // it to the episode that held this decision
+                            // at this place in the log, synthesised
+                            // from its checks and commit. No such
+                            // episode covers nothing.
+                            None => self
+                                .episodes
+                                .lock()
+                                .unwrap()
+                                .values()
+                                .find(|e| e.decision.as_deref() == Some(o.decision.as_str()))
+                                .map(|e| e.failure_keys())
+                                .unwrap_or_default(),
+                        };
+                        self.answered.lock().unwrap().insert(o.decision, coverage);
                     }
                     _ => {}
                 }
@@ -193,6 +293,69 @@ impl NativeGuard {
             .cloned()
     }
 
+    /// The decision id filed for `ep`: `red-main-<first 12 of the
+    /// commit>-<short hash of the sorted failure pairs>`. Check names
+    /// never enter the id, and its length does not grow with the
+    /// number of failures. Old ids keep working: answering looks the
+    /// episode up by the id as filed.
+    pub fn decision_id(ep: &Episode) -> String {
+        let mut pairs: Vec<String> = ep
+            .failures()
+            .iter()
+            .map(|f| format!("{}\0{}", f.check, f.commit))
+            .collect();
+        pairs.sort();
+        // FNV-1a: stable across runs, enough to tell failure sets apart.
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in pairs.join("\n").bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        format!(
+            "red-main-{}-{:08x}",
+            &ep.commit[..ep.commit.len().min(12)],
+            hash
+        )
+    }
+
+    /// The open episode for `project`, re-reading main only when an
+    /// unanswered question is open and the last read was at least
+    /// `refresh_interval` ago. With no episode, or one whose decision
+    /// was answered, nothing is read at all. The refresh never waits
+    /// for a merge holding `turn`, and never waits for the forge past
+    /// `REFRESH_READ_LIMIT`: either way the last state answers, and
+    /// the attempt is throttled even when it fails or times out.
+    pub async fn refresh_episode(&self, project: &ProjectId) -> Result<Option<Episode>> {
+        let t = self.target(project)?;
+        let key = (t.repo.clone(), t.branch.clone());
+        let Some(ep) = self
+            .episodes
+            .lock()
+            .unwrap()
+            .get(&key)
+            .filter(|e| e.decision.as_ref().is_some_and(|d| !self.is_answered(d)))
+            .cloned()
+        else {
+            return Ok(self.episode(project));
+        };
+        if let Some(at) = self.last_refresh.lock().unwrap().get(&key) {
+            if at.elapsed() < self.refresh_interval {
+                return Ok(Some(ep));
+            }
+        }
+        let Ok(_turn) = self.turn.try_lock() else {
+            return Ok(Some(ep));
+        };
+        self.last_refresh
+            .lock()
+            .unwrap()
+            .insert(key.clone(), std::time::Instant::now());
+        match tokio::time::timeout(REFRESH_READ_LIMIT, self.observe_locked(project, &t)).await {
+            Ok(Ok((o, _tip))) => Ok(o.episode),
+            _ => Ok(Some(ep)),
+        }
+    }
+
     /// How the base branch `repo`/`branch` stands, from one read of its
     /// tip and checks: clear, red, red with a person overriding the
     /// episode, or unreadable. Advances the episode exactly as a merge
@@ -221,7 +384,7 @@ impl NativeGuard {
 
     /// Whether a person has answered `decision`.
     pub fn is_answered(&self, decision: &str) -> bool {
-        self.answered.lock().unwrap().contains(decision)
+        self.answered.lock().unwrap().contains_key(decision)
     }
 
     /// Record the decision filed for the open episode.
@@ -238,9 +401,22 @@ impl NativeGuard {
         self.save(project, &t, Some(ep), "decision").await
     }
 
-    /// A person answered `decision`: the guardrail is overridden until main
-    /// is green again.
+    /// A person answered `decision`: the override covers exactly the
+    /// failures the episode held for that decision, pinned to their
+    /// commits. It ends when those failures are repaired, and a new
+    /// failure asks again.
     pub async fn answer(&self, decision: &str) -> Result<()> {
+        let Some(failures) = self
+            .episodes
+            .lock()
+            .unwrap()
+            .values()
+            .find(|e| e.decision.as_deref() == Some(decision))
+            .map(|e| e.failures())
+        else {
+            return Err(CoreError::Invalid("this question is closed".into()));
+        };
+        let coverage: Coverage = failures.iter().map(CheckFailure::key).collect();
         let event = NewEvent::typed(
             self.host.clone(),
             ProjectId::engine(),
@@ -248,11 +424,27 @@ impl NativeGuard {
             kinds::OVERRIDE,
             &Override {
                 decision: decision.to_string(),
+                failures: Some(failures),
             },
         )?;
         self.log.append(event).await?;
-        self.answered.lock().unwrap().insert(decision.to_string());
+        self.answered
+            .lock()
+            .unwrap()
+            .insert(decision.to_string(), coverage);
         Ok(())
+    }
+
+    /// Whether `decision`'s override covers every failure in `keys`.
+    /// Coverage is always a real set: restore pins an old override
+    /// without recorded failures to the episode that held its
+    /// decision, so an unanswered decision covers nothing.
+    fn covers(&self, decision: &str, keys: &BTreeSet<(String, String)>) -> bool {
+        self.answered
+            .lock()
+            .unwrap()
+            .get(decision)
+            .is_some_and(|covered| keys.is_subset(covered))
     }
 
     /// Mark `task` as dispatched with the fix-main flag.
@@ -302,6 +494,12 @@ impl NativeGuard {
 
     /// Read main and advance its episode: the observation, and main's tip
     /// or why the forge read failed. Call with `turn` held.
+    ///
+    /// A readable tip is reconciled per failing check against the tip's
+    /// first-parent history ([`Self::reconcile`]): a check counts as
+    /// repaired only when the newest decisive run of it, walking back
+    /// from the tip to where it failed, passed. An unreadable tip keeps
+    /// the episode as it stood.
     async fn observe_locked(
         &self,
         project: &ProjectId,
@@ -309,8 +507,8 @@ impl NativeGuard {
     ) -> Result<(Observation, std::result::Result<String, CoreError>)> {
         let read = async {
             let tip = self.forge.branch_tip(&t.repo, &t.branch).await?;
-            let (runs, statuses) = self.forge.checks(&t.repo, &tip).await?;
-            Ok::<_, CoreError>(classify(&tip, &runs, &statuses))
+            let checks = self.forge.checks(&t.repo, &tip).await?;
+            Ok::<_, CoreError>((tip, checks))
         }
         .await;
         let prev = self
@@ -319,10 +517,24 @@ impl NativeGuard {
             .unwrap()
             .get(&(t.repo.clone(), t.branch.clone()))
             .cloned();
-        let answered = self.answered.lock().unwrap().clone();
-        let o = observe(prev.clone(), read.as_ref().ok(), &now(), |d| {
-            answered.contains(d)
-        });
+        let o = match &read {
+            Ok((tip, (runs, statuses))) => {
+                let health = classify(tip, runs, statuses);
+                self.reconcile(prev.clone(), &health, runs, statuses, t)
+                    .await
+            }
+            Err(_) => {
+                let answered = self.answered.lock().unwrap().clone();
+                observe(prev.clone(), None, &now(), |d| answered.contains_key(d))
+            }
+        };
+        if o.closed {
+            if let Some(prev) = &prev {
+                if let Some(d) = &prev.decision {
+                    self.answered.lock().unwrap().remove(d);
+                }
+            }
+        }
         if o.episode != prev {
             let change = if o.opened {
                 "opened"
@@ -333,7 +545,252 @@ impl NativeGuard {
             };
             self.save(project, t, o.episode.clone(), change).await?;
         }
-        Ok((o, read.map(|r| r.tip)))
+        Ok((o, read.map(|(tip, _)| tip)))
+    }
+
+    /// Advance `prev` by a readable `health` read of `tip`, walking
+    /// first-parent history for each recorded failure.
+    async fn reconcile(
+        &self,
+        prev: Option<Episode>,
+        health: &crate::health::HealthRead,
+        runs: &[CheckRun],
+        statuses: &[CommitStatus],
+        t: &Target,
+    ) -> Observation {
+        use crate::health::HealthState;
+        let Some(prev) = prev else {
+            if health.state == HealthState::Red {
+                let mut failures = Vec::new();
+                for check in &health.red {
+                    failures.push(self.failure_at(&t.repo, check, &health.tip, None).await);
+                }
+                let mut ep = Episode {
+                    since: now(),
+                    commit: health.tip.clone(),
+                    checks: health.red.clone(),
+                    failures,
+                    tip: Some(health.tip.clone()),
+                    unverified: Vec::new(),
+                    decision: None,
+                    fix_task: None,
+                };
+                ep.sync();
+                return Observation {
+                    status: MainStatus::Red,
+                    episode: Some(ep),
+                    opened: true,
+                    closed: false,
+                };
+            }
+            return Observation {
+                status: MainStatus::Clear,
+                episode: None,
+                opened: false,
+                closed: false,
+            };
+        };
+        let mut prev = prev;
+        prev.sync();
+        let prev_failures = prev.failures();
+        let mut kept: Vec<CheckFailure> = Vec::new();
+        let mut unverified: Vec<String> = Vec::new();
+        // Every recorded failure walks from the tip, including one
+        // failing on the tip itself: the walk tells a failure that
+        // never passed from one that failed again after a pass.
+        for f in &prev_failures {
+            match self.walk(&t.repo, &health.tip, runs, statuses, f).await {
+                Walk::Repaired => {}
+                Walk::StillFailing(c) => {
+                    kept.push(self.failure_at(&t.repo, &f.check, &c, Some(f)).await);
+                }
+                Walk::Unknown => {
+                    unverified.push(f.check.clone());
+                    kept.push(f.clone());
+                }
+            }
+        }
+        if health.state == HealthState::Red {
+            // A check red on the tip just read is never dropped by
+            // the walk: add it by comparing with the failures kept,
+            // not with the previous ones.
+            for check in &health.red {
+                if !kept.iter().any(|f| &f.check == check) {
+                    kept.push(self.failure_at(&t.repo, check, &health.tip, None).await);
+                }
+            }
+        }
+        if kept.is_empty() {
+            return Observation {
+                status: MainStatus::Clear,
+                episode: None,
+                opened: false,
+                closed: true,
+            };
+        }
+        kept.sort_by(|a, b| a.check.cmp(&b.check));
+        let mut ep = prev.clone();
+        ep.failures = kept;
+        ep.tip = Some(health.tip.clone());
+        ep.unverified = unverified;
+        ep.sync();
+        // Keep a decision while every current failure is one it
+        // covers (answered) or one it was filed for (unanswered, so a
+        // set that only got smaller keeps its question). A failure
+        // outside that set asks again.
+        if let Some(d) = &ep.decision {
+            let keep = if self.is_answered(d) {
+                self.covers(d, &ep.failure_keys())
+            } else {
+                ep.failure_keys().is_subset(&prev.failure_keys())
+            };
+            if !keep {
+                // File the new set's decision in this same event, so a
+                // base-only read (no merge attempt) still asks. The
+                // new id cannot be answered: decision ids hash the
+                // sorted failure pairs, so an id is answered only for
+                // exactly the set it was filed for, and restore
+                // replays the same deterministic ids.
+                ep.decision = Some(Self::decision_id(&ep));
+            }
+        }
+        let status = match &ep.decision {
+            Some(d) if self.covers(d, &ep.failure_keys()) => MainStatus::Overridden,
+            _ => MainStatus::Red,
+        };
+        Observation {
+            status,
+            episode: Some(ep),
+            opened: false,
+            closed: false,
+        }
+    }
+
+    /// A failure of `check` at `commit`, with title and date when the
+    /// forge answers; `reuse` supplies them when the commit is unchanged.
+    async fn failure_at(
+        &self,
+        repo: &str,
+        check: &str,
+        commit: &str,
+        reuse: Option<&CheckFailure>,
+    ) -> CheckFailure {
+        if let Some(r) = reuse.filter(|r| r.commit == commit) {
+            return r.clone();
+        }
+        let mut f = CheckFailure::new(check.to_string(), commit.to_string());
+        if let Ok(d) = self.commit_detail(repo, commit).await {
+            if !d.subject.is_empty() {
+                f.title = Some(d.subject);
+            }
+            f.at = d.date;
+        }
+        f
+    }
+
+    /// One commit's parent, subject and date, read together and cached.
+    async fn commit_detail(&self, repo: &str, sha: &str) -> Result<CommitDetail> {
+        let key = (repo.to_string(), sha.to_string());
+        if let Some(d) = self.details.lock().unwrap().get(&key).cloned() {
+            return Ok(d);
+        }
+        let d = self.forge.commit_detail(repo, sha).await?;
+        self.details.lock().unwrap().insert(key, d.clone());
+        Ok(d)
+    }
+
+    async fn first_parent(&self, repo: &str, sha: &str) -> Result<Option<String>> {
+        Ok(self.commit_detail(repo, sha).await?.parent)
+    }
+
+    async fn checks_cached(
+        &self,
+        repo: &str,
+        sha: &str,
+        check: &str,
+    ) -> Result<(Vec<CheckRun>, Vec<CommitStatus>)> {
+        let key = (repo.to_string(), sha.to_string());
+        if let Some((runs, statuses, read_at)) =
+            self.checks_cache.lock().unwrap().get(&key).cloned()
+        {
+            // A pass of the walked check stays as it is. Without a
+            // decisive run the check may be created later on this
+            // commit, so the entry is trusted only for `cache_age`.
+            if outcome_for(&runs, &statuses, check) == Some(CheckOutcome::Passed)
+                || read_at.elapsed() < self.cache_age
+            {
+                return Ok((runs, statuses));
+            }
+        }
+        let c = self.forge.checks(repo, sha).await?;
+        // Remember only a non-empty, finished, all-passing set: a
+        // failed or cancelled run can be re-run on the same commit,
+        // and an empty list may predate the checks being created.
+        if checks_are_cacheable(&c.0, &c.1) {
+            let mut cache = self.checks_cache.lock().unwrap();
+            if cache.len() >= CHECKS_CACHE_MAX {
+                cache.clear();
+            }
+            cache.insert(key, (c.0.clone(), c.1.clone(), std::time::Instant::now()));
+        }
+        Ok(c)
+    }
+
+    /// Walk first parents from `tip` back to (and including) the
+    /// recorded failing commit. A pass anywhere newer than it repairs
+    /// it. Failures with no pass between them and the recorded commit
+    /// are the same failure, pinned where it was; a failure after a
+    /// pass is a new one, pinned to the first failing commit after
+    /// that pass. Anything unreadable, or the history limit, is
+    /// `Unknown`: the recorded failure stands, unverified.
+    async fn walk(
+        &self,
+        repo: &str,
+        tip: &str,
+        tip_runs: &[CheckRun],
+        tip_statuses: &[CommitStatus],
+        failure: &CheckFailure,
+    ) -> Walk {
+        let mut current = tip.to_string();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut failures_after_pass: Vec<String> = Vec::new();
+        for _ in 0..HISTORY_LIMIT {
+            if !seen.insert(current.clone()) {
+                return Walk::Unknown;
+            }
+            let (runs, statuses) = if current == tip {
+                (tip_runs.to_vec(), tip_statuses.to_vec())
+            } else {
+                match self.checks_cached(repo, &current, &failure.check).await {
+                    Ok(c) => c,
+                    Err(_) => return Walk::Unknown,
+                }
+            };
+            match outcome_for(&runs, &statuses, &failure.check) {
+                Some(CheckOutcome::Passed) => {
+                    return if failures_after_pass.is_empty() {
+                        Walk::Repaired
+                    } else {
+                        // Oldest failing commit after this pass.
+                        Walk::StillFailing(failures_after_pass.last().unwrap().clone())
+                    };
+                }
+                Some(CheckOutcome::Failed) => failures_after_pass.push(current.clone()),
+                _ => {}
+            }
+            if current == failure.commit {
+                return if failures_after_pass.is_empty() {
+                    Walk::Unknown
+                } else {
+                    Walk::StillFailing(failure.commit.clone())
+                };
+            }
+            match self.first_parent(repo, &current).await {
+                Ok(Some(parent)) => current = parent,
+                _ => return Walk::Unknown,
+            }
+        }
+        Walk::Unknown
     }
 
     /// Whether `change` may merge, with the rule that decided. The trait's
@@ -996,5 +1453,1188 @@ mod tests {
         );
         assert_eq!(guard.current_target(&p).unwrap(), target);
         assert_eq!(guard.episode(&p).unwrap(), episode);
+    }
+
+    fn sha(c: char) -> String {
+        c.to_string().repeat(40)
+    }
+    fn run(id: u64, name: &str, status: &str, conclusion: Option<&str>) -> CheckRun {
+        CheckRun::new(id, name, status, conclusion)
+    }
+    #[tokio::test]
+    async fn a_path_filtered_check_repaired_before_a_cancelled_tip_opens_no_question() {
+        let (forge, _log, guard, p) = setup();
+        let (red, mid, tip) = (sha('a'), sha('b'), sha('c'));
+        forge.set_tip("acme/app", "main", &red);
+        forge.set_checks(
+            &red,
+            vec![
+                run(1, "browser", "completed", Some("failure")),
+                run(2, "ci", "completed", Some("success")),
+            ],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        forge.set_parent(&tip, Some(&mid));
+        forge.set_parent(&mid, Some(&red));
+        forge.set_checks(
+            &mid,
+            vec![
+                run(3, "browser", "completed", Some("success")),
+                run(4, "ci", "completed", Some("success")),
+            ],
+            vec![],
+        );
+        forge.set_tip("acme/app", "main", &tip);
+        forge.set_checks(
+            &tip,
+            vec![
+                run(5, "browser", "completed", Some("cancelled")),
+                run(6, "ci", "completed", Some("success")),
+            ],
+            vec![],
+        );
+        // The cancelled tip says nothing; the pass two commits back repairs it.
+        assert_eq!(guard.main_health(&p).await.unwrap(), MainHealth::Green);
+        assert!(guard.episode(&p).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_green_tip_without_the_failing_check_stays_red() {
+        let (forge, _log, guard, p) = setup();
+        let (red, tip) = (sha('a'), sha('d'));
+        forge.set_tip("acme/app", "main", &red);
+        forge.set_checks(
+            &red,
+            vec![run(1, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        forge.set_parent(&tip, Some(&red));
+        forge.set_tip("acme/app", "main", &tip);
+        forge.set_checks(
+            &tip,
+            vec![run(2, "ci", "completed", Some("success"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        let before = forge.reads();
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        // Second read reuses the cached parent but re-reads the
+        // failing commit: failed runs are not cached, so a re-run
+        // there can still repair it.
+        assert_eq!(forge.reads() - before, 3);
+    }
+
+    #[tokio::test]
+    async fn a_check_repaired_two_commits_ago_is_green() {
+        let (forge, _log, guard, p) = setup();
+        let (red, fixed, mid, tip) = (sha('a'), sha('e'), sha('f'), sha('1'));
+        forge.set_tip("acme/app", "main", &red);
+        forge.set_checks(
+            &red,
+            vec![run(1, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        forge.set_parent(&tip, Some(&mid));
+        forge.set_parent(&mid, Some(&fixed));
+        forge.set_parent(&fixed, Some(&red));
+        forge.set_checks(
+            &fixed,
+            vec![run(2, "browser", "completed", Some("success"))],
+            vec![],
+        );
+        forge.set_checks(
+            &mid,
+            vec![run(3, "ci", "completed", Some("success"))],
+            vec![],
+        );
+        forge.set_checks(
+            &tip,
+            vec![run(4, "ci", "completed", Some("success"))],
+            vec![],
+        );
+        forge.set_tip("acme/app", "main", &tip);
+        assert_eq!(guard.main_health(&p).await.unwrap(), MainHealth::Green);
+        assert!(guard.episode(&p).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_same_check_failing_again_after_an_override_asks_again() {
+        let (forge, _log, guard, p) = setup();
+        let (red, fixed, again) = (sha('a'), sha('e'), sha('2'));
+        forge.set_tip("acme/app", "main", &red);
+        forge.set_checks(
+            &red,
+            vec![run(1, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_behind(&red, HEAD, 0);
+        let c = change(&p, "t1");
+        assert!(!guard.may_merge(&c, &passed(HEAD)).await.unwrap().allowed());
+        guard.decision_filed(&p, "d1").await.unwrap();
+        guard.answer("d1").await.unwrap();
+        assert!(guard.may_merge(&c, &passed(HEAD)).await.unwrap().allowed());
+        forge.set_parent(&fixed, Some(&red));
+        forge.set_checks(
+            &fixed,
+            vec![run(2, "browser", "completed", Some("success"))],
+            vec![],
+        );
+        forge.set_tip("acme/app", "main", &fixed);
+        assert_eq!(guard.main_health(&p).await.unwrap(), MainHealth::Green);
+        assert!(!guard.is_answered("d1"));
+        forge.set_parent(&again, Some(&fixed));
+        forge.set_checks(
+            &again,
+            vec![run(3, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_tip("acme/app", "main", &again);
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        let ep = guard.episode(&p).unwrap();
+        assert_eq!((ep.decision.is_none(), ep.commit), (true, again));
+    }
+
+    #[tokio::test]
+    async fn another_check_failing_during_an_override_asks_again() {
+        let (forge, _log, guard, p) = setup();
+        let (red, tip) = (sha('a'), sha('3'));
+        forge.set_tip("acme/app", "main", &red);
+        forge.set_checks(
+            &red,
+            vec![run(1, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        guard.decision_filed(&p, "d1").await.unwrap();
+        guard.answer("d1").await.unwrap();
+        forge.set_parent(&tip, Some(&red));
+        forge.set_checks(
+            &tip,
+            vec![run(2, "ci", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_tip("acme/app", "main", &tip);
+        // browser still fails (older decisive run), ci is new: not overridden.
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        let ep = guard.episode(&p).unwrap();
+        // A new decision for the new set is filed in the same event,
+        // and it is not answered.
+        let new = ep.decision.clone().expect("a new decision is filed");
+        assert_ne!(new, "d1");
+        assert!(!guard.is_answered(&new));
+        assert_eq!(ep.checks, vec!["browser", "ci"]);
+    }
+
+    #[tokio::test]
+    async fn an_override_survives_a_pending_tip() {
+        let (forge, _log, guard, p) = setup();
+        let (red, tip) = (sha('a'), sha('4'));
+        forge.set_tip("acme/app", "main", &red);
+        forge.set_checks(
+            &red,
+            vec![run(1, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_behind(&red, HEAD, 0);
+        let c = change(&p, "t1");
+        assert!(!guard.may_merge(&c, &passed(HEAD)).await.unwrap().allowed());
+        guard.decision_filed(&p, "d1").await.unwrap();
+        guard.answer("d1").await.unwrap();
+        forge.set_parent(&tip, Some(&red));
+        forge.set_behind(&tip, HEAD, 0);
+        forge.set_checks(&tip, vec![run(2, "browser", "in_progress", None)], vec![]);
+        forge.set_tip("acme/app", "main", &tip);
+        // Pending says nothing yet; the older failure still stands, and the
+        // override covers exactly it.
+        assert!(guard.may_merge(&c, &passed(HEAD)).await.unwrap().allowed());
+    }
+
+    #[tokio::test]
+    async fn unreadable_forge_keeps_an_open_episode() {
+        let (forge, _log, guard, p) = setup();
+        forge.set_tip("acme/app", "main", RED);
+        forge.set_checks(
+            RED,
+            vec![run(1, "ci", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        forge.fail_reads(usize::MAX);
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        assert!(guard.episode(&p).is_some());
+    }
+
+    #[tokio::test]
+    async fn an_old_recorded_episode_and_override_survive_a_restart() {
+        let forge = Arc::new(FakeForge::new());
+        let log = Arc::new(MemoryEventLog::new());
+        let p = ProjectId::from("p");
+        let ep = Episode {
+            since: "t0".into(),
+            commit: RED.into(),
+            checks: vec!["browser".into()],
+            failures: Vec::new(),
+            tip: None,
+            unverified: Vec::new(),
+            decision: Some("old-d".into()),
+            fix_task: None,
+        };
+        log.append(
+            NewEvent::typed(
+                "h".into(),
+                p.clone(),
+                None,
+                kinds::RED_MAIN,
+                &EpisodeChange {
+                    repo: "acme/app".into(),
+                    branch: "main".into(),
+                    episode: Some(ep),
+                    change: "decision".into(),
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        log.append(
+            NewEvent::typed(
+                "h".into(),
+                ProjectId::engine(),
+                None,
+                kinds::OVERRIDE,
+                &Override {
+                    decision: "old-d".into(),
+                    failures: None,
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let guard = NativeGuard::new(forge, log, "h".into());
+        guard.set_target(
+            p.clone(),
+            Target {
+                repo: "acme/app".into(),
+                branch: "main".into(),
+            },
+        );
+        guard.restore().await.unwrap();
+        let ep = guard.episode(&p).unwrap();
+        assert_eq!(ep.failures()[0].key(), ("browser".into(), RED.into()));
+        assert!(guard.is_answered("old-d"));
+    }
+
+    #[tokio::test]
+    async fn an_open_question_closes_by_itself_when_main_is_repaired() {
+        let (forge, _log, mut guard, p) = setup();
+        guard = guard.refresh_within(Duration::ZERO);
+        let (red, fixed) = (sha('a'), sha('e'));
+        forge.set_tip("acme/app", "main", &red);
+        forge.set_checks(
+            &red,
+            vec![run(1, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        guard.decision_filed(&p, "d1").await.unwrap();
+        forge.set_parent(&fixed, Some(&red));
+        forge.set_checks(
+            &fixed,
+            vec![run(2, "browser", "completed", Some("success"))],
+            vec![],
+        );
+        forge.set_tip("acme/app", "main", &fixed);
+        assert_eq!(guard.refresh_episode(&p).await.unwrap(), None);
+        assert!(guard.episode(&p).is_none());
+    }
+
+    // -- Round 2: A (question reads), B (cache), C (override scope), E, G, I --
+
+    #[tokio::test]
+    async fn refresh_episode_reads_nothing_without_an_open_question() {
+        let (forge, _log, guard, p) = setup();
+        let before = forge.reads();
+        for _ in 0..20 {
+            assert_eq!(guard.refresh_episode(&p).await.unwrap(), None);
+        }
+        assert_eq!(forge.reads() - before, 0);
+        // Green main: still nothing.
+        forge.set_tip("acme/app", "main", RED);
+        forge.set_checks(
+            RED,
+            vec![run(1, "ci", "completed", Some("success"))],
+            vec![],
+        );
+        let before = forge.reads();
+        for _ in 0..20 {
+            assert_eq!(guard.refresh_episode(&p).await.unwrap(), None);
+        }
+        assert_eq!(forge.reads() - before, 0);
+        // Overridden: nothing either.
+        forge.set_checks(
+            RED,
+            vec![run(2, "ci", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        guard.decision_filed(&p, "d1").await.unwrap();
+        guard.answer("d1").await.unwrap();
+        let before = forge.reads();
+        for _ in 0..20 {
+            assert!(guard.refresh_episode(&p).await.unwrap().is_some());
+        }
+        assert_eq!(forge.reads() - before, 0);
+    }
+
+    #[tokio::test]
+    async fn refresh_episode_reads_once_within_the_interval() {
+        let (forge, _log, guard, p) = setup();
+        forge.set_tip("acme/app", "main", RED);
+        forge.set_checks(
+            RED,
+            vec![run(1, "ci", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        guard.decision_filed(&p, "d1").await.unwrap();
+        let before = forge.reads();
+        for _ in 0..20 {
+            assert!(guard.refresh_episode(&p).await.unwrap().is_some());
+        }
+        // One read: tip and checks.
+        assert_eq!(forge.reads() - before, 2);
+    }
+
+    #[tokio::test]
+    async fn a_slow_forge_does_not_hold_up_the_question() {
+        let (forge, _log, guard, p) = setup();
+        forge.set_tip("acme/app", "main", RED);
+        forge.set_checks(
+            RED,
+            vec![run(1, "ci", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        guard.decision_filed(&p, "d1").await.unwrap();
+        forge.slow(Duration::from_secs(10));
+        let started = std::time::Instant::now();
+        let ep = guard.refresh_episode(&p).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "waited {:?}",
+            started.elapsed()
+        );
+        // The last state answers, and the failed/slow attempt throttles.
+        assert_eq!(ep.unwrap().decision.as_deref(), Some("d1"));
+        let before = forge.reads();
+        assert!(guard.refresh_episode(&p).await.unwrap().is_some());
+        assert_eq!(forge.reads() - before, 0);
+    }
+
+    #[tokio::test]
+    async fn a_rerun_on_the_red_commit_under_a_newer_tip_repairs_it() {
+        let (forge, _log, guard, p) = setup();
+        let (red, tip) = (sha('a'), sha('d'));
+        forge.set_tip("acme/app", "main", &red);
+        forge.set_checks(
+            &red,
+            vec![run(1, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        forge.set_parent(&tip, Some(&red));
+        forge.set_checks(
+            &tip,
+            vec![run(2, "ci", "completed", Some("success"))],
+            vec![],
+        );
+        forge.set_tip("acme/app", "main", &tip);
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        // The job is re-run on the same commit and passes.
+        forge.set_checks(
+            &red,
+            vec![run(3, "browser", "completed", Some("success"))],
+            vec![],
+        );
+        assert_eq!(guard.main_health(&p).await.unwrap(), MainHealth::Green);
+        assert!(guard.episode(&p).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_empty_check_list_first_is_not_remembered() {
+        let (forge, _log, guard, p) = setup();
+        let (red, tip) = (sha('a'), sha('d'));
+        forge.set_tip("acme/app", "main", &red);
+        forge.set_checks(
+            &red,
+            vec![run(1, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        forge.set_parent(&tip, Some(&red));
+        forge.set_checks(
+            &tip,
+            vec![run(2, "ci", "completed", Some("success"))],
+            vec![],
+        );
+        forge.set_tip("acme/app", "main", &tip);
+        // First read of the red commit comes back empty: unreadable.
+        forge.set_checks(&red, vec![], vec![]);
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        // Then it fails again, then passes.
+        forge.set_checks(
+            &red,
+            vec![run(3, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        forge.set_checks(
+            &red,
+            vec![run(4, "browser", "completed", Some("success"))],
+            vec![],
+        );
+        assert_eq!(guard.main_health(&p).await.unwrap(), MainHealth::Green);
+    }
+
+    #[tokio::test]
+    async fn an_override_keeps_a_repaired_failure_and_asks_for_a_new_one() {
+        let (forge, _log, guard, p) = setup();
+        let (red, tip) = (sha('a'), sha('d'));
+        forge.set_tip("acme/app", "main", &red);
+        forge.set_checks(
+            &red,
+            vec![
+                run(1, "browser", "completed", Some("failure")),
+                run(2, "ci", "completed", Some("failure")),
+            ],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        guard.decision_filed(&p, "d1").await.unwrap();
+        guard.answer("d1").await.unwrap();
+        // browser passes on the tip, ci still fails: only ci remains,
+        // and the override still covers it.
+        forge.set_parent(&tip, Some(&red));
+        forge.set_checks(
+            &tip,
+            vec![
+                run(3, "browser", "completed", Some("success")),
+                run(4, "ci", "completed", Some("failure")),
+            ],
+            vec![],
+        );
+        forge.set_tip("acme/app", "main", &tip);
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        let ep = guard.episode(&p).unwrap();
+        assert_eq!(
+            (ep.decision.as_deref(), ep.checks),
+            (Some("d1"), vec!["ci".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn the_same_check_failing_again_without_a_pass_is_the_same_failure() {
+        let (forge, _log, guard, p) = setup();
+        let (red, again) = (sha('a'), sha('d'));
+        forge.set_tip("acme/app", "main", &red);
+        forge.set_checks(
+            &red,
+            vec![run(1, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        guard.decision_filed(&p, "d1").await.unwrap();
+        guard.answer("d1").await.unwrap();
+        // Fails again on a newer commit, no pass in between: still
+        // the covered failure, pinned where it was.
+        forge.set_parent(&again, Some(&red));
+        forge.set_checks(
+            &again,
+            vec![run(2, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_tip("acme/app", "main", &again);
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        let ep = guard.episode(&p).unwrap();
+        assert_eq!((ep.decision.as_deref(), ep.commit), (Some("d1"), red));
+    }
+
+    #[tokio::test]
+    async fn fail_pass_fail_asks_again_pinned_to_the_new_failure() {
+        let (forge, _log, guard, p) = setup();
+        let (red, fixed, again) = (sha('a'), sha('e'), sha('d'));
+        forge.set_tip("acme/app", "main", &red);
+        forge.set_checks(
+            &red,
+            vec![run(1, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        guard.decision_filed(&p, "d1").await.unwrap();
+        guard.answer("d1").await.unwrap();
+        forge.set_parent(&fixed, Some(&red));
+        forge.set_checks(
+            &fixed,
+            vec![run(2, "browser", "completed", Some("success"))],
+            vec![],
+        );
+        forge.set_parent(&again, Some(&fixed));
+        forge.set_checks(
+            &again,
+            vec![run(3, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_tip("acme/app", "main", &again);
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        let ep = guard.episode(&p).unwrap();
+        let new = ep.decision.clone().expect("a new decision is filed");
+        assert_ne!(new, "d1");
+        assert!(!guard.is_answered(&new));
+        assert_eq!(ep.commit, again);
+    }
+
+    #[test]
+    fn decision_id_is_short_and_stable_for_a_failure_set() {
+        let mut ep = Episode {
+            since: "t".into(),
+            commit: sha('a'),
+            checks: vec!["Analyze (rust)".into()],
+            failures: vec![CheckFailure::new("Analyze (rust)", sha('a'))],
+            tip: None,
+            unverified: Vec::new(),
+            decision: None,
+            fix_task: None,
+        };
+        let id = NativeGuard::decision_id(&ep);
+        assert!(
+            id.starts_with(&format!("red-main-{}-", &sha('a')[..12])),
+            "{id}"
+        );
+        assert!(!id.contains("Analyze"), "{id}");
+        assert!(id.len() < 40, "{id}");
+        assert_eq!(id, NativeGuard::decision_id(&ep));
+        ep.failures[0].commit = sha('b');
+        ep.commit = sha('b');
+        assert_ne!(id, NativeGuard::decision_id(&ep));
+    }
+
+    #[tokio::test]
+    async fn answering_a_closed_question_is_refused() {
+        let (_forge, _log, guard, _p) = setup();
+        let err = guard.answer("no-such-decision").await.unwrap_err();
+        assert!(err.to_string().contains("this question is closed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_29_december_sequence_opens_no_question() {
+        // browser fails on A, passes on B (B never read while it was
+        // the tip), then D with a cancelled iOS job: no question.
+        let (forge, _log, guard, p) = setup();
+        let (a, b, c, d) = (sha('a'), sha('b'), sha('c'), sha('d'));
+        forge.set_tip("acme/app", "main", &a);
+        forge.set_checks(
+            &a,
+            vec![
+                run(1, "browser", "completed", Some("failure")),
+                run(2, "ci", "completed", Some("success")),
+            ],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        forge.set_parent(&b, Some(&a));
+        forge.set_checks(
+            &b,
+            vec![
+                run(3, "browser", "completed", Some("success")),
+                run(4, "ci", "completed", Some("success")),
+            ],
+            vec![],
+        );
+        forge.set_parent(&c, Some(&b));
+        forge.set_checks(&c, vec![run(5, "ci", "completed", Some("success"))], vec![]);
+        forge.set_parent(&d, Some(&c));
+        forge.set_checks(
+            &d,
+            vec![
+                run(6, "ios", "completed", Some("cancelled")),
+                run(7, "ci", "completed", Some("success")),
+            ],
+            vec![],
+        );
+        forge.set_tip("acme/app", "main", &d);
+        assert_eq!(guard.main_health(&p).await.unwrap(), MainHealth::Green);
+        assert!(guard.episode(&p).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_29_december_second_half_asks_again() {
+        // Overridden for A; browser passes on B, fails on C; tip D is
+        // green without a browser run: red again, and asked again.
+        let (forge, _log, guard, p) = setup();
+        let (a, b, c, d) = (sha('a'), sha('b'), sha('c'), sha('d'));
+        forge.set_tip("acme/app", "main", &a);
+        forge.set_checks(
+            &a,
+            vec![run(1, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        guard.decision_filed(&p, "d1").await.unwrap();
+        guard.answer("d1").await.unwrap();
+        forge.set_parent(&b, Some(&a));
+        forge.set_checks(
+            &b,
+            vec![run(2, "browser", "completed", Some("success"))],
+            vec![],
+        );
+        // B is never read while it is the tip.
+        forge.set_parent(&c, Some(&b));
+        forge.set_checks(
+            &c,
+            vec![run(3, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_parent(&d, Some(&c));
+        forge.set_checks(&d, vec![run(4, "ci", "completed", Some("success"))], vec![]);
+        forge.set_tip("acme/app", "main", &d);
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        let ep = guard.episode(&p).unwrap();
+        let new = ep.decision.clone().expect("a new decision is filed");
+        assert_ne!(new, "d1");
+        assert!(!guard.is_answered(&new));
+        assert_eq!(ep.commit, c);
+    }
+
+    // -- Round 3 --
+
+    #[tokio::test]
+    async fn base_standing_alone_files_a_new_decision_for_a_new_failure() {
+        let (forge, _log, guard, p) = setup();
+        let (red, tip) = (sha('a'), sha('b'));
+        forge.set_tip("acme/app", "main", &red);
+        forge.set_checks(
+            &red,
+            vec![run(1, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        guard.decision_filed(&p, "d1").await.unwrap();
+        guard.answer("d1").await.unwrap();
+        // A new failure appears; only a base question runs, no merge.
+        forge.set_parent(&tip, Some(&red));
+        forge.set_checks(
+            &tip,
+            vec![run(2, "ci", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_tip("acme/app", "main", &tip);
+        assert_eq!(
+            guard.base_standing(&p, "acme/app", "main").await.unwrap(),
+            MainStatus::Red
+        );
+        let ep = guard.episode(&p).unwrap();
+        let new = ep.decision.clone().expect("a new decision is filed");
+        assert_ne!(new, "d1");
+        assert!(!guard.is_answered(&new));
+        assert_eq!(ep.checks, vec!["browser", "ci"]);
+    }
+
+    #[tokio::test]
+    async fn a_cached_list_without_the_check_is_read_again_after_its_age() {
+        let (forge, _log, mut guard, p) = setup();
+        guard = guard.cache_within(Duration::ZERO);
+        let (a, b, c) = (sha('a'), sha('b'), sha('c'));
+        forge.set_tip("acme/app", "main", &a);
+        forge.set_checks(
+            &a,
+            vec![run(1, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        forge.set_parent(&b, Some(&a));
+        forge.set_checks(&b, vec![run(2, "ci", "completed", Some("success"))], vec![]);
+        forge.set_parent(&c, Some(&b));
+        forge.set_checks(&c, vec![run(3, "ci", "completed", Some("success"))], vec![]);
+        forge.set_tip("acme/app", "main", &c);
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        // browser is created on B later and passes: past the age, B
+        // is read again and main is green.
+        forge.set_checks(
+            &b,
+            vec![
+                run(4, "ci", "completed", Some("success")),
+                run(5, "browser", "completed", Some("success")),
+            ],
+            vec![],
+        );
+        assert_eq!(guard.main_health(&p).await.unwrap(), MainHealth::Green);
+        assert!(guard.episode(&p).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_cached_list_without_the_check_is_not_read_again_within_its_age() {
+        let (forge, _log, guard, p) = setup();
+        let (a, b, c) = (sha('a'), sha('b'), sha('c'));
+        forge.set_tip("acme/app", "main", &a);
+        forge.set_checks(
+            &a,
+            vec![run(1, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        forge.set_parent(&b, Some(&a));
+        forge.set_checks(&b, vec![run(2, "ci", "completed", Some("success"))], vec![]);
+        forge.set_parent(&c, Some(&b));
+        forge.set_checks(&c, vec![run(3, "ci", "completed", Some("success"))], vec![]);
+        forge.set_tip("acme/app", "main", &c);
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        let before = forge.reads();
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        // Tip and checks, plus the recorded failing commit re-read
+        // (failed runs are not cached); B is not read again.
+        assert_eq!(forge.reads() - before, 3);
+    }
+
+    fn old_form_log() -> (Arc<FakeForge>, Arc<MemoryEventLog>, ProjectId) {
+        let forge = Arc::new(FakeForge::new());
+        let log = Arc::new(MemoryEventLog::new());
+        (forge, log, ProjectId::from("p"))
+    }
+
+    #[tokio::test]
+    async fn an_old_override_still_covers_its_episode_after_a_restart() {
+        let (forge, log, p) = old_form_log();
+        let ep = Episode {
+            since: "t0".into(),
+            commit: RED.into(),
+            checks: vec!["browser".into()],
+            failures: Vec::new(),
+            tip: None,
+            unverified: Vec::new(),
+            decision: Some("old-d".into()),
+            fix_task: None,
+        };
+        log.append(
+            NewEvent::typed(
+                "h".into(),
+                p.clone(),
+                None,
+                kinds::RED_MAIN,
+                &EpisodeChange {
+                    repo: "acme/app".into(),
+                    branch: "main".into(),
+                    episode: Some(ep),
+                    change: "decision".into(),
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        log.append(
+            NewEvent::typed(
+                "h".into(),
+                ProjectId::engine(),
+                None,
+                kinds::OVERRIDE,
+                &Override {
+                    decision: "old-d".into(),
+                    failures: None,
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let guard = NativeGuard::new(forge.clone(), log, "h".into());
+        guard.set_target(
+            p.clone(),
+            Target {
+                repo: "acme/app".into(),
+                branch: "main".into(),
+            },
+        );
+        guard.restore().await.unwrap();
+        forge.set_tip("acme/app", "main", RED);
+        forge.set_checks(
+            RED,
+            vec![run(1, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_behind(RED, HEAD, 0);
+        // Overridden for exactly that failure: a merge goes through.
+        assert!(guard
+            .may_merge(&change(&p, "t1"), &passed(HEAD))
+            .await
+            .unwrap()
+            .allowed());
+    }
+
+    #[tokio::test]
+    async fn an_old_override_does_not_cover_a_new_check() {
+        let (forge, log, p) = old_form_log();
+        let (red, tip) = (sha('a'), sha('b'));
+        let ep = Episode {
+            since: "t0".into(),
+            commit: red.clone(),
+            checks: vec!["browser".into()],
+            failures: Vec::new(),
+            tip: None,
+            unverified: Vec::new(),
+            decision: Some("old-d".into()),
+            fix_task: None,
+        };
+        log.append(
+            NewEvent::typed(
+                "h".into(),
+                p.clone(),
+                None,
+                kinds::RED_MAIN,
+                &EpisodeChange {
+                    repo: "acme/app".into(),
+                    branch: "main".into(),
+                    episode: Some(ep),
+                    change: "decision".into(),
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        log.append(
+            NewEvent::typed(
+                "h".into(),
+                ProjectId::engine(),
+                None,
+                kinds::OVERRIDE,
+                &Override {
+                    decision: "old-d".into(),
+                    failures: None,
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let guard = NativeGuard::new(forge.clone(), log, "h".into());
+        guard.set_target(
+            p.clone(),
+            Target {
+                repo: "acme/app".into(),
+                branch: "main".into(),
+            },
+        );
+        guard.restore().await.unwrap();
+        forge.set_tip("acme/app", "main", &red);
+        forge.set_checks(
+            &red,
+            vec![run(1, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_parent(&tip, Some(&red));
+        forge.set_checks(
+            &tip,
+            vec![run(2, "ci", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_tip("acme/app", "main", &tip);
+        assert_eq!(
+            guard.base_standing(&p, "acme/app", "main").await.unwrap(),
+            MainStatus::Red
+        );
+        let ep = guard.episode(&p).unwrap();
+        let new = ep.decision.clone().expect("a new decision is filed");
+        assert_ne!(new, "old-d");
+        assert!(!guard.is_answered(&new));
+        assert_eq!(ep.checks, vec!["browser", "ci"]);
+    }
+
+    #[tokio::test]
+    async fn an_old_override_fail_pass_fail_asks_again() {
+        let (forge, log, p) = old_form_log();
+        let (a, b, c) = (sha('a'), sha('b'), sha('c'));
+        let ep = Episode {
+            since: "t0".into(),
+            commit: a.clone(),
+            checks: vec!["browser".into()],
+            failures: Vec::new(),
+            tip: None,
+            unverified: Vec::new(),
+            decision: Some("old-d".into()),
+            fix_task: None,
+        };
+        log.append(
+            NewEvent::typed(
+                "h".into(),
+                p.clone(),
+                None,
+                kinds::RED_MAIN,
+                &EpisodeChange {
+                    repo: "acme/app".into(),
+                    branch: "main".into(),
+                    episode: Some(ep),
+                    change: "decision".into(),
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        log.append(
+            NewEvent::typed(
+                "h".into(),
+                ProjectId::engine(),
+                None,
+                kinds::OVERRIDE,
+                &Override {
+                    decision: "old-d".into(),
+                    failures: None,
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let guard = NativeGuard::new(forge.clone(), log, "h".into());
+        guard.set_target(
+            p.clone(),
+            Target {
+                repo: "acme/app".into(),
+                branch: "main".into(),
+            },
+        );
+        guard.restore().await.unwrap();
+        forge.set_tip("acme/app", "main", &a);
+        forge.set_checks(
+            &a,
+            vec![run(1, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_parent(&b, Some(&a));
+        forge.set_checks(
+            &b,
+            vec![run(2, "browser", "completed", Some("success"))],
+            vec![],
+        );
+        forge.set_parent(&c, Some(&b));
+        forge.set_checks(
+            &c,
+            vec![run(3, "browser", "completed", Some("failure"))],
+            vec![],
+        );
+        forge.set_tip("acme/app", "main", &c);
+        assert_eq!(
+            guard.base_standing(&p, "acme/app", "main").await.unwrap(),
+            MainStatus::Red
+        );
+        let ep = guard.episode(&p).unwrap();
+        let new = ep.decision.clone().expect("a new decision is filed");
+        assert_ne!(new, "old-d");
+        assert!(!guard.is_answered(&new));
+        assert_eq!(ep.commit, c);
+    }
+
+    // -- Round 4: one judgment for a name on one commit --
+
+    #[tokio::test]
+    async fn a_passing_run_and_a_failing_status_stay_red_until_the_status_passes() {
+        let (forge, _log, guard, p) = setup();
+        forge.set_tip("acme/app", "main", RED);
+        forge.set_checks(
+            RED,
+            vec![run(1, "x", "completed", Some("success"))],
+            vec![CommitStatus::new("x", "failure")],
+        );
+        for _ in 0..3 {
+            assert!(matches!(
+                guard.main_health(&p).await.unwrap(),
+                MainHealth::Red { .. }
+            ));
+        }
+        assert!(guard.episode(&p).is_some());
+        forge.set_checks(
+            RED,
+            vec![run(1, "x", "completed", Some("success"))],
+            vec![CommitStatus::new("x", "success")],
+        );
+        assert_eq!(guard.main_health(&p).await.unwrap(), MainHealth::Green);
+        assert!(guard.episode(&p).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_passing_status_and_a_failing_run_stay_red_until_the_run_passes() {
+        let (forge, _log, guard, p) = setup();
+        forge.set_tip("acme/app", "main", RED);
+        forge.set_checks(
+            RED,
+            vec![run(1, "x", "completed", Some("failure"))],
+            vec![CommitStatus::new("x", "success")],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        forge.set_checks(
+            RED,
+            vec![run(2, "x", "completed", Some("success"))],
+            vec![CommitStatus::new("x", "success")],
+        );
+        assert_eq!(guard.main_health(&p).await.unwrap(), MainHealth::Green);
+    }
+
+    #[tokio::test]
+    async fn a_pass_and_a_pending_status_in_the_middle_do_not_repair() {
+        let (forge, _log, guard, p) = setup();
+        let (a, b, c) = (sha('a'), sha('b'), sha('c'));
+        forge.set_tip("acme/app", "main", &a);
+        forge.set_checks(&a, vec![run(1, "x", "completed", Some("failure"))], vec![]);
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        forge.set_parent(&b, Some(&a));
+        forge.set_checks(
+            &b,
+            vec![run(2, "x", "completed", Some("success"))],
+            vec![CommitStatus::new("x", "pending")],
+        );
+        forge.set_parent(&c, Some(&b));
+        forge.set_checks(&c, vec![run(3, "ci", "completed", Some("success"))], vec![]);
+        forge.set_tip("acme/app", "main", &c);
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        forge.set_checks(
+            &b,
+            vec![run(2, "x", "completed", Some("success"))],
+            vec![CommitStatus::new("x", "success")],
+        );
+        assert_eq!(guard.main_health(&p).await.unwrap(), MainHealth::Green);
+    }
+
+    #[tokio::test]
+    async fn two_raw_names_that_clean_to_the_same_are_one_red_check() {
+        let (forge, _log, guard, p) = setup();
+        forge.set_tip("acme/app", "main", RED);
+        forge.set_checks(
+            RED,
+            vec![
+                run(1, "a\nb", "completed", Some("success")),
+                run(2, "a b", "completed", Some("failure")),
+            ],
+            vec![],
+        );
+        assert!(matches!(
+            guard.main_health(&p).await.unwrap(),
+            MainHealth::Red { .. }
+        ));
+        assert_eq!(guard.episode(&p).unwrap().checks, vec!["a b"]);
     }
 }

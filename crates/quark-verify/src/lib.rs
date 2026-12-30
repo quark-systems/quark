@@ -20,7 +20,7 @@ mod merge;
 mod pipeline;
 pub mod rules;
 
-pub use forge::{FakeForge, Forge, GhForge, MergeMethod, PullHead, PullState};
+pub use forge::{CommitDetail, FakeForge, Forge, GhForge, MergeMethod, PullHead, PullState};
 pub use guard::{EpisodeChange, GuardDecision, NativeGuard, Override, Target};
 pub use merge::{
     default_recheck_exempt, BaseClosed, GuardedMerge, LandRequest, Landing, MergeHeld,
@@ -31,6 +31,7 @@ pub use pipeline::{
     JourneysGate, NativePipeline, PipelineTarget, RebasedRecorder, RepoGates, GATES_SCHEMA,
     LEGACY_GATES_SCHEMA,
 };
+pub use rules::CheckFailure;
 
 /// Event kinds this crate owns (prefix `verify`).
 pub mod kinds {

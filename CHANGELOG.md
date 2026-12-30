@@ -58,6 +58,7 @@ page lists every merged pull request.
 - When a finished task's issue still has open child issues, Quark now waits for them and closes it after the last one closes, instead of trying a close that Beads refuses every few minutes.
 - The iPhone and iPad app no longer shows its sign-in screen, with every connection gone, after a notification started it while the device was locked. Signing in there also replaced the other connections.
 - Pages start afresh after you sign in again in the app; typed drafts are kept.
+- Main is no longer called red hours after a failing check has passed on a later commit, and a person's "merge anyway" now covers only the failures named, so a new failure asks again.
 - Reading the stored events now skips types this version does not know and keeps going. So going back to a Quark with this change after a newer one stored an event of a new type no longer breaks the event stream.
 - A worker in review that was lost while still working on a message is now started again by itself, with its conversation and the unanswered message, instead of being left parked with nobody to wake it.
 - The clean-up of deleted Clusters now goes on in tables of any size, round by round through the whole table.
