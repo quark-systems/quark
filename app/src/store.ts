@@ -826,7 +826,7 @@ export async function checkStream(opts: { sessionCheck?: boolean } = {}): Promis
   // The interval tick is not an occasion: the sign-in check runs on focus,
   // visibility and online, and before a reconnect, never while idle.
   const gen = generation;
-  if (opts.sessionCheck !== false) await checkWebSession();
+  if (opts.sessionCheck !== false) await checkWebSession({ event: true });
   // A fresh start begun by the check above is a new generation: this tick
   // belongs to the old one and must not go on with it.
   if (gen !== generation) return;
@@ -977,6 +977,7 @@ async function probeAndReconnect(gen: number) {
 
 async function connect(cursor: number | null) {
   const gen = generation;
+  // This check before the event stream must stay: after a new sign-in it is a new ask, also when the one in start() shared an ask from before it.
   await checkWebSession();
   if (gen !== generation) return;
   within(socketTo("/v1/events" + (cursor === null ? "" : `?cursor=${cursor}`)), STREAM_WAIT_MS, "Signing in to the event stream")
