@@ -58,6 +58,21 @@ struct SlowHost {
     fail_ready_always: Arc<Mutex<bool>>,
     /// How many host-ready calls have been made.
     ready_attempts: Arc<Mutex<usize>>,
+    /// How many `prepare` calls have been made, by worktree folder
+    /// name (e.g. `wt-t1`): a recovery or wake job has started when
+    /// its task's count rises, before the slow step holds it.
+    prepare_calls: Arc<Mutex<BTreeMap<String, usize>>>,
+}
+
+impl SlowHost {
+    fn prepare_count(&self, task: &str) -> usize {
+        self.prepare_calls
+            .lock()
+            .unwrap()
+            .get(&format!("wt-{task}"))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 async fn maybe_slow(host: &SlowHost, step: SlowStep) {
@@ -138,9 +153,19 @@ impl HostPlace for SlowHost {
     async fn prepare(
         &self,
         _manifest: &quark_core::HarnessManifest,
-        _folder: &std::path::Path,
+        folder: &std::path::Path,
         _env: &BTreeMap<String, String>,
     ) -> Result<Option<bool>> {
+        // Count on entry, before the slow step: the call proves a job
+        // for this task is under way even while it is still held.
+        if let Some(name) = folder.file_name().and_then(|n| n.to_str()) {
+            *self
+                .prepare_calls
+                .lock()
+                .unwrap()
+                .entry(name.to_string())
+                .or_insert(0) += 1;
+        }
         if *self.panic_prepare.lock().unwrap() {
             panic!("prepare blew up");
         }
@@ -303,6 +328,7 @@ async fn slow_setup(
         fail_ready_once: Arc::new(Mutex::new(false)),
         fail_ready_always: Arc::new(Mutex::new(false)),
         ready_attempts: Arc::new(Mutex::new(0)),
+        prepare_calls: Arc::new(Mutex::new(BTreeMap::new())),
     });
     let pty = Arc::new(PtySupervisor::new());
     let sessions: Arc<dyn SessionBackend> = Arc::new(SlowSessions {
@@ -453,8 +479,11 @@ async fn cancelling_during_a_wake_job_leaves_no_worker() {
 
 /// A limit does not stop recovery: every worker of a full Project
 /// that crashes together comes back, and a limit lowered below their
-/// number does not leave them dead. The slow host step keeps the
-/// jobs running long enough to see both were started by one pass.
+/// number does not leave them dead. The slow `Prepare` step holds
+/// each recovery job long enough to prove, per task, that its own
+/// job was started while the other's was still under way: the
+/// `prepare` count for each task rises before the step holds it,
+/// and neither task has a new generation yet at that point.
 async fn all_crashed_workers_come_back(max_before: Option<usize>, lower_after: bool) {
     let env = Env::new();
     let mut config = env.config();
@@ -471,54 +500,72 @@ async fn all_crashed_workers_come_back(max_before: Option<usize>, lower_after: b
         fail_ready_once: Arc::new(Mutex::new(false)),
         fail_ready_always: Arc::new(Mutex::new(false)),
         ready_attempts: Arc::new(Mutex::new(0)),
+        prepare_calls: Arc::new(Mutex::new(BTreeMap::new())),
     });
     let pty = Arc::new(PtySupervisor::new());
     let sup = env
         .supervisor_with(pty.clone(), config)
         .await
         .with_hosts(Arc::new(OneSlowHost {
-            place: host,
+            place: host.clone(),
             connected: Arc::new(Mutex::new(true)),
         }));
-    let mut sessions = Vec::new();
+    // Spawn both and prove both are running before anything dies:
+    // no message is sent, so no task can report `done` and leave
+    // review with no open round, where no recovery would be needed.
+    let mut generations = Vec::new();
     for task in ["t1", "t2"] {
         let (p, t) = ids(task);
         let mut req = env.request(task);
         req.assignment.host = Some(HostId::from("m1"));
         sup.spawn(req).await.unwrap();
-        sup.steer(&p, &t, "ship it", None).await.unwrap();
-        sessions.push(sup.task(&p, &t).unwrap().1.current.unwrap().session);
+        generations.push(sup.task(&p, &t).unwrap().1.current.unwrap());
     }
+    eventually("both workers running", async || {
+        sup.tick().await.unwrap();
+        ["t1", "t2"].iter().all(|task| {
+            let (p, t) = ids(task);
+            let (record, worker) = sup.task(&p, &t).unwrap();
+            record.state == quark_systems::TaskState::Running
+                && worker.current.is_some_and(|g| g.exited.is_none())
+        })
+    })
+    .await;
+    let baseline: Vec<usize> = ["t1", "t2"]
+        .iter()
+        .map(|task| host.prepare_count(task))
+        .collect();
     if lower_after {
         sup.with_worker_limit(Arc::new(FixedLimit(1)));
     }
-    // Both sessions die; one pass must start both recovery jobs.
-    for s in &sessions {
-        pty.kill(s).await.unwrap();
+    // Both sessions die; a pass must start both recovery jobs.
+    for gen in &generations {
+        pty.kill(&gen.session).await.unwrap();
     }
-    // A killed session may take a pass to be noticed; tick until
-    // both recovery jobs are under way, then stop ticking.
-    for _ in 0..3 {
+    // A killed session may take a pass to be noticed: wait, by
+    // polling, until each task's own `prepare` has been entered
+    // while neither task has yet a new generation, so both jobs
+    // are under way at the same time and neither has finished.
+    // A task whose job was not started never raises its count.
+    eventually("both recovery jobs under way", async || {
         sup.tick().await.unwrap();
-    }
-    // Each task's job is running (slow prepare): a steer waits for
-    // it instead of returning at once. A task with no job would not.
-    // Both steers at once: each waits on its own job, so each must
-    // take at least the slow step's time. A task with no job would
-    // return at once.
-    let started = std::time::Instant::now();
-    let (p1, t1) = ids("t1");
-    let (p2, t2) = ids("t2");
-    let (a, b) = tokio::join!(
-        tokio::time::timeout(Duration::from_secs(5), sup.steer(&p1, &t1, "again", None)),
-        tokio::time::timeout(Duration::from_secs(5), sup.steer(&p2, &t2, "again", None)),
-    );
-    assert!(a.is_ok() && b.is_ok());
-    assert!(
-        started.elapsed() >= Duration::from_secs(1),
-        "recovery jobs were not both started by the pass"
-    );
-    for task in ["t1", "t2"] {
+        ["t1", "t2"]
+            .iter()
+            .zip(&baseline)
+            .zip(&generations)
+            .all(|((task, &base), gen)| {
+                let (p, t) = ids(task);
+                host.prepare_count(task) > base
+                    && sup
+                        .task(&p, &t)
+                        .unwrap()
+                        .1
+                        .current
+                        .is_some_and(|g| g.id == gen.id)
+            })
+    })
+    .await;
+    for (task, gen) in ["t1", "t2"].into_iter().zip(&generations) {
         let (p, t) = ids(task);
         eventually("worker recovered", async || {
             sup.tick().await.unwrap();
@@ -526,7 +573,7 @@ async fn all_crashed_workers_come_back(max_before: Option<usize>, lower_after: b
                 .unwrap()
                 .1
                 .current
-                .is_some_and(|g| g.exited.is_none())
+                .is_some_and(|g| g.exited.is_none() && g.id != gen.id)
         })
         .await;
     }
@@ -571,6 +618,7 @@ async fn a_job_in_another_project_takes_no_room() {
         fail_ready_once: Arc::new(Mutex::new(false)),
         fail_ready_always: Arc::new(Mutex::new(false)),
         ready_attempts: Arc::new(Mutex::new(0)),
+        prepare_calls: Arc::new(Mutex::new(BTreeMap::new())),
     });
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
@@ -634,6 +682,7 @@ async fn a_panicking_wake_job_is_retried_not_left_running() {
         fail_ready_once: Arc::new(Mutex::new(false)),
         fail_ready_always: Arc::new(Mutex::new(false)),
         ready_attempts: Arc::new(Mutex::new(0)),
+        prepare_calls: Arc::new(Mutex::new(BTreeMap::new())),
     });
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
@@ -714,6 +763,7 @@ async fn reopen_after_runtime_shutdown(after_create: bool) {
                     fail_ready_once: Arc::new(Mutex::new(false)),
                     fail_ready_always: Arc::new(Mutex::new(false)),
                     ready_attempts: Arc::new(Mutex::new(0)),
+                    prepare_calls: Arc::new(Mutex::new(BTreeMap::new())),
                 });
                 let sessions: Arc<dyn SessionBackend> = Arc::new(SlowSessions {
                     inner: pty.clone(),
@@ -802,6 +852,7 @@ async fn reopen_after_runtime_shutdown(after_create: bool) {
                 fail_ready_once: Arc::new(Mutex::new(false)),
                 fail_ready_always: Arc::new(Mutex::new(false)),
                 ready_attempts: Arc::new(Mutex::new(0)),
+                prepare_calls: Arc::new(Mutex::new(BTreeMap::new())),
             }),
             connected: Arc::new(Mutex::new(true)),
         }));
@@ -872,6 +923,7 @@ async fn a_failed_relist_records_no_exit() {
         fail_ready_once: Arc::new(Mutex::new(false)),
         fail_ready_always: Arc::new(Mutex::new(false)),
         ready_attempts: Arc::new(Mutex::new(0)),
+        prepare_calls: Arc::new(Mutex::new(BTreeMap::new())),
     });
     let pty = Arc::new(PtySupervisor::new());
     let sessions: Arc<dyn SessionBackend> = Arc::new(SlowSessions {
@@ -935,6 +987,7 @@ async fn a_parked_worker_nobody_needs_starts_no_job() {
         fail_ready_once: Arc::new(Mutex::new(false)),
         fail_ready_always: Arc::new(Mutex::new(false)),
         ready_attempts: Arc::new(Mutex::new(0)),
+        prepare_calls: Arc::new(Mutex::new(BTreeMap::new())),
     });
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
@@ -998,6 +1051,7 @@ async fn wake_now_wakes_after_a_job_that_found_no_need() {
         fail_ready_once: Arc::new(Mutex::new(false)),
         fail_ready_always: Arc::new(Mutex::new(false)),
         ready_attempts: Arc::new(Mutex::new(0)),
+        prepare_calls: Arc::new(Mutex::new(BTreeMap::new())),
     });
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
@@ -1058,6 +1112,7 @@ async fn a_steer_during_the_retry_wait_wakes_at_once() {
         unknown_session: Arc::new(Mutex::new(false)),
         fail_ready_always: Arc::new(Mutex::new(false)),
         ready_attempts: Arc::new(Mutex::new(0)),
+        prepare_calls: Arc::new(Mutex::new(BTreeMap::new())),
     });
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
@@ -1112,6 +1167,7 @@ async fn a_host_coming_back_does_not_wait_out_the_retry_wait() {
         fail_ready_once: fail_ready_once.clone(),
         fail_ready_always: Arc::new(Mutex::new(false)),
         ready_attempts: Arc::new(Mutex::new(0)),
+        prepare_calls: Arc::new(Mutex::new(BTreeMap::new())),
     });
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
@@ -1178,6 +1234,7 @@ async fn a_connected_host_that_keeps_failing_waits_longer_each_time() {
         fail_ready_once: Arc::new(Mutex::new(false)),
         fail_ready_always: fail_ready_always.clone(),
         ready_attempts: ready_attempts.clone(),
+        prepare_calls: Arc::new(Mutex::new(BTreeMap::new())),
     });
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
@@ -1248,6 +1305,7 @@ async fn crashed_host_worker_held(
         fail_ready_once: Arc::new(Mutex::new(false)),
         fail_ready_always: Arc::new(Mutex::new(false)),
         ready_attempts: Arc::new(Mutex::new(0)),
+        prepare_calls: Arc::new(Mutex::new(BTreeMap::new())),
     });
     let pty = Arc::new(PtySupervisor::new());
     let hang_kill = Arc::new(Mutex::new(false));
@@ -1556,6 +1614,7 @@ async fn another_tasks_report_does_not_stop_a_failing_wake() {
         fail_ready_once: Arc::new(Mutex::new(false)),
         fail_ready_always: Arc::new(Mutex::new(false)),
         ready_attempts: Arc::new(Mutex::new(0)),
+        prepare_calls: Arc::new(Mutex::new(BTreeMap::new())),
     });
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
@@ -1634,6 +1693,7 @@ async fn a_late_done_during_a_failing_wake_stays_in_review() {
         fail_ready_once: Arc::new(Mutex::new(false)),
         fail_ready_always: Arc::new(Mutex::new(false)),
         ready_attempts: ready_attempts.clone(),
+        prepare_calls: Arc::new(Mutex::new(BTreeMap::new())),
     });
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
