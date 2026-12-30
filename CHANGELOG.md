@@ -6,6 +6,12 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
+## Unreleased
+
+### Fixed
+
+- A worker's header keeps room for its title and no longer draws the pull request link over the agent's name, in a narrow panel and in an expanded worker in a narrow window; there the work pane gives way so that the terminal stays usable.
+
 ## 0.5.0-beta.6
 
 This version is mostly about workers: messages and workers that hung now carry on, a queued task can be cancelled, and Quark records who or what started each agent. It also adds an audit log and changes how Quark Cloud deletes Clusters.
