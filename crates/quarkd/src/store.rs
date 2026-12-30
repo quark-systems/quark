@@ -1111,6 +1111,7 @@ impl Store {
                             cleared_at: None,
                             host: None,
                             parked_at,
+                            process_only: et.process_only.clone(),
                             // A finished task has no worker to warn about.
                             warnings: if et.state.is_finished() {
                                 Vec::new()
@@ -1142,10 +1143,10 @@ impl Store {
                                  started_by_subject, started_by_name, started_by_proof,
                                  accountable_source, accountable_issuer, accountable_subject,
                                  accountable_name, accountable_proof, provenance_device_id,
-                                 started_by_id, accountable_id)
+                                 started_by_id, accountable_id, process_only)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
                                  ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26,
-                                 ?27, ?28, ?29, ?30)",
+                                 ?27, ?28, ?29, ?30, ?31)",
                             params![
                                 task.id,
                                 task.project_id,
@@ -1177,6 +1178,7 @@ impl Store {
                                 task_pending_device,
                                 pending_started_by_columns.4.as_deref(),
                                 pending_accountable_columns.4.as_deref(),
+                                serde_json::to_string(&task.process_only).unwrap_or_default(),
                             ],
                         )?;
                         record_task_pull_requests(tx, &task.id, et)?;
@@ -1226,7 +1228,8 @@ impl Store {
                             || old.pull_request_url != pull_request_url
                             || old.cleared_at != cleared_at
                             || old.parked_at != parked_at
-                            || old.warnings != warnings;
+                            || old.warnings != warnings
+                            || old.process_only != et.process_only;
                         // The worktree is not part of the API's task, so a
                         // move alone updates the row without an event.
                         tx.execute(
@@ -1258,13 +1261,15 @@ impl Store {
                             cleared_at,
                             parked_at,
                             warnings,
+                            process_only: et.process_only.clone(),
                             updated_at: now,
                             ..old.clone()
                         };
                         tx.execute(
                             "UPDATE tasks SET title = ?2, kind = ?3, state = ?4, state_note = ?5,
                                  harness = ?6, pull_request_url = ?7, updated_at = ?8,
-                                 cleared_at = ?9, parked_at = ?10, warnings = ?11
+                                 cleared_at = ?9, parked_at = ?10, warnings = ?11,
+                                 process_only = ?12
                              WHERE id = ?1",
                             params![
                                 task.id,
@@ -1278,6 +1283,7 @@ impl Store {
                                 task.cleared_at,
                                 task.parked_at,
                                 serde_json::to_string(&task.warnings).unwrap_or_default(),
+                                serde_json::to_string(&task.process_only).unwrap_or_default(),
                             ],
                         )?;
                         append_event(
@@ -2873,14 +2879,16 @@ const TASK_COLUMNS: &str = "id, project_id, title, kind, state, state_note, harn
                             started_by_kind, started_by_ref, started_by_issuer, started_by_subject, \
                             started_by_name, started_by_proof, accountable_source, \
                             accountable_issuer, accountable_subject, accountable_name, \
-                            accountable_proof, provenance_device_id, started_by_id, accountable_id";
+                            accountable_proof, provenance_device_id, started_by_id, accountable_id, \
+                            process_only";
 const TASK_SELECT: &str = "SELECT id, project_id, title, kind, state, state_note, harness, \
                            pull_request_url, created_at, updated_at, account_id, failovers, \
                            COALESCE(model_seen, model), branch, cleared_at, host, parked_at, warnings, \
                            started_by_kind, started_by_ref, started_by_issuer, started_by_subject, \
                            started_by_name, started_by_proof, accountable_source, \
                            accountable_issuer, accountable_subject, accountable_name, \
-                           accountable_proof, provenance_device_id, started_by_id, accountable_id \
+                           accountable_proof, provenance_device_id, started_by_id, accountable_id, \
+                           process_only \
                            FROM tasks";
 
 fn task_from_row(r: &Row) -> rusqlite::Result<Task> {
@@ -2916,6 +2924,10 @@ fn task_from_row_at(r: &Row, i: usize) -> rusqlite::Result<Task> {
         .unwrap_or_default(),
         started_by: attribution::started_by_from_row_at(r, i + 18, i + 30)?,
         accountable: attribution::accountable_from_row_at(r, i + 24, i + 31)?,
+        process_only: serde_json::from_str::<quark_systems::ProcessOnly>(
+            &r.get::<_, Option<String>>(i + 32)?.unwrap_or_default(),
+        )
+        .unwrap_or_default(),
     })
 }
 
@@ -3238,10 +3250,39 @@ mod tests {
             unanswered_since: None,
             steer_working_since: None,
             parked_at: None,
+            process_only: quark_systems::ProcessOnly::unknown(),
+            started_at: None,
             warnings: Vec::new(),
             session_ended: false,
             terminal: None,
         }
+    }
+
+    #[test]
+    fn a_snapshot_carries_how_the_worker_was_started() {
+        let store = Store::open_in_memory().unwrap();
+        let p = project(&store);
+        let mut et = engine_task("a", TaskState::Running);
+        et.process_only = quark_systems::ProcessOnly::fallback("no bubblewrap".into());
+        store
+            .apply_snapshot(&p.id, &FleetSnapshot { tasks: vec![et] })
+            .unwrap();
+        let t = store.list_tasks(&p.id).unwrap().remove(0);
+        assert_eq!(
+            t.process_only.state,
+            quark_systems::ProcessOnlyState::Fallback
+        );
+        assert_eq!(t.process_only.reason.as_deref(), Some("no bubblewrap"));
+        // A later snapshot with the setting off replaces it.
+        let mut et = engine_task("a", TaskState::Running);
+        et.process_only = quark_systems::ProcessOnly::off();
+        store
+            .apply_snapshot(&p.id, &FleetSnapshot { tasks: vec![et] })
+            .unwrap();
+        assert_eq!(
+            store.list_tasks(&p.id).unwrap()[0].process_only.state,
+            quark_systems::ProcessOnlyState::Off
+        );
     }
 
     fn entry(kind: &str, note: &str) -> StatusEntry {

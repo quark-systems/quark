@@ -24353,6 +24353,24 @@
           }
         }
       },
+      "ProcessOnly": {
+        "type": "object",
+        "description": "How the task's current worker, or the last one when it has ended,\nwas started, with the reason when it fell back to running without\nits own process list although the setting was on. `reason` is\npresent only for `fallback`.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/ProcessOnlyState"
+          }
+        }
+      },
       "ProcessOnlySetting": {
         "type": "object",
         "description": "The setting as the API reads and writes it.",
@@ -24365,6 +24383,16 @@
             "description": "Wrap workers started on this machine in their own PID\nnamespace. Linux only; off by default."
           }
         }
+      },
+      "ProcessOnlyState": {
+        "type": "string",
+        "description": "How the task's current worker, or the last one when it has ended,\nwas started with respect to its own process list (the process-only\nwrapper): wrapped in it, started without it because the setting\nwas off, started without it although the setting was on, or not\nknown (no worker was started yet, or how it was started is not\nrecorded: an older version, a worker host, the coordinator).",
+        "enum": [
+          "wrapped",
+          "off",
+          "fallback",
+          "unknown"
+        ]
       },
       "ProcessOnlyStatus": {
         "type": "object",
@@ -28706,6 +28734,10 @@
             ],
             "description": "When the task's worker was parked: stopped while it waited in review\nor on a decision, its working copy kept. A message, an answer or\n`POST /v1/tasks/{id}:wake` starts it again with its conversation.\nAbsent while it is not parked."
           },
+          "process_only": {
+            "$ref": "#/components/schemas/ProcessOnly",
+            "description": "How the current worker, or the last one when it has ended, was\nstarted with respect to its own process list; `unknown` only\nwhen no worker was started yet, or how it was started is not\nrecorded (an older version, a worker host, the coordinator)."
+          },
           "project_id": {
             "type": "string"
           },
@@ -29068,6 +29100,10 @@
               "type": "string"
             },
             "description": "Keys of decisions still open on this task."
+          },
+          "process_only": {
+            "$ref": "#/components/schemas/ProcessOnly",
+            "description": "How the current worker, or the last one when it has ended, was\nstarted with respect to its own process list; `unknown` only\nwhen no worker was started yet, or how it was started is not\nrecorded."
           },
           "pull_request": {
             "type": [

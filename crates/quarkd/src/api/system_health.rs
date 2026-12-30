@@ -28,6 +28,7 @@ pub fn probe(state: &AppState, rt: &DaemonRuntime) -> Probe {
     Probe {
         store: state.store.clone(),
         accounts: state.accounts.clone(),
+        engine: Some(state.engine.clone()),
         events: state.events.clone(),
         harnesses: state.harnesses.clone(),
         home: state.layout.home.clone(),

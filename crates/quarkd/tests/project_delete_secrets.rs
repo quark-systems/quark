@@ -435,6 +435,8 @@ async fn unlanded_work_refuses_before_any_secret_is_removed() {
             unhealthy: None,
             unanswered_since: None,
             parked_at: None,
+            process_only: quark_systems::ProcessOnly::unknown(),
+            started_at: None,
             steer_working_since: None,
             warnings: Vec::new(),
             session_ended: false,

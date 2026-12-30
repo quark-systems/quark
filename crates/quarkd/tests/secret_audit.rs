@@ -1884,6 +1884,8 @@ fn rows_taken_over_from_secret_audit_keep_their_person_and_become_not_recorded()
                 drop_cols.push_str(&format!("ALTER TABLE {table} DROP COLUMN {col};\n"));
             }
         }
+        // 0100 adds a column to tasks: drop it so the upgrade runs again too.
+        drop_cols.push_str("ALTER TABLE tasks DROP COLUMN process_only;\n");
         drop_cols.push_str(
             "DROP TABLE IF EXISTS pending_task_attribution;\nDROP TABLE IF EXISTS declared_person;
 DROP TABLE IF EXISTS attribution_key;

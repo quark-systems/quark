@@ -131,6 +131,18 @@ pub struct SystemHealth {
 }
 
 impl SystemHealth {
+    /// The report without the process-only fallback entry, whose
+    /// workers do run. For callers that would otherwise warn that
+    /// new work may not run: that entry says nothing about starting
+    /// work, so it must not count or show in the headline.
+    pub fn without_process_only(mut self) -> Self {
+        self.checks.retain(|c| c.id != PROCESS_ONLY_CHECK_ID);
+        let checked_at = self.checked_at.clone();
+        let mut h = fold_checks(self.checks, &checked_at);
+        h.checked_at = checked_at;
+        h
+    }
+
     /// Only the checks that touch `project` (or every Project).
     pub fn for_project(mut self, project: &str) -> Self {
         self.checks
@@ -207,6 +219,13 @@ pub struct Inputs {
     pub unsaved: Vec<(String, OffsetDateTime, String)>,
     /// Why new workers wait on machine overload, if they do.
     pub pressure_hold: Option<String>,
+    /// Fallback reasons of running workers that started without their
+    /// own process list although the setting is on, with each start's
+    /// time when known (newest first is the caller's to order).
+    pub process_only_fallbacks: Vec<(String, Option<std::time::SystemTime>)>,
+    /// Whether the process-only setting is on now. When it is off,
+    /// fallbacks from before are not reported.
+    pub process_only_enabled: bool,
     /// What the previous run ended as, if it was killed.
     pub startup_notice: Option<crate::startup_notice::StartupNotice>,
 }
@@ -241,6 +260,7 @@ pub fn fold(i: Inputs) -> SystemHealth {
     memory(&i, &mut checks);
     overload(&i, &mut checks);
     killed(&i, &mut checks);
+    process_only(&i, &mut checks);
     fold_checks(checks, &fmt(now))
 }
 
@@ -812,6 +832,57 @@ fn killed(i: &Inputs, out: &mut Vec<HealthCheck>) {
     });
 }
 
+/// The check id for running workers that fell back although the
+/// setting is on. `health_note` leaves it out: those workers run,
+/// so it says nothing about whether new work will run.
+pub const PROCESS_ONLY_CHECK_ID: &str = "workers.process_only";
+
+fn process_only(i: &Inputs, out: &mut Vec<HealthCheck>) {
+    if !i.process_only_enabled {
+        return;
+    }
+    // Running workers that fell back, from the engine's snapshots:
+    // a worker whose session has ended does not count, whatever
+    // its task's state says. Newest start first.
+    let mut fallen_back = i.process_only_fallbacks.clone();
+    if fallen_back.is_empty() {
+        return;
+    }
+    fallen_back.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let n = fallen_back.len();
+    out.push(HealthCheck {
+        id: PROCESS_ONLY_CHECK_ID.into(),
+        area: "workers".into(),
+        // The workers do run; only their own process list is missing.
+        state: HealthState::Watching,
+        blocks_work: false,
+        title: if n == 1 {
+            "A worker is running without its own process list.".into()
+        } else {
+            format!("{n} workers are running without their own process list.")
+        },
+        summary: if n == 1 {
+            "The setting for a worker's own process list is on, but this worker \
+             started without it, for the reason below. It is running normally. \
+             Starting it again checks the setting anew; if the reason keeps \
+             coming back, fix what it names, or turn the setting off with \
+             PUT /v1/process-only ({\"enabled\": false}) — the app has no switch for it yet."
+                .into()
+        } else {
+            "The setting for a worker's own process list is on, but these workers \
+             started without it, for the reason below. They are running normally. \
+             Starting them again checks the setting anew; if the reason keeps \
+             coming back, fix what it names, or turn the setting off with \
+             PUT /v1/process-only ({\"enabled\": false}) — the app has no switch for it yet."
+                .into()
+        },
+        detail: fallen_back.first().map(|(r, _)| r.clone()),
+        since: None,
+        projects: Vec::new(),
+        action: None,
+    });
+}
+
 /// Start failures in the event log since `since`, oldest first.
 pub fn spawn_failures(events_db: &Path, since: OffsetDateTime) -> Vec<(String, String)> {
     let read = || -> rusqlite::Result<Vec<(String, String)>> {
@@ -846,6 +917,10 @@ pub fn spawn_failures(events_db: &Path, since: OffsetDateTime) -> Vec<(String, S
 pub struct Probe {
     pub store: Arc<crate::store::Store>,
     pub accounts: Arc<crate::accounts::Accounts>,
+    /// The engine, for the current generations of every Project.
+    /// Without it (or when a snapshot cannot be read) the
+    /// process-only entry is left out rather than guessed.
+    pub engine: Option<Arc<dyn crate::engine::EngineAdapter>>,
     pub events: quark_eventlog::SqliteEventLog,
     pub harnesses: Arc<HarnessRegistry>,
     pub home: PathBuf,
@@ -944,11 +1019,54 @@ impl Probe {
         })
         .await
         .unwrap_or_default();
+        // Running workers that fell back, from the engine's current
+        // generations: only a session that has not ended counts.
+        // Without an engine, or a snapshot that cannot be read, no
+        // entry is made rather than a guess from task state.
+        let mut process_only_fallbacks: Vec<(String, Option<std::time::SystemTime>)> = Vec::new();
+        if let Some(engine) = &self.engine {
+            let store = self.store.clone();
+            let workspaces = tokio::task::spawn_blocking(move || {
+                store
+                    .list_projects()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|p| p.archived_at.is_none() && p.workspace_path.is_some())
+                    .map(|p| crate::engine::WorkspaceRef {
+                        project_id: p.id,
+                        root: p.workspace_path.unwrap().into(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            for ws in workspaces {
+                let Ok(snapshot) = engine.snapshot(&ws).await else {
+                    continue;
+                };
+                for t in snapshot.tasks {
+                    if t.session_ended
+                        || t.process_only.state != quark_systems::ProcessOnlyState::Fallback
+                    {
+                        continue;
+                    }
+                    if let Some(reason) = t.process_only.reason.filter(|r| !r.is_empty()) {
+                        process_only_fallbacks.push((reason, t.started_at));
+                    }
+                }
+            }
+        }
         let accounts = self.accounts.list().await.unwrap_or_default();
         let db = self.events.path().to_path_buf();
         let spawn_failures = tokio::task::spawn_blocking(move || spawn_failures(&db, now - RECENT))
             .await
             .unwrap_or_default();
+        // A broken setting file counts as off at launch, but it is
+        // not the setting being off: only a readable "off" hides the
+        // fallbacks workers already started with.
+        let process_only_enabled =
+            quark_supervisor::process_only::read(&quark_supervisor::process_only::path(&self.home))
+                .unwrap_or(true);
         let setup = self.setup(fresh).await;
         let secrets = self.accounts.credentials().secrets().storage().await;
         let pressure_hold = self.pressure_hold.as_ref().and_then(|f| f());
@@ -965,6 +1083,8 @@ impl Probe {
             pressure_hold,
             startup_notice,
             secrets,
+            process_only_fallbacks,
+            process_only_enabled,
             unsaved: self.places.as_ref().map_or_else(Vec::new, |p| {
                 p.unsaved()
                     .into_iter()
@@ -1358,6 +1478,190 @@ mod tests {
         let killed = h.checks.iter().find(|c| c.id == "machine.killed").unwrap();
         assert!(killed.title.contains("killed for using too much memory"));
         assert!(killed.summary.contains("1 worker was restarted: t1"));
+    }
+
+    fn fallback(
+        reason: &str,
+        started: Option<std::time::SystemTime>,
+    ) -> (String, Option<std::time::SystemTime>) {
+        (reason.into(), started)
+    }
+
+    fn at(secs: u64) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn process_only_fallbacks_are_one_entry_and_go_away() {
+        let fold_fb = |fallbacks: Vec<(String, Option<std::time::SystemTime>)>, enabled: bool| {
+            fold(Inputs {
+                now: Some(now()),
+                process_only_fallbacks: fallbacks,
+                process_only_enabled: enabled,
+                ..Default::default()
+            })
+        };
+        // Two fallen-back workers: one entry, newest start's reason
+        // first, and Quark still counts as able to start work.
+        let h = fold_fb(
+            vec![
+                fallback("older: wrapping failed", Some(at(100))),
+                fallback("newest: no bubblewrap", Some(at(200))),
+            ],
+            true,
+        );
+        assert_eq!(h.level, HealthLevel::Degraded);
+        assert_eq!(h.checks.len(), 1);
+        let c = &h.checks[0];
+        assert_eq!(c.id, PROCESS_ONLY_CHECK_ID);
+        assert!(!c.blocks_work);
+        assert_eq!(
+            c.title,
+            "2 workers are running without their own process list."
+        );
+        assert_eq!(c.detail.as_deref(), Some("newest: no bubblewrap"));
+        assert!(c.summary.contains("these workers"));
+        assert!(c.summary.contains("PUT /v1/process-only"));
+        assert_eq!(c.action, None);
+        // One worker, singular.
+        let h = fold_fb(vec![fallback("no bubblewrap", Some(at(200)))], true);
+        assert_eq!(
+            h.checks[0].title,
+            "A worker is running without its own process list."
+        );
+        assert!(h.checks[0].summary.contains("this worker"));
+        // The setting off: nothing, even for a fallen-back worker.
+        assert_eq!(
+            fold_fb(vec![fallback("no bubblewrap", Some(at(200)))], false).level,
+            HealthLevel::Ok
+        );
+        assert_eq!(fold_fb(vec![], true).level, HealthLevel::Ok);
+    }
+
+    #[test]
+    fn without_process_only_leaves_out_the_fallback_entry() {
+        let only = fold(Inputs {
+            now: Some(now()),
+            process_only_fallbacks: vec![fallback("no bubblewrap", Some(at(200)))],
+            process_only_enabled: true,
+            ..Default::default()
+        });
+        assert_eq!(only.level, HealthLevel::Degraded);
+        let stripped = only.without_process_only();
+        assert_eq!(stripped.level, HealthLevel::Ok);
+        assert!(stripped.checks.is_empty());
+        assert_eq!(stripped.headline, "Everything is working.");
+        // With another problem, the headline counts and names only it.
+        let both = fold(Inputs {
+            now: Some(now()),
+            process_only_fallbacks: vec![fallback("no bubblewrap", Some(at(200)))],
+            pressure_hold: Some("this machine is overloaded".into()),
+            process_only_enabled: true,
+            ..Default::default()
+        });
+        assert_eq!(both.checks.len(), 2);
+        let stripped = both.without_process_only();
+        assert_eq!(stripped.checks.len(), 1);
+        assert_eq!(stripped.checks[0].id, "machine.overloaded");
+        assert_eq!(
+            stripped.headline,
+            "New workers wait: this machine is overloaded."
+        );
+    }
+
+    /// A fallen-back worker in review whose session ends by itself
+    /// (not parked, task not finished) stops counting; it counts
+    /// again when started again and falls back again.
+    #[tokio::test]
+    async fn probe_counts_a_fallen_back_worker_only_while_its_session_runs() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let project = store
+            .create_project(quark_systems::CreateProject {
+                name: "Quark".into(),
+                workspace_path: Some(workspace.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let harnesses = Arc::new(crate::harness::HarnessRegistry::new(
+            crate::harness::builtin(),
+            crate::harness::HostEnv::default(),
+        ));
+        let engine = Arc::new(crate::engine::StubEngine::new());
+        let probe = Probe {
+            store: store.clone(),
+            accounts: Arc::new(crate::accounts::Accounts::new(
+                store,
+                harnesses.clone(),
+                Arc::new(crate::accounts::StubQuota::new()),
+                &["CLAUDE_CONFIG_DIR"],
+            )),
+            engine: Some(engine.clone()),
+            events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+            harnesses,
+            home: home.path().to_path_buf(),
+            hosted: false,
+            memory: None,
+            github_connect_url: None,
+            places: None,
+            pressure_hold: None,
+        };
+        quark_supervisor::process_only::write(
+            &quark_supervisor::process_only::path(home.path()),
+            true,
+        )
+        .unwrap();
+        let task =
+            |session_ended: bool, started: std::time::SystemTime| crate::engine::EngineTask {
+                id: "t1".into(),
+                title: "Task t1".into(),
+                kind: None,
+                state: TaskState::InReview,
+                state_note: None,
+                state_source: None,
+                harness: Some("claude".into()),
+                pull_request_url: None,
+                pull_request_urls: Vec::new(),
+                terminal: None,
+                worktree: None,
+                worktree_at: None,
+                agent_session: None,
+                host: None,
+                unhealthy: None,
+                warnings: Vec::new(),
+                session_ended,
+                parked_at: None,
+                process_only: quark_systems::ProcessOnly::fallback("no bubblewrap".into()),
+                started_at: Some(started),
+                unanswered_since: None,
+                steer_working_since: None,
+            };
+        let has_entry = |h: SystemHealth| h.checks.iter().any(|c| c.id == PROCESS_ONLY_CHECK_ID);
+        engine.set_snapshot(crate::engine::FleetSnapshot {
+            tasks: vec![task(false, at(100))],
+        });
+        assert!(
+            has_entry(probe.read(false).await),
+            "a running fallen-back worker counts"
+        );
+        // The session ends by itself: task still in review, not parked.
+        engine.set_snapshot(crate::engine::FleetSnapshot {
+            tasks: vec![task(true, at(100))],
+        });
+        assert!(
+            !has_entry(probe.read(false).await),
+            "an ended session does not count"
+        );
+        // Started again and fell back again.
+        engine.set_snapshot(crate::engine::FleetSnapshot {
+            tasks: vec![task(false, at(200))],
+        });
+        assert!(
+            has_entry(probe.read(false).await),
+            "a restarted fallen-back worker counts again"
+        );
+        let _ = project;
     }
 
     #[test]

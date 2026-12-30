@@ -493,7 +493,13 @@ impl EngineHands {
     /// The Project's health when it is not ok, as a line to add to a
     /// result.
     async fn health_note(&self, project: &str) -> Option<String> {
-        let h = self.health.as_ref()?.read(false).await.for_project(project);
+        let h = self
+            .health
+            .as_ref()?
+            .read(false)
+            .await
+            .for_project(project)
+            .without_process_only();
         (h.level != crate::system_health::HealthLevel::Ok).then(|| {
             format!(
                 "\nSystem health is {}: {} Call system_health before telling the user when this work will run.",
@@ -560,6 +566,23 @@ fn task_line(t: &EngineTask) -> String {
         ));
     }
     line
+}
+
+/// One line saying how the current worker was started, only when
+/// there is something to say: its own process list, or a fallback
+/// with its reason. Nothing for the setting being off or unknown.
+fn process_only_line(p: &quark_systems::ProcessOnly) -> Option<String> {
+    use quark_systems::ProcessOnlyState as S;
+    match p.state {
+        S::Wrapped => Some("This worker runs with its own process list.".into()),
+        S::Fallback => Some(match &p.reason {
+            Some(r) if !r.is_empty() => format!(
+                "This worker runs without its own process list although the setting is on: {r}"
+            ),
+            _ => "This worker runs without its own process list although the setting is on.".into(),
+        }),
+        S::Off | S::Unknown => None,
+    }
 }
 
 /// `d` in the largest whole unit: `45s`, `12m`, `3h`, `2d`.
@@ -1293,6 +1316,9 @@ impl Hands for EngineHands {
                     .await
                     .map_err(core)?;
                 let mut out = task_line(t);
+                if let Some(line) = process_only_line(&t.process_only) {
+                    out.push_str(&format!("\n{line}"));
+                }
                 let skip = tail.entries.len().saturating_sub(TASK_LINES);
                 if tail.entries.len() > skip {
                     out.push_str("\nRecent messages:");
@@ -2302,9 +2328,43 @@ mod tests {
             unanswered_since: None,
             steer_working_since: None,
             parked_at: None,
+            process_only: quark_systems::ProcessOnly::unknown(),
+            started_at: None,
             warnings: Vec::new(),
             session_ended: false,
         }
+    }
+
+    #[test]
+    fn process_only_line_only_when_there_is_something_to_say() {
+        use quark_systems::ProcessOnlyState as S;
+        assert_eq!(
+            process_only_line(&quark_systems::ProcessOnly::wrapped()).as_deref(),
+            Some("This worker runs with its own process list.")
+        );
+        assert_eq!(
+            process_only_line(&quark_systems::ProcessOnly::fallback(
+                "no bubblewrap".into()
+            ))
+            .as_deref(),
+            Some(
+                "This worker runs without its own process list although the setting is on: no bubblewrap"
+            )
+        );
+        assert_eq!(process_only_line(&quark_systems::ProcessOnly::off()), None);
+        assert_eq!(
+            process_only_line(&quark_systems::ProcessOnly::unknown()),
+            None
+        );
+        // A fallback without a reason still says so, without a colon.
+        assert_eq!(
+            process_only_line(&quark_systems::ProcessOnly {
+                state: S::Fallback,
+                reason: None,
+            })
+            .as_deref(),
+            Some("This worker runs without its own process list although the setting is on.")
+        );
     }
 
     #[test]

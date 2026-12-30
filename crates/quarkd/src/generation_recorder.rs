@@ -367,6 +367,8 @@ mod tests {
             agent_session: None,
             token_hash: None,
             process_only: None,
+            process_only_setting: None,
+            process_only_fallback: None,
             start_id: None,
         };
         NewEvent::typed(
@@ -433,6 +435,8 @@ mod tests {
             unanswered_since: None,
             steer_working_since: None,
             parked_at: None,
+            process_only: quark_systems::ProcessOnly::unknown(),
+            started_at: None,
             warnings: Vec::new(),
         };
         s.apply_snapshot(
@@ -505,6 +509,8 @@ mod tests {
             unanswered_since: None,
             steer_working_since: None,
             parked_at: None,
+            process_only: quark_systems::ProcessOnly::unknown(),
+            started_at: None,
             warnings: Vec::new(),
         };
         s.apply_snapshot(
@@ -540,6 +546,8 @@ mod tests {
             agent_session: None,
             token_hash: None,
             process_only: None,
+            process_only_setting: None,
+            process_only_fallback: None,
             start_id: Some(start_id.clone()),
         };
         let seq = log
@@ -602,6 +610,8 @@ mod tests {
             agent_session: None,
             token_hash: None,
             process_only: None,
+            process_only_setting: None,
+            process_only_fallback: None,
             start_id: None,
         };
         log.append(
@@ -687,6 +697,8 @@ mod tests {
             unanswered_since: None,
             steer_working_since: None,
             parked_at: None,
+            process_only: quark_systems::ProcessOnly::unknown(),
+            started_at: None,
             warnings: Vec::new(),
         };
         s.apply_snapshot(
@@ -752,6 +764,8 @@ mod tests {
             unanswered_since: None,
             steer_working_since: None,
             parked_at: None,
+            process_only: quark_systems::ProcessOnly::unknown(),
+            started_at: None,
             warnings: Vec::new(),
         };
         s.apply_snapshot(
@@ -795,6 +809,8 @@ mod tests {
             agent_session: None,
             token_hash: None,
             process_only: None,
+            process_only_setting: None,
+            process_only_fallback: None,
             start_id: None,
         };
         log.append(

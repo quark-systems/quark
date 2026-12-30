@@ -1243,6 +1243,8 @@ async fn a_move_waits_for_running_workers() {
                     unanswered_since: None,
                     steer_working_since: None,
                     parked_at: None,
+                    process_only: quark_systems::ProcessOnly::unknown(),
+                    started_at: None,
                     warnings: Vec::new(),
                     session_ended: false,
                 }],

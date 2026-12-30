@@ -11,14 +11,34 @@ generation and a running worker is never affected. Workers on
 worker hosts and the coordinator are not wrapped, and a `Sandbox`
 assignment keeps its own wrapper. The launch records whether the
 generation was wrapped in the `supervisor.launched` event's
-optional `process_only` field, so one can see how a running worker
-was started. When the setting is on but `check_process_only` says
+optional `process_only` field, whether the setting was on in the
+optional `process_only_setting` field (only when a local `Native`
+launch read a setting file), and, when it started without the
+wrapper although the setting was on, the reason in the optional
+`process_only_fallback` field (redacted and capped like a launch
+warning), so one can see how a running worker was started, and
+still can after a restart. The task API reports that start as
+`process_only`: `{"state": "wrapped"}`, `{"state": "off"}`,
+`{"state": "fallback", "reason": "..."}` or `{"state": "unknown"}`.
+`off` is only reported when the start recorded the setting as
+off; a start recorded by an older version has
+`process_only: false` both when the setting was off and when the
+worker fell back, so without a recorded setting it reads as
+`unknown`. The same goes for a worker host, the coordinator, a
+`Sandbox` assignment and a launch without a setting file: no
+answer to "was it on" is recorded. A worker that has ended still
+reports how it was started. When the setting is on but
+`check_process_only` says
 the mode cannot be used here, the worker starts without the wrapper,
 exactly as today, and the reason is recorded as a launch warning —
 never silently. The same goes for a setting file that cannot be read
 or parsed: it counts as off, and the launch warning names the file,
 so a person who switched the mode on is not left with unwrapped
-workers and no sign why. The default, and `Sandbox`, are unchanged.
+workers and no sign why. While any running worker has fallen back
+with the setting on, system health says so once for the machine,
+with the newest reason; workers that fell back do run, so it never
+counts as Quark being unable to start work. The default, and
+`Sandbox`, are unchanged.
 
 It **stops accidents, not a worker that means harm**. A worker inside
 it can still reach the Docker socket, servers on loopback and the

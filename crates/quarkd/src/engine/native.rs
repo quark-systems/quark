@@ -289,7 +289,27 @@ fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>)
         },
         steer_working_since: working.and_then(|s| s.read_at),
         parked_at: worker.parked_since(),
+        process_only: process_only_of(current),
+        started_at: current.and_then(|g| g.started_at),
     }
+}
+
+/// How a generation was started, for the API: wrapped, unwrapped
+/// because the setting was off, unwrapped although it was on (with
+/// the reason recorded at the start), or unknown (no generation, a
+/// worker host, or a generation recorded before the start was
+/// recorded). `off` needs the start to have recorded the setting
+/// as off: an older version records `process_only: false` for a
+/// fallback too, so a missing reason alone does not mean off.
+fn process_only_of(current: Option<&quark_supervisor::Generation>) -> quark_systems::ProcessOnly {
+    let Some(g) = current else {
+        return quark_systems::ProcessOnly::unknown();
+    };
+    quark_systems::process_only_from_start(
+        g.process_only,
+        g.process_only_fallback.clone(),
+        g.process_only_setting,
+    )
 }
 
 fn rfc3339(t: Option<std::time::SystemTime>) -> Option<String> {
@@ -1505,6 +1525,56 @@ fn can_answer(state: TaskState, released: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn generation(
+        process_only: Option<bool>,
+        fallback: Option<&str>,
+        setting: Option<bool>,
+    ) -> quark_supervisor::Generation {
+        let mut value: serde_json::Value = serde_json::from_value(serde_json::json!({
+            "id": "g1", "session": "s-t1", "backend": "tmux",
+            "cause": "spawn", "dir": "/tmp/w", "harness": "fake",
+            "model": null, "effort": null, "agent_session": null,
+            "token_hash": null, "exited": null, "started_at": null,
+            "in_turn": false, "last_turn_at": null
+        }))
+        .unwrap();
+        if let Some(wrapped) = process_only {
+            value["process_only"] = serde_json::json!(wrapped);
+        }
+        if let Some(reason) = fallback {
+            value["process_only_fallback"] = serde_json::json!(reason);
+        }
+        if let Some(setting) = setting {
+            value["process_only_setting"] = serde_json::json!(setting);
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn process_only_of_says_how_the_worker_was_started() {
+        use quark_systems::ProcessOnlyState as S;
+        let of = |po: Option<bool>, fb: Option<&str>, setting: Option<bool>| {
+            process_only_of(Some(&generation(po, fb, setting)))
+        };
+        assert_eq!(of(Some(true), None, Some(true)).state, S::Wrapped);
+        assert_eq!(of(Some(false), None, Some(false)).state, S::Off);
+        let fallback = of(Some(false), Some("no bubblewrap"), Some(true));
+        assert_eq!(fallback.state, S::Fallback);
+        assert_eq!(fallback.reason.as_deref(), Some("no bubblewrap"));
+        // An older version records `process_only: false` for a
+        // fallback too: without a recorded setting it is unknown.
+        assert_eq!(of(Some(false), None, None).state, S::Unknown);
+        assert_eq!(of(Some(false), None, Some(true)).state, S::Unknown);
+        // No process_only recorded: an older version, a worker host.
+        assert_eq!(of(None, None, None).state, S::Unknown);
+        // No current worker at all.
+        assert_eq!(process_only_of(None).state, S::Unknown);
+        // A worker that has ended still reports how it was started.
+        let mut ended = generation(Some(true), None, Some(true));
+        ended.exited = Some(Some(0));
+        assert_eq!(process_only_of(Some(&ended)).state, S::Wrapped);
+    }
 
     #[test]
     fn can_answer_needs_an_open_task_and_a_kept_worktree() {

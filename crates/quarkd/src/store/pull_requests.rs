@@ -2757,6 +2757,8 @@ mod tests {
                 unanswered_since: None,
                 steer_working_since: None,
                 parked_at: None,
+                process_only: quark_systems::ProcessOnly::unknown(),
+                started_at: None,
                 warnings: Vec::new(),
                 session_ended: false,
             }],
@@ -3292,6 +3294,8 @@ mod tests {
             unanswered_since: None,
             steer_working_since: None,
             parked_at: None,
+            process_only: quark_systems::ProcessOnly::unknown(),
+            started_at: None,
             warnings: Vec::new(),
             session_ended: false,
         };

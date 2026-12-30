@@ -107,6 +107,25 @@ pub enum SupervisorEvent {
         /// it, and no new value is added to a stored enum.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         process_only: Option<bool>,
+        /// Whether the process-only setting was on when this
+        /// generation was launched, when the launch could tell:
+        /// a local `Native` launch with a setting file that read.
+        /// Absent for older events, for worker hosts, for a
+        /// `Sandbox` assignment and for a launch without a setting
+        /// file: `process_only: false` alone does not say whether
+        /// the setting was off or the worker fell back, so an
+        /// absent answer must not read as off. An older version
+        /// ignores it, and no new value is added to a stored enum.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        process_only_setting: Option<bool>,
+        /// Why this generation started without the process-only wrapper
+        /// although the setting was on, when it did: the reason a launch
+        /// warning carried, redacted and capped like one. Absent when the
+        /// generation was wrapped, when the setting was off, and for
+        /// older events, which recorded no reason. An older version
+        /// ignores it, and no new value is added to a stored enum.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        process_only_fallback: Option<String>,
     },
     /// A steering message for the task's worker, kept until delivered.
     Steer {
@@ -337,6 +356,68 @@ mod tests {
             panic!("not launched");
         };
         assert_eq!(process_only, Some(true));
+    }
+
+    #[test]
+    fn launched_without_fallback_reason_reads_as_absent() {
+        // An event recorded before the fallback reason existed has no
+        // `process_only_fallback` field; it must still read, as must
+        // one that carries it, and an unknown field must not stop it
+        // reading (this struct has no `deny_unknown_fields`).
+        let old = r#"{"type":"launched","generation":"g1","session":"s1","backend":"pty","cause":"spawn","dir":"/state/g1","harness":"fake","model":null,"effort":null,"process_only":false}"#;
+        let e: SupervisorEvent = serde_json::from_str(old).unwrap();
+        let SupervisorEvent::Launched {
+            process_only,
+            process_only_fallback,
+            ..
+        } = e
+        else {
+            panic!("not launched");
+        };
+        assert_eq!(process_only, Some(false));
+        assert_eq!(process_only_fallback, None);
+        let new = r#"{"type":"launched","generation":"g1","session":"s1","backend":"pty","cause":"spawn","dir":"/state/g1","harness":"fake","model":null,"effort":null,"process_only":false,"process_only_fallback":"fake: no bubblewrap","some_future_field":{"x":1}}"#;
+        let e: SupervisorEvent = serde_json::from_str(new).unwrap();
+        let SupervisorEvent::Launched {
+            process_only_fallback,
+            ..
+        } = e
+        else {
+            panic!("not launched");
+        };
+        assert_eq!(
+            process_only_fallback.as_deref(),
+            Some("fake: no bubblewrap")
+        );
+        // A fallback reason is dropped from the serialised form when
+        // absent, so old events stay byte-identical.
+        let e: SupervisorEvent = serde_json::from_str(old).unwrap();
+        assert!(!serde_json::to_string(&e).unwrap().contains("fallback"));
+        // An old event with `process_only: false` and nothing else:
+        // it may be a fallback the old version recorded no reason
+        // for, so it must not be read as the setting being off.
+        let old_false = r#"{"type":"launched","generation":"g1","session":"s1","backend":"pty","cause":"spawn","dir":"/state/g1","harness":"fake","model":null,"effort":null,"process_only":false}"#;
+        let SupervisorEvent::Launched {
+            process_only,
+            process_only_setting,
+            process_only_fallback,
+            ..
+        } = serde_json::from_str::<SupervisorEvent>(old_false).unwrap()
+        else {
+            panic!("not launched");
+        };
+        assert_eq!(process_only, Some(false));
+        assert_eq!(process_only_setting, None);
+        assert_eq!(process_only_fallback, None);
+        assert_eq!(
+            quark_systems::process_only_from_start(
+                process_only,
+                process_only_fallback,
+                process_only_setting
+            )
+            .state,
+            quark_systems::ProcessOnlyState::Unknown
+        );
     }
 
     #[test]

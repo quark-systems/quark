@@ -88,6 +88,12 @@ pub struct TaskPulse {
     /// Harness and model of the newest worker generation, when known.
     pub harness: Option<String>,
     pub model: Option<String>,
+    /// How the current worker, or the last one when it has ended, was
+    /// started with respect to its own process list; `unknown` only
+    /// when no worker was started yet, or how it was started is not
+    /// recorded.
+    #[serde(default)]
+    pub process_only: crate::task::ProcessOnly,
     /// Keys of decisions still open on this task.
     pub open_decisions: Vec<String>,
     /// The last pull request URL a status line named.

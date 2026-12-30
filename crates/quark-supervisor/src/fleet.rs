@@ -331,6 +331,18 @@ pub struct Generation {
     /// wrapper; `None` for older generations and worker hosts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_only: Option<bool>,
+    /// Whether the process-only setting was on when this generation
+    /// was launched, when the launch could tell. Absent for older
+    /// generations, worker hosts, `Sandbox` assignments and
+    /// launches without a setting file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_only_setting: Option<bool>,
+    /// Why this generation started without the process-only wrapper
+    /// although the setting was on, when it did. Absent for wrapped
+    /// generations, for generations started with the setting off, and
+    /// for generations recorded by older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_only_fallback: Option<String>,
     /// Set once its session ended, with the exit code if one is known.
     pub exited: Option<Option<i32>>,
     /// When its session ended, as recorded: an anchor, in this
@@ -779,6 +791,8 @@ impl Worker {
                 agent_session,
                 token_hash,
                 process_only,
+                process_only_setting,
+                process_only_fallback,
                 ..
             } => {
                 // The replaced generation's end, before `parked`
@@ -855,6 +869,8 @@ impl Worker {
                     agent_session,
                     token_hash,
                     process_only,
+                    process_only_setting,
+                    process_only_fallback,
                     exited: None,
                     exited_at: None,
                     started_at: Some(at),
@@ -1602,6 +1618,8 @@ mod tests {
                     token_hash: None,
                     start_id: None,
                     process_only: None,
+                    process_only_setting: None,
+                    process_only_fallback: None,
                 },
             ),
         ]
@@ -2121,6 +2139,8 @@ mod tests {
                     token_hash: None,
                     start_id: None,
                     process_only: None,
+                    process_only_setting: None,
+                    process_only_fallback: None,
                 },
             )
         };
@@ -2634,6 +2654,8 @@ mod tests {
                     token_hash: None,
                     start_id: None,
                     process_only: None,
+                    process_only_setting: None,
+                    process_only_fallback: None,
                 },
             ))
             .await
@@ -3165,6 +3187,8 @@ mod tests {
                     token_hash: None,
                     start_id: None,
                     process_only: None,
+                    process_only_setting: None,
+                    process_only_fallback: None,
                 },
             ))
             .await
@@ -3603,6 +3627,8 @@ mod tests {
                     token_hash: None,
                     start_id: None,
                     process_only: None,
+                    process_only_setting: None,
+                    process_only_fallback: None,
                 },
             ))
             .await
@@ -3661,6 +3687,8 @@ mod tests {
                     token_hash: None,
                     start_id: None,
                     process_only: None,
+                    process_only_setting: None,
+                    process_only_fallback: None,
                 },
             ))
             .await
@@ -4160,6 +4188,8 @@ mod tests {
                 token_hash: None,
                 start_id: None,
                 process_only: None,
+                process_only_setting: None,
+                process_only_fallback: None,
             },
         )
     }
