@@ -57,6 +57,7 @@ page lists every merged pull request.
 - OpenCode workers no longer have web search: Quark switches it off in the configuration it gives each worker, so the provider form that first use would open never appears. Your own OpenCode sessions keep web search, including a search service you set up yourself; only workers do without.
 - A new worker's access token now has its own form, so Quark strikes it out wherever it appears in stored text, even without a `Bearer` in front of it. A worker already running keeps its old token until its next start.
 - Click events sent to PostHog now carry only a short list of harmless element attributes; element ids, addresses, test labels and other attribute values are not sent.
+- When the terminal service gives an unexpected reply, the error names only the kind of the reply.
 - Dead clicks, web vitals and surveys are switched off in the app's usage analytics, and the telemetry documentation says so.
 - The Quark Cloud console now shows a runtime that is being deleted as "Deleting", with the time of the last try once one has failed.
 - At `content`, clicks in the Quark Cloud console and on links, buttons, dropdowns and dialogs that name a person now send no element text.
