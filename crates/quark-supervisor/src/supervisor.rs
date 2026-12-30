@@ -362,6 +362,176 @@ fn scrub_secrets(text: &str, env: &BTreeMap<String, String>) -> String {
     out
 }
 
+/// How a wrapped start's wait for its token ended.
+enum StartWait {
+    /// The token is gone: the agent claimed it and ran.
+    Ran,
+    /// The session ended with the token still there.
+    Ended,
+    /// 30 seconds passed with the token still there.
+    Timeout,
+}
+
+/// Wait until a wrapped try's start token is gone (the agent
+/// claimed it), its session has ended, or 30 seconds pass.
+/// Only the token decides that the agent ran; no exit code,
+/// screen line or time does.
+async fn wait_for_start_token(
+    sup: &Supervisor,
+    token: &Path,
+    session: &quark_core::session::SessionId,
+) -> StartWait {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if !token.exists() {
+            return StartWait::Ran;
+        }
+        let ended = sup
+            .sessions
+            .list()
+            .await
+            .map(|sessions| {
+                sessions
+                    .iter()
+                    .find(|s| &s.id == session)
+                    .is_none_or(|s| !s.alive)
+            })
+            .unwrap_or(true);
+        if ended {
+            // The agent claims the token before it exits; if it
+            // claimed it after the check above, the token is
+            // gone now and this was a run, not an end before it.
+            if !token.exists() {
+                return StartWait::Ran;
+            }
+            return StartWait::Ended;
+        }
+        if std::time::Instant::now() >= deadline {
+            return StartWait::Timeout;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The last `lines` non-empty lines of a session's screen,
+/// redacted and capped. The snapshot is taken before the
+/// session is ended or removed.
+async fn screen_last_lines(
+    sup: &Supervisor,
+    session: &quark_core::session::SessionId,
+    lines: usize,
+    cap: usize,
+) -> Option<String> {
+    let snap = sup.sessions.snapshot(session).await.ok()?;
+    let last = quark_redact::screen_last_lines(
+        &snap.bytes,
+        snap.size.rows as usize,
+        snap.size.cols as usize,
+        lines,
+        cap,
+    );
+    (!last.is_empty()).then_some(last)
+}
+
+/// The last non-empty line of a session's screen, redacted and
+/// capped, for a launch warning naming bwrap's own last line.
+async fn last_screen_line(
+    sup: &Supervisor,
+    session: &quark_core::session::SessionId,
+) -> Option<String> {
+    screen_last_lines(sup, session, 1, 200).await
+}
+
+/// The failure when the first brief could not be typed. When the
+/// session's program has ended, the reason is built whole here,
+/// from the session's own record and a snapshot: a service of
+/// another build may answer with another text, and its text is
+/// never passed on in that case. When the list cannot be read,
+/// or the session is still alive, whether the program ended
+/// cannot be told, so the service's error is passed on only
+/// after redaction. The kind of the error stays as it was.
+async fn early_exit_error(
+    sup: &Supervisor,
+    err: CoreError,
+    session: &quark_core::session::SessionId,
+) -> CoreError {
+    let CoreError::Refused(inner) = err else {
+        return err;
+    };
+    // Whether the program ended cannot be told: pass the service's
+    // text on, redacted, without re-adding the kind's prefix.
+    let redacted = || CoreError::Refused(quark_redact::redact(&inner).into_owned());
+    let Some(info) = sup
+        .sessions
+        .list()
+        .await
+        .ok()
+        .and_then(|sessions| sessions.into_iter().find(|s| &s.id == session))
+    else {
+        return redacted();
+    };
+    if info.alive {
+        return redacted();
+    }
+    let mut reason = format!(
+        "the program has exited (exit code {})",
+        info.exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "unknown".into())
+    );
+    if let Some(tail) = screen_last_lines(sup, session, 5, 300).await {
+        reason.push_str(&format!(": {tail}"));
+    }
+    CoreError::Refused(reason)
+}
+
+/// What a claim says about a wrapped try, for the launch loop.
+enum TryOutcome {
+    /// The supervisor claimed the token: the agent did not run
+    /// from this try, now or later.
+    Claimed,
+    /// The agent claimed the token and ran.
+    Ran,
+    /// The claim was neither: nothing is known. End the session,
+    /// start nothing more, and fail the launch.
+    Unknown,
+}
+
+fn settle_token(token: &Path) -> TryOutcome {
+    match quark_isolation::claim_start_token(token) {
+        quark_isolation::Claim::Claimed => TryOutcome::Claimed,
+        quark_isolation::Claim::AgentRan => TryOutcome::Ran,
+        quark_isolation::Claim::Unknown => TryOutcome::Unknown,
+    }
+}
+
+/// The launch warning for a worker started unwrapped after
+/// wrapped tries were all claimed. `ended` says how the last
+/// wait ended: the try ended (bwrap had ended before the agent
+/// ran), or 30 seconds passed with the try still there (the
+/// wrapper had not got ready; bwrap had not ended).
+fn fallback_warning(ended: bool, last_line: Option<&str>) -> String {
+    if ended {
+        match last_line {
+            Some(line) => format!(
+                "process-only isolation could not start the wrapper after {} tries (bwrap ended before the agent ran: {line}); this worker started without it",
+                quark_isolation::MAX_START_TRIES
+            ),
+            None => format!(
+                "process-only isolation could not start the wrapper after {} tries (bwrap ended before the agent ran); this worker started without it",
+                quark_isolation::MAX_START_TRIES
+            ),
+        }
+    } else {
+        match last_line {
+            Some(line) => format!(
+                "process-only isolation could not start the wrapper (the wrapper did not get ready within 30 seconds: {line}); this worker started without it"
+            ),
+            None => "process-only isolation could not start the wrapper (the wrapper did not get ready within 30 seconds); this worker started without it".to_string(),
+        }
+    }
+}
+
 /// A worker's worktree on a worker host ([`Supervisor::worktrees_on`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostWorktree {
@@ -3030,7 +3200,8 @@ impl Supervisor {
     }
 
     /// Decide, at this launch, whether a local worker starts in the
-    /// process-only wrapper. Returns `(wrapped, fallback_reason, argv/env)`.
+    /// process-only wrapper. Returns
+    /// `(wrapped, fallback_reason, argv/env, start_token)`.
     ///
     /// Only a worker on this machine with a `Native` assignment is
     /// eligible: worker hosts and the coordinator are not wrapped, and
@@ -3039,19 +3210,27 @@ impl Supervisor {
     /// only. When the setting is on but the mode cannot be used (or the
     /// wrap fails), the worker starts exactly as today and the reason
     /// is returned for a launch warning — never silently.
+    ///
+    /// A wrapped try gets a fresh start token in the generation's
+    /// private `dir`: the agent's command is wrapped in the token
+    /// claim before the wrapper wraps it, and the token path comes
+    /// back so `launch` can wait on it and claim it. Unwrapped
+    /// returns have no token.
     async fn process_only_wrap(
         &self,
         spec: &ProcessSpec,
+        dir: &Path,
     ) -> Result<(
         bool,
         Option<String>,
         (Vec<String>, std::collections::BTreeMap<String, String>),
+        Option<PathBuf>,
     )> {
         if spec.mode != quark_core::IsolationMode::Native {
-            return Ok((false, None, self.isolation.wrap(spec).await?));
+            return Ok((false, None, self.isolation.wrap(spec).await?, None));
         }
         let Some(file) = &self.config.process_only_file else {
-            return Ok((false, None, self.isolation.wrap(spec).await?));
+            return Ok((false, None, self.isolation.wrap(spec).await?, None));
         };
         let enabled = match crate::process_only::read(file) {
             Ok(enabled) => enabled,
@@ -3067,11 +3246,12 @@ impl Supervisor {
                         "the process-only setting could not be read ({e}); this worker started without the wrapper"
                     )),
                     self.isolation.wrap(spec).await?,
+                    None,
                 ));
             }
         };
         if !enabled {
-            return Ok((false, None, self.isolation.wrap(spec).await?));
+            return Ok((false, None, self.isolation.wrap(spec).await?, None));
         }
         // Check and wrap use the same fresh detection: the path
         // the check proved is the path the wrap runs, so a bwrap
@@ -3082,16 +3262,45 @@ impl Supervisor {
                 let fallback = format!(
                     "process-only isolation is on but cannot be used here ({reason}); this worker started without it"
                 );
-                return Ok((false, Some(fallback), self.isolation.wrap(spec).await?));
+                return Ok((
+                    false,
+                    Some(fallback),
+                    self.isolation.wrap(spec).await?,
+                    None,
+                ));
             }
         };
-        match self.isolation.wrap_process_only_at(spec, &exe).await {
-            Ok(pair) => Ok((true, None, pair)),
+        let token = match quark_isolation::create_start_token(dir) {
+            Ok(token) => token,
             Err(e) => {
+                let fallback = format!(
+                    "process-only isolation is on but could not make a start token ({e}); this worker started without it"
+                );
+                return Ok((
+                    false,
+                    Some(fallback),
+                    self.isolation.wrap(spec).await?,
+                    None,
+                ));
+            }
+        };
+        let mut token_spec = spec.clone();
+        token_spec.argv = quark_isolation::with_start_token(spec.argv.clone(), &token);
+        match self.isolation.wrap_process_only_at(&token_spec, &exe).await {
+            Ok(pair) => Ok((true, None, pair, Some(token))),
+            Err(e) => {
+                // The token was never handed to a session: do not
+                // leave it behind.
+                let _ = std::fs::remove_file(&token);
                 let fallback = format!(
                     "process-only isolation is on but wrapping failed ({e}); this worker started without it"
                 );
-                Ok((false, Some(fallback), self.isolation.wrap(spec).await?))
+                Ok((
+                    false,
+                    Some(fallback),
+                    self.isolation.wrap(spec).await?,
+                    None,
+                ))
             }
         }
     }
@@ -3462,37 +3671,37 @@ impl Supervisor {
         // The pre-resolution environment, for the Launched hook below.
         let launch_env = env.clone();
         let mut process_only: Option<bool> = None;
-        let (argv, env) = match &place {
-            // Isolation is this machine's; a worker host is the boundary.
-            // The environment goes in a private file, not on tmux's command
-            // line.
+        // A local launch tries the wrapped start itself, up to
+        // MAX_START_TRIES, before the Launched record below, so
+        // the record says how the agent really runs. Worker-host
+        // launches keep the single create.
+        type ArgvEnv = (Vec<String>, BTreeMap<String, String>);
+        let (local_spec, host_pair): (Option<ProcessSpec>, Option<ArgvEnv>) = match &place {
+            // Isolation is this machine's; a worker host is
+            // the boundary. The environment goes in a private
+            // file, not on tmux's command line.
             Some(p) => {
                 let file = dir.join(crate::hosts::ENV_FILE);
                 p.write_private(&file, crate::hosts::env_file(&plan_env)?.as_bytes())
                     .await?;
                 (
-                    crate::hosts::sourced(&file, &worktree.path, plan.argv),
-                    BTreeMap::new(),
+                    None,
+                    Some((
+                        crate::hosts::sourced(&file, &worktree.path, plan.argv),
+                        BTreeMap::new(),
+                    )),
                 )
             }
-            None => {
-                let spec = ProcessSpec {
+            None => (
+                Some(ProcessSpec {
                     argv: plan.argv,
                     cwd: worktree.path.clone(),
                     env: plan_env,
                     mode: a.isolation,
                     policy,
-                };
-                let (wrapped, fallback, pair) = self
-                    .process_only_wrap(&spec)
-                    .await
-                    .map_err(LaunchError::Failed)?;
-                if let Some(reason) = fallback {
-                    warnings.push((reason, WarningKind::Launch));
-                }
-                process_only = Some(wrapped);
-                pair
-            }
+                }),
+                None,
+            ),
         };
         // The task may have ended or gone into review while this
         // launch waited on its host: do not create a session for
@@ -3504,29 +3713,178 @@ impl Supervisor {
         }
         // The agent's `ready` hook can fire as soon as it starts.
         let before_launch = self.log.head().await?;
-        let info = self
-            .sessions
-            .create(&SessionSpec {
-                task: Some(task.clone()),
-                name: task.to_string(),
-                cwd: worktree.path.clone(),
-                argv,
-                env,
-                size: self.config.size,
-                host: a.host.clone(),
-            })
-            .await;
-        let info = match (info, &place) {
-            (Ok(info), _) => info,
-            // The session never read its environment file; it holds keys.
-            (Err(e), Some(p)) => {
-                let file = dir.join(crate::hosts::ENV_FILE);
-                if let Err(r) = p.remove(&file).await {
-                    tracing::warn!(%project, %task, error = %r, "could not remove the worker's environment file on its host");
-                }
-                return Err(LaunchError::Failed(e));
+        let create_session = |argv: Vec<String>, env: BTreeMap<String, String>| {
+            let task = task.clone();
+            let cwd = worktree.path.clone();
+            let host = a.host.clone();
+            let size = self.config.size;
+            async move {
+                let name = task.to_string();
+                self.sessions
+                    .create(&SessionSpec {
+                        task: Some(task),
+                        name,
+                        cwd,
+                        argv,
+                        env,
+                        size,
+                        host,
+                    })
+                    .await
             }
-            (Err(e), None) => return Err(LaunchError::Failed(e)),
+        };
+        let info = if let Some(spec) = &local_spec {
+            // Wrapped attempts, each with a fresh start token and
+            // a fresh `create` (so the ssh files are opened
+            // afresh). A try whose token the agent claimed ran:
+            // go on wrapped, never again. A try the supervisor
+            // claims ended before the agent ran: another try is
+            // safe. After the tries, or after the wait, start
+            // unwrapped with the reason.
+            let mut info = None;
+            // The one reason this launch falls back unwrapped, set
+            // at one place below (check said no, or every wrapped
+            // try was claimed) and pushed as a single warning once
+            // the unwrapped start is decided. (whether the wait
+            // ended because the try ended, bwrap's
+            // last screen line) when every wrapped try was claimed
+            // and an unwrapped start must follow.
+            let mut fallback_reason: Option<String> = None;
+            let mut claimed_fallback: Option<(bool, Option<String>)> = None;
+            for attempt in 1..=quark_isolation::MAX_START_TRIES {
+                let (_wrapped, fallback, pair, token) = self
+                    .process_only_wrap(spec, &dir)
+                    .await
+                    .map_err(LaunchError::Failed)?;
+                if let Some(reason) = fallback {
+                    fallback_reason = Some(reason);
+                }
+                let Some(token) = token else {
+                    // Unwrapped from the start (check said no, or
+                    // the wrap failed): one create, as before.
+                    process_only = Some(false);
+                    info = Some(
+                        create_session(pair.0, pair.1)
+                            .await
+                            .map_err(LaunchError::Failed)?,
+                    );
+                    break;
+                };
+                match create_session(pair.0, pair.1).await {
+                    Ok(created) => info = Some(created),
+                    Err(e) => {
+                        // The session never started, so the token
+                        // was never claimed; remove it.
+                        let _ = std::fs::remove_file(&token);
+                        return Err(LaunchError::Failed(e));
+                    }
+                }
+                let created = info.clone().unwrap();
+                // End this try's session once, here, in every
+                // case that does not keep it.
+                enum Next {
+                    Keep,
+                    Retry,
+                    Fallback,
+                    Unknown,
+                }
+                let next = match wait_for_start_token(self, &token, &created.id).await {
+                    StartWait::Ran => {
+                        process_only = Some(true);
+                        Next::Keep
+                    }
+                    StartWait::Timeout => match settle_token(&token) {
+                        TryOutcome::Ran => {
+                            process_only = Some(true);
+                            Next::Keep
+                        }
+                        TryOutcome::Claimed => {
+                            claimed_fallback =
+                                Some((false, last_screen_line(self, &created.id).await));
+                            Next::Fallback
+                        }
+                        TryOutcome::Unknown => Next::Unknown,
+                    },
+                    StartWait::Ended => match settle_token(&token) {
+                        TryOutcome::Ran => {
+                            process_only = Some(true);
+                            Next::Keep
+                        }
+                        TryOutcome::Claimed if attempt == quark_isolation::MAX_START_TRIES => {
+                            claimed_fallback =
+                                Some((true, last_screen_line(self, &created.id).await));
+                            Next::Fallback
+                        }
+                        TryOutcome::Claimed => Next::Retry,
+                        TryOutcome::Unknown => Next::Unknown,
+                    },
+                };
+                let mut kill_failed = false;
+                if !matches!(next, Next::Keep) {
+                    if let Err(e) = self.sessions.kill(&created.id).await {
+                        kill_failed = true;
+                        tracing::warn!(
+                            session = %created.id.0,
+                            error = %e,
+                            "ending a session for a wrapped try failed"
+                        );
+                    }
+                }
+                match next {
+                    Next::Keep => break,
+                    Next::Unknown => {
+                        let mut reason = "could not tell whether the wrapped start ran its agent; the launch was not retried".to_string();
+                        if kill_failed {
+                            reason.push_str("; the session could not be ended");
+                        }
+                        return Err(LaunchError::Failed(CoreError::Backend(reason)));
+                    }
+                    Next::Fallback => break,
+                    Next::Retry => {
+                        tokio::time::sleep(quark_isolation::start_retry_pause(attempt)).await;
+                    }
+                }
+            }
+            let mut info = info.ok_or_else(|| {
+                LaunchError::Failed(CoreError::Backend(
+                    "wrapped start produced no session".into(),
+                ))
+            })?;
+            if let Some((ended, last_line)) = claimed_fallback {
+                // Every wrapped try was claimed: start unwrapped,
+                // the same path as when the check says no.
+                let (argv, env) = self
+                    .isolation
+                    .wrap(spec)
+                    .await
+                    .map_err(LaunchError::Failed)?;
+                info = create_session(argv, env)
+                    .await
+                    .map_err(LaunchError::Failed)?;
+                process_only = Some(false);
+                fallback_reason = Some(fallback_warning(ended, last_line.as_deref()));
+            }
+            if let Some(reason) = fallback_reason {
+                warnings.push((reason, WarningKind::Launch));
+            }
+            info
+        } else {
+            // Worker-host launch: one create, as before.
+            let (argv, env) = host_pair.expect("host pair for a worker-host launch");
+            match create_session(argv, env).await {
+                Ok(info) => info,
+                Err(e) => {
+                    if let Some(p) = &place {
+                        // The session never read its environment
+                        // file; it holds keys.
+                        let file = dir.join(crate::hosts::ENV_FILE);
+                        if let Err(r) = p.remove(&file).await {
+                            tracing::warn!(%project, %task, error = %r, "could not remove the worker's environment file on its host");
+                        }
+                    }
+                    return Err(LaunchError::Failed(e));
+                }
+            }
         };
         // The worker started with this environment: let a caller record
         // what it received (spawn, relaunch, wake and recovery all reach
@@ -3679,17 +4037,21 @@ impl Supervisor {
             .await?;
         }
         if plan.type_brief {
-            self.type_brief(
-                project,
-                task,
-                &generation,
-                &info.id,
-                &manifest,
-                &plan.brief,
-                hooks_live.then_some(before_launch),
-                &deliveries,
-            )
-            .await?;
+            if let Err(e) = self
+                .type_brief(
+                    project,
+                    task,
+                    &generation,
+                    &info.id,
+                    &manifest,
+                    &plan.brief,
+                    hooks_live.then_some(before_launch),
+                    &deliveries,
+                )
+                .await
+            {
+                return Err(early_exit_error(self, e, &info.id).await.into());
+            }
         } else if watch_ready {
             // Nothing waits for the signal: the agent is at work already.
             let watch = ReadyWatch {
@@ -11049,6 +11411,28 @@ mod tests {
             quark_redact::redact(&json),
             r#"{"token":"[redacted]","n":7}"#
         );
+    }
+
+    #[test]
+    fn fallback_warning_says_how_the_wait_ended_not_which_try() {
+        // A try that ended: bwrap had ended before the agent ran.
+        let ended = fallback_warning(true, Some("bwrap: Cannot bind mount"));
+        assert!(
+            ended.contains(
+                "after 3 tries (bwrap ended before the agent ran: bwrap: Cannot bind mount)"
+            ),
+            "{ended}"
+        );
+        // A wait that ran out, on any try including the third:
+        // the wrapper had not got ready, and bwrap had not ended.
+        for _ in 1..=quark_isolation::MAX_START_TRIES {
+            let timed_out = fallback_warning(false, None);
+            assert!(
+                timed_out.contains("the wrapper did not get ready within 30 seconds"),
+                "{timed_out}"
+            );
+            assert!(!timed_out.contains("bwrap ended"), "{timed_out}");
+        }
     }
 
     #[test]

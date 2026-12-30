@@ -242,6 +242,42 @@ pub fn redact_prose(text: &str) -> Cow<'_, str> {
     })
 }
 
+/// The last `lines` non-empty lines of `text`, redacted as a
+/// whole first (a secret spread over several lines escapes a
+/// line-by-line redaction), joined with ` | ` and cut to the
+/// last `cap` characters. One implementation for the PTY
+/// `input` error and the supervisor's launch warning, so both
+/// say the same thing about a screen.
+pub fn redacted_last_lines(text: &str, lines: usize, cap: usize) -> String {
+    let redacted = redact(text).into_owned();
+    let last: Vec<&str> = redacted
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(lines)
+        .collect();
+    let joined = last.into_iter().rev().collect::<Vec<_>>().join(" | ");
+    joined
+        .chars()
+        .skip(joined.chars().count().saturating_sub(cap))
+        .collect()
+}
+
+/// [`redacted_last_lines`] on raw terminal `bytes` (a snapshot
+/// repaint): replay them into a screen model first, so no
+/// control codes reach the result.
+pub fn screen_last_lines(
+    bytes: &[u8],
+    rows: usize,
+    cols: usize,
+    lines: usize,
+    cap: usize,
+) -> String {
+    let mut parser = vt100::Parser::new(rows as u16, cols as u16, 0);
+    parser.process(bytes);
+    redacted_last_lines(&parser.screen().contents(), lines, cap)
+}
+
 /// [`redact_prose`] on every string in `value`.
 pub fn redact_json(value: &mut serde_json::Value) {
     use serde_json::Value;

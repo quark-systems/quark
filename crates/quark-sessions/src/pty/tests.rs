@@ -103,6 +103,41 @@ async fn runs_a_shell_and_streams_its_screen() {
     assert!(sup.list().await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn input_after_an_early_exit_names_the_code_only() {
+    let sup = PtySupervisor::new();
+    let info = sup
+        .create(&spec(&[
+            "/bin/sh",
+            "-c",
+            "echo 'token sk-1234567890abcdefghij printed'; echo 'last useful line'; exit 3",
+        ]))
+        .await
+        .unwrap();
+    // Wait until the supervisor has recorded the exit.
+    let mut stream = sup.attach(&info.id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match stream.next().await {
+                Some(Output::Exited { code }) => return code,
+                Some(_) => {}
+                None => panic!("stream ended without an exit"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let err = sup.input(&info.id, b"x").await.unwrap_err();
+    assert!(matches!(err, CoreError::Refused(_)), "{err:?}");
+    // The exit code is named; no screen text is carried in the
+    // message, neither harmless lines nor secrets.
+    let CoreError::Refused(msg) = err else {
+        panic!("expected Refused, got {err:?}")
+    };
+    assert_eq!(msg, "the program has exited (exit code 3)");
+    sup.kill(&info.id).await.unwrap();
+}
+
 /// The program sees the requested size from its first instruction, so the
 /// terminal must be sized at spawn (macOS 27 refuses to size a pty master
 /// before its program side is open).

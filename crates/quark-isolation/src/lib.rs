@@ -30,6 +30,7 @@
 mod bwrap;
 pub mod policy;
 mod seatbelt;
+pub mod start_token;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -43,6 +44,10 @@ use tokio::process::Command;
 
 pub use bwrap::{process_only_argv, ProcessOnlyOptions};
 pub use policy::{git_worktree_policy, Resolved};
+pub use start_token::{
+    claim_start_token, create_start_token, start_retry_pause, with_start_token, Claim,
+    MAX_START_TRIES,
+};
 
 /// Why the process-only check failed. Each variant is a distinct,
 /// honest answer: a missing binary, a refused namespace, and a
@@ -114,7 +119,29 @@ impl std::error::Error for ProcessOnlyCheck {}
 /// ssh binds applied). Each step is limited to about 10 seconds.
 /// The caller decides what a failure means; this only reports it.
 pub async fn check_process_only(exe: &Path) -> Result<(), ProcessOnlyCheck> {
-    check_process_only_for(exe).await
+    // A bwrap start that ends in bwrap itself, before its check
+    // program ran (mounts changing on the machine at that moment
+    // can do it), is tried again, at most MAX_START_TRIES
+    // in all. Verdicts (same PID namespace, no fresh /proc, a
+    // missing `env --default-signal`) and lasting failures are
+    // reported at once; the loop stops as the 10-second step
+    // limit comes up, so a retry never runs past it.
+    let started = std::time::Instant::now();
+    let mut last = None;
+    for tries in 1..=MAX_START_TRIES {
+        match check_process_only_for(exe).await {
+            Ok(()) => return Ok(()),
+            Err(e @ (ProcessOnlyCheck::BwrapFailed(_) | ProcessOnlyCheck::SshConfig(_))) => {
+                last = Some(e);
+                if tries == MAX_START_TRIES || started.elapsed() >= Duration::from_secs(10) {
+                    break;
+                }
+                tokio::time::sleep(start_retry_pause(tries)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.expect("at least one check try"))
 }
 
 /// Whether the process-only wrapper can be used here, detecting
@@ -144,25 +171,48 @@ async fn check_process_only_fresh_on(
     Ok(exe)
 }
 
-/// Run `bwrap`'s probe (a new namespace running `true`) with the
-/// same time limit as the other check steps; an error keeps
-/// bwrap's own first stderr line, which usually names what
-/// forbids the namespace (AppArmor, a kernel setting).
+/// Run the process-only probe (the same flags
+/// [`process_only_argv`](bwrap::process_only_argv) uses, running
+/// `true`) with the same time limit as the other check steps; an
+/// error keeps bwrap's own first stderr line, which usually names
+/// what forbids the namespace (AppArmor, a kernel setting). The
+/// Sandbox probe is not used here: it also asks for network, IPC
+/// and UTS namespaces, which process-only never uses, so a host
+/// that forbids only those would be wrongly called unavailable.
+/// A start that ends in bwrap itself, before `true` ran, is tried
+/// again (at most [`MAX_START_TRIES`] in all): mounts
+/// changing on the machine at that moment can end bwrap the same
+/// way, and that passing change must not be reported as
+/// "not available". A lasting reason is still reported after the
+/// tries.
 #[cfg(target_os = "linux")]
 async fn probe_error(exe: &Path, limit: Duration) -> Result<(), ProcessOnlyCheck> {
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(bwrap::probe_args());
-    let out = run_step("bwrap probe", cmd, limit).await?;
-    if out.status.success() {
-        return Ok(());
+    let started = std::time::Instant::now();
+    let mut last = None;
+    for tries in 1..=MAX_START_TRIES {
+        // `process_only_probe_command` begins with the bwrap path
+        // itself, as `process_only_argv` does; run it as the
+        // program, not as an argument to itself.
+        let args = bwrap::process_only_probe_command(exe);
+        let mut cmd = std::process::Command::new(&args[0]);
+        cmd.args(&args[1..]);
+        let out = run_step("bwrap probe", cmd, limit).await?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let first_owned = String::from_utf8_lossy(&out.stderr).into_owned();
+        let first = first_owned.lines().next().unwrap_or("").trim();
+        last = Some(ProcessOnlyCheck::BwrapFailed(if first.is_empty() {
+            "bwrap is there but could not make a namespace (usually AppArmor or a kernel setting forbids user namespaces)".to_string()
+        } else {
+            format!("bwrap is there but could not make a namespace (usually AppArmor or a kernel setting forbids user namespaces): {first}")
+        }));
+        if tries == MAX_START_TRIES || started.elapsed() >= limit {
+            break;
+        }
+        tokio::time::sleep(start_retry_pause(tries)).await;
     }
-    let first_owned = String::from_utf8_lossy(&out.stderr).into_owned();
-    let first = first_owned.lines().next().unwrap_or("").trim();
-    Err(ProcessOnlyCheck::BwrapFailed(if first.is_empty() {
-        "bwrap is there but could not make a namespace (usually AppArmor or a kernel setting forbids user namespaces)".to_string()
-    } else {
-        format!("bwrap is there but could not make a namespace (usually AppArmor or a kernel setting forbids user namespaces): {first}")
-    }))
+    Err(last.expect("at least one probe try"))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -614,6 +664,26 @@ fn find_on_path_in(name: &str, path_var: Option<&std::ffi::OsStr>) -> Option<Pat
 mod tests {
     use super::*;
 
+    /// Write a stand-in script through a child process, so the
+    /// file is closed (and executable) before any test runs it:
+    /// writing it from this process and running it at once races
+    /// with another thread's child still holding it open
+    /// ("Text file busy").
+    #[cfg(unix)]
+    fn write_script(path: &Path, script: impl AsRef<str>) {
+        use std::io::Write;
+        let mut sh = std::process::Command::new("sh")
+            .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = sh.stdin.take().unwrap();
+        stdin.write_all(script.as_ref().as_bytes()).unwrap();
+        drop(stdin);
+        assert!(sh.wait().unwrap().success(), "writing {}", path.display());
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn fresh_check_without_bwrap_on_path_says_so() {
@@ -628,15 +698,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn fresh_check_with_a_bwrap_that_cannot_make_a_namespace_names_it() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("bwrap");
-        std::fs::write(
+        write_script(
             &fake,
             "#!/bin/sh\necho 'fake: operation not permitted' >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         assert_eq!(
             check_process_only_fresh_on(Some(dir.path().as_os_str()), Duration::from_secs(10)).await,
             Err(ProcessOnlyCheck::BwrapFailed(
@@ -673,17 +740,13 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("bwrap");
-        std::fs::write(
+        write_script(
             &fake,
             format!(
-                "#!/bin/sh\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec {} --user --map-root-user --pid --fork --mount-proc \"$@\"\n",
+                "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec {} --user --map-root-user --pid --fork --mount-proc \"$@\"\n",
                 unshare.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Built as if Quark had started before any usable bwrap.
+        ); // Built as if Quark had started before any usable bwrap.
         let iso = HostIsolation::new(Sandbox::None);
         // The namespace probe and PID-namespace check prove this
         // path; the fake ignores the ssh binds, so the ssh step may
@@ -726,12 +789,80 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn probe_error_times_out_a_hanging_bwrap() {
-        use std::os::unix::fs::PermissionsExt;
+    async fn probe_error_asks_only_for_what_process_only_uses() {
+        // A bwrap that refuses --unshare-net (and the Sandbox
+        // probe's other namespaces) but accepts the process-only
+        // flags: available for this mode.
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("bwrap");
-        std::fs::write(&fake, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(
+            &fake,
+            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\nfor a in \"$@\"; do if [ \"$a\" = \"--unshare-net\" ] || [ \"$a\" = \"--unshare-ipc\" ] || [ \"$a\" = \"--unshare-uts\" ]; then echo 'fake: namespace forbidden' >&2; exit 1; fi; done\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec \"$@\"\n",
+        );
+        probe_error(&fake, Duration::from_secs(10)).await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn fresh_check_with_the_real_bwrap_is_not_bwrap_failed() {
+        // When a plain `bwrap <process-only flags> -- /bin/true`
+        // works on this machine, the fresh check must not report
+        // BwrapFailed. The probe must run the flags as arguments,
+        // not the bwrap path itself as the command (that errored
+        // with `execvp /usr/bin/bwrap: No such file or directory`).
+        let Some(bwrap) = find_on_path("bwrap") else {
+            eprintln!("SKIPPED fresh_check_with_the_real_bwrap: no bwrap on PATH");
+            return;
+        };
+        let plain = std::process::Command::new(&bwrap)
+            .args(bwrap::process_only_probe_command(&bwrap)[1..].iter())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !plain {
+            eprintln!(
+                "SKIPPED fresh_check_with_the_real_bwrap: plain bwrap probe does not work here"
+            );
+            return;
+        }
+        let result = check_process_only_fresh().await;
+        assert!(
+            !matches!(result, Err(ProcessOnlyCheck::BwrapFailed(_))),
+            "fresh check reported BwrapFailed although plain bwrap works: {result:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn fresh_check_retries_a_first_probe_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("bwrap");
+        let count = dir.path().join("count");
+        write_script(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\nn=$(cat {} 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > {}\nif [ \"$n\" -eq 1 ]; then echo 'bwrap: Cannot bind mount /oldroot/ on /newroot/' >&2; exit 1; fi\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done; shift\nexec \"$@\"\n",
+                count.display(),
+                count.display()
+            ),
+        ); // First try fails in bwrap itself, then the probe and the
+           // PID-namespace check run. The fake makes no namespace, so
+           // the check stops at SamePidNamespace -- the point is it
+           // got that far instead of reporting bwrap as unavailable.
+        assert!(matches!(
+            check_process_only_fresh_on(Some(dir.path().as_os_str()), Duration::from_secs(10))
+                .await,
+            Err(ProcessOnlyCheck::SamePidNamespace)
+        ));
+        // One failed probe, one good probe, one PID-namespace probe.
+        assert_eq!(std::fs::read_to_string(&count).unwrap().trim(), "3");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn probe_error_times_out_a_hanging_bwrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("bwrap");
+        write_script(&fake, "#!/bin/sh\nsleep 30\n");
         let start = std::time::Instant::now();
         assert_eq!(
             probe_error(&fake, Duration::from_millis(200)).await,
@@ -771,12 +902,7 @@ mod tests {
     async fn check_reports_a_bwrap_that_fails() {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("bwrap");
-        std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_script(&fake, "#!/bin/sh\nexit 1\n");
         assert!(matches!(
             check_process_only(&fake).await,
             Err(ProcessOnlyCheck::BwrapFailed(_))
@@ -791,16 +917,10 @@ mod tests {
         // check must say so instead of trusting a zero exit.
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("bwrap");
-        std::fs::write(
+        write_script(
             &fake,
-            "#!/bin/sh\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+            "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n",
+        );
         assert_eq!(
             check_process_only_for(&fake).await,
             Err(ProcessOnlyCheck::SamePidNamespace)
@@ -835,21 +955,14 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("bwrap");
-        std::fs::write(
+        write_script(
             &fake,
             format!(
-                "#!/bin/sh\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec {} --user --map-root-user --pid --fork --mount-proc \"$@\"\n",
+                "#!/bin/sh\ncase \"$1\" in -*) ;; *) echo 'fake: first argument is not a flag' >&2; exit 1;; esac\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec {} --user --map-root-user --pid --fork --mount-proc \"$@\"\n",
                 unshare.display()
             ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        // The namespace probe passes; the fake ignores the ssh
-        // binds, so only the ssh step may fail.
+        ); // The namespace probe passes; the fake ignores the ssh
+           // binds, so only the ssh step may fail.
         assert!(matches!(
             check_process_only_for(&fake).await,
             Ok(()) | Err(ProcessOnlyCheck::SshConfig(_))
@@ -859,14 +972,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn run_step_timeout_kills_the_whole_group() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         // Ends at once but leaves a sleep holding the pipes open:
         // the step must still time out and kill the group, not
         // wait for the pipe to close.
         let fake = dir.path().join("bwrap");
-        std::fs::write(&fake, "#!/bin/sh\nsleep 30 &\necho $! > \"$1\"\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&fake, "#!/bin/sh\nsleep 30 &\necho $! > \"$1\"\n");
         let pid_file = dir.path().join("sleep-pid");
         let mut cmd = std::process::Command::new(&fake);
         cmd.arg(&pid_file);
