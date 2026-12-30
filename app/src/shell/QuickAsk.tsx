@@ -12,6 +12,7 @@ import { Composer } from "../components/Composer";
 import { openChat } from "../components/sidechat/ChatsPanel";
 import { SideChatView } from "../components/sidechat/SideChatView";
 import { BeadText, Button, Icon, IconButton, ProjectLabel } from "../ui";
+import { useLostEscape } from "../ui/useLostEscape";
 import { useAskContext } from "./askContext";
 
 /** Closed, asking, or showing the side chat that answers. */
@@ -39,6 +40,9 @@ export function QuickAsk() {
   const ask = useAskContext();
   const content = useRef<HTMLDivElement>(null);
   const chat = now?.chat;
+  // An Escape in the instant a list of choices in the side chat closes
+  // reaches no Radix layer; take it when nobody else did.
+  useLostEscape(!!now, closeQuickAsk, content);
   // A link in the answer opens its screen.
   useEffect(() => {
     if (!now) return;
