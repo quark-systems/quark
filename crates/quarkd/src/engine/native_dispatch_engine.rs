@@ -870,6 +870,7 @@ fn queued_task(p: &Pending) -> EngineTask {
         parked_at: None,
         process_only: quark_systems::ProcessOnly::unknown(),
         started_at: None,
+        no_sign_of_life_since: None,
         session_ended: false,
     }
 }

@@ -9,7 +9,9 @@
 //! - a shell command past its `timeout` gets a `running` row keyed by
 //!   the worker's session id (`kind` = `shell`); the row is deleted
 //!   when the command ends (no `done` status is ever left);
-//! - a foreground command gets no row at all;
+//! - a foreground command gets no row at all, but leaves a
+//!   `session_part` whose `state.status` is `running` while it
+//!   runs and `completed` afterwards;
 //! - a background subagent gets a `running` row (`kind` = `subagent`)
 //!   with the parent session and the child's session id, then shell
 //!   rows under the child session; all rows are deleted when they end.
@@ -18,7 +20,7 @@
 
 use std::sync::Arc;
 
-use quark_harness::opencode::{running_jobs, BackgroundJobs};
+use quark_harness::opencode::{foreground_tool_running, running_jobs, BackgroundJobs};
 
 /// A fake provider: answers with one scripted tool call, chosen by
 /// the last user message (`bg`, `fg` or `sub`), then plain text.
@@ -129,7 +131,7 @@ async fn fake_provider() -> u16 {
                     (
                         tool(
                             "shell",
-                            serde_json::json!({"command": "sleep 1", "timeout": 60000, "description": "sleep fg"}),
+                            serde_json::json!({"command": "sleep 5", "timeout": 60000, "description": "sleep fg"}),
                         ),
                         Some(chunk(serde_json::json!({}), Some("tool_calls"))),
                     )
@@ -248,6 +250,23 @@ fn jobs(db: &std::path::Path) -> Vec<(String, Option<String>, String, String, i6
         .unwrap();
     drop(stmt);
     rows
+}
+
+/// Every `session_part`'s `data` for one session, oldest first.
+fn part_data(db: &std::path::Path, session: &str) -> Vec<String> {
+    let Ok(con) = rusqlite::Connection::open(db) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) =
+        con.prepare("SELECT data FROM session_part WHERE session_id = ?1 ORDER BY ordinal")
+    else {
+        return Vec::new();
+    };
+    let rows = stmt
+        .query_map(rusqlite::params![session], |row| row.get::<_, String>(0))
+        .map(|rows| rows.flatten().collect());
+    drop(stmt);
+    rows.unwrap_or_default()
 }
 
 async fn wait_until<F: Fn() -> bool + Send + Sync + 'static>(what: &str, f: F) {
@@ -376,14 +395,25 @@ async fn opencode_job_rows_for_background_foreground_and_subagent_commands() {
         BackgroundJobs::None
     );
 
-    // Foreground: no row at all.
+    // Foreground: no row at all, but a `session_part` whose
+    // `state.status` is `running` while the command runs, and
+    // `completed` once it ends.
     run("ses_jobs_fg", "fg");
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    wait_until("a running foreground tool part", {
+        let db = db.clone();
+        move || foreground_tool_running(&db, "ses_jobs_fg", since) == BackgroundJobs::Running
+    })
+    .await;
     assert!(
         jobs(&db).iter().all(|(s, _, _, _, _)| s != "ses_jobs_fg"),
         "a foreground command left a row: {:?}",
         jobs(&db)
     );
+    wait_until("the foreground tool part to complete", {
+        let db = db.clone();
+        move || foreground_tool_running(&db, "ses_jobs_fg", since) == BackgroundJobs::None
+    })
+    .await;
 
     // Subagent: a row naming the parent and the child, then shell
     // rows under the child; all gone when they end.
@@ -412,6 +442,123 @@ async fn opencode_job_rows_for_background_foreground_and_subagent_commands() {
     );
     // `child` is dropped here (and on any earlier panic), killing
     // the server.
+}
+
+#[tokio::test]
+#[ignore = "needs opencode 2.6.7 on PATH; uses only a temporary home"]
+async fn a_shell_waiting_on_permission_does_not_look_like_a_running_tool() {
+    // With `shell` set to ask, a foreground shell waits on a
+    // person: its part must not read as a running command.
+    let port = fake_provider().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cfg_dir = home.join(".config/opencode");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("opencode.json"),
+        format!(
+            r#"{{"permission":{{"shell":"ask"}},"providers":{{"fake":{{"name":"Fake","package":"@ai-sdk/openai-compatible","settings":{{"baseURL":"http://127.0.0.1:{port}/v1","apiKey":"test"}},"models":{{"test":{{"name":"test","limit":{{"context":100000,"output":1000}}}}}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let env = env_for(&home);
+    let serve_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = ChildGuard(
+        std::process::Command::new("opencode")
+            .args([
+                "serve",
+                "--port",
+                &serve_port.to_string(),
+                "--hostname",
+                "127.0.0.1",
+            ])
+            .env_clear()
+            .envs(&env)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let password = {
+        use std::io::BufRead;
+        let mut stdout = child.0.stdout.take().unwrap();
+        let mut lines = std::io::BufReader::new(&mut stdout).lines();
+        loop {
+            if let Some(pw) = lines
+                .next()
+                .unwrap()
+                .unwrap()
+                .split("server password ")
+                .nth(1)
+            {
+                break pw.split_whitespace().next().unwrap().to_string();
+            }
+        }
+    };
+    let dir = tmp.path().join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = home.join(".local/share/opencode/opencode.db");
+    api(
+        &env,
+        serve_port,
+        &password,
+        &[
+            "session.create",
+            "--data",
+            &format!(
+                r#"{{"id":"ses_perm","title":"perm","model":{{"providerID":"fake","id":"test"}},"location":{{"directory":"{}"}}}}"#,
+                dir.display()
+            ),
+        ],
+    );
+    api(
+        &env,
+        serve_port,
+        &password,
+        &[
+            "session.prompt",
+            "--param",
+            "sessionID=ses_perm",
+            "--data",
+            r#"{"id":"msg_perm","text":"fg","delivery":"queue"}"#,
+        ],
+    );
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    wait_until("a tool part for the permission-waiting shell", {
+        let db = db.clone();
+        move || {
+            part_data(&db, "ses_perm")
+                .iter()
+                .any(|d| d.contains("\"type\":\"tool\""))
+        }
+    })
+    .await;
+    // Observed in 2.6.7: a shell waiting on permission still
+    // carries `state.status` `running` (with `executed` false),
+    // so the part alone cannot tell a waiting tool from a
+    // running one; `foreground_tool_running` counts it, and it
+    // is Quark's open-permission knowledge that keeps it from
+    // counting as a running command.
+    let parts = part_data(&db, "ses_perm");
+    let tool = parts
+        .iter()
+        .find(|d| d.contains("\"type\":\"tool\""))
+        .expect("a tool part");
+    assert!(
+        tool.contains("\"status\":\"running\"") && tool.contains("\"executed\":false"),
+        "permission-waiting part shape: {tool}"
+    );
+    assert_eq!(
+        foreground_tool_running(&db, "ses_perm", since),
+        BackgroundJobs::Running
+    );
 }
 
 #[tokio::test]

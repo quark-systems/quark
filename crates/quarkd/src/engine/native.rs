@@ -202,7 +202,12 @@ pub(super) fn kind_of(task: &TaskId) -> TaskKind {
     }
 }
 
-fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>) -> EngineTask {
+fn engine_task(
+    record: &TaskRecord,
+    worker: &Worker,
+    last: Option<&StatusEntry>,
+    no_sign_of_life: Option<std::time::SystemTime>,
+) -> EngineTask {
     let current = worker.current.as_ref();
     // The state is always the ledger's: an in-review task stays
     // in review until the worker reports again, in the store and the
@@ -291,6 +296,14 @@ fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>)
         parked_at: worker.parked_since(),
         process_only: process_only_of(current),
         started_at: current.and_then(|g| g.started_at),
+        no_sign_of_life_since: if record.state.is_finished()
+            || worker.parked_since().is_some()
+            || current.is_some_and(|g| g.exited.is_some())
+        {
+            None
+        } else {
+            no_sign_of_life
+        },
     }
 }
 
@@ -353,7 +366,14 @@ impl EngineAdapter for NativeEngine {
             .tasks(ws)
             .await?
             .iter()
-            .map(|(r, w)| engine_task(r, w, self.lines.last(&p, &w.task).as_ref()))
+            .map(|(r, w)| {
+                engine_task(
+                    r,
+                    w,
+                    self.lines.last(&p, &w.task).as_ref(),
+                    self.supervisor.no_sign_of_life(&w.project, &w.task),
+                )
+            })
             .collect();
         if let Some(d) = &self.dispatch {
             let running = tasks.iter().map(|t| t.id.clone()).collect();
@@ -1635,7 +1655,7 @@ mod tests {
             seq: Seq(0),
             rejected: 0,
         };
-        let task = engine_task(&record, &worker, None);
+        let task = engine_task(&record, &worker, None, None);
         assert_eq!(task.state, TaskState::InReview);
         assert!(task.unanswered_since.is_some());
         assert_eq!(task.steer_working_since, None);

@@ -1634,6 +1634,7 @@ mod tests {
                 parked_at: None,
                 process_only: quark_systems::ProcessOnly::fallback("no bubblewrap".into()),
                 started_at: Some(started),
+                no_sign_of_life_since: None,
                 unanswered_since: None,
                 steer_working_since: None,
             };

@@ -492,12 +492,28 @@ impl Coordinator {
         note: &str,
         by: &str,
     ) -> Result<Seq> {
+        self.request_meta(project, task, note, by, None, None).await
+    }
+
+    /// As [`Self::request`], naming the worker generation and a
+    /// screen fingerprint for the wake (the fleet check).
+    pub async fn request_meta(
+        &self,
+        project: &ProjectId,
+        task: Option<quark_core::TaskId>,
+        note: &str,
+        by: &str,
+        generation: Option<&str>,
+        screen: Option<&str>,
+    ) -> Result<Seq> {
         if note.trim().is_empty() {
             return Err(CoreError::Invalid("an empty wake note".into()));
         }
         let ev = CoordinatorEvent::Requested {
             note: note.to_string(),
             by: by.to_string(),
+            generation: generation.map(str::to_string),
+            screen: screen.map(str::to_string),
         };
         self.append_for(project, task, &ev, None).await
     }

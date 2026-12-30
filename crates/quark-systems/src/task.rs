@@ -233,6 +233,12 @@ pub struct Task {
     /// recorded (an older version, a worker host, the coordinator).
     #[serde(default)]
     pub process_only: ProcessOnly,
+    /// When the task's worker last showed a sign of life, while it
+    /// has been quiet past the fleet check's limit. Absent while it
+    /// is active, parked, ended or finished, and whenever the
+    /// fleet check is switched off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_sign_of_life_since: Option<String>,
     /// What started this task, as far as Quark could tell; absent when
     /// not known (including tasks recorded before attribution landed).
     /// Set once at first start and never rewritten.

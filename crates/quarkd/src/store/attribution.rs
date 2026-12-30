@@ -2122,6 +2122,7 @@ mod tests {
             parked_at: None,
             process_only: quark_systems::ProcessOnly::unknown(),
             started_at: None,
+            no_sign_of_life_since: None,
             warnings: Vec::new(),
         };
         s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
@@ -2326,6 +2327,7 @@ mod tests {
             parked_at: None,
             process_only: quark_systems::ProcessOnly::unknown(),
             started_at: None,
+            no_sign_of_life_since: None,
             warnings: Vec::new(),
         };
         s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
@@ -2578,6 +2580,7 @@ mod tests {
             parked_at: None,
             process_only: quark_systems::ProcessOnly::unknown(),
             started_at: None,
+            no_sign_of_life_since: None,
             warnings: Vec::new(),
         };
         s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
@@ -2660,6 +2663,7 @@ mod tests {
             parked_at: None,
             process_only: quark_systems::ProcessOnly::unknown(),
             started_at: None,
+            no_sign_of_life_since: None,
             warnings: Vec::new(),
         };
         s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
@@ -2797,6 +2801,7 @@ mod tests {
             parked_at: None,
             process_only: quark_systems::ProcessOnly::unknown(),
             started_at: None,
+            no_sign_of_life_since: None,
             warnings: Vec::new(),
         };
         s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
@@ -2860,6 +2865,7 @@ mod tests {
             parked_at: None,
             process_only: quark_systems::ProcessOnly::unknown(),
             started_at: None,
+            no_sign_of_life_since: None,
             warnings: Vec::new(),
         };
         s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
@@ -2921,6 +2927,7 @@ mod tests {
             parked_at: None,
             process_only: quark_systems::ProcessOnly::unknown(),
             started_at: None,
+            no_sign_of_life_since: None,
             warnings: Vec::new(),
         };
         s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
@@ -3339,6 +3346,7 @@ mod tests {
             parked_at: None,
             process_only: quark_systems::ProcessOnly::unknown(),
             started_at: None,
+            no_sign_of_life_since: None,
             warnings: Vec::new(),
         };
         s.apply_snapshot(&pid, &crate::engine::FleetSnapshot { tasks: vec![task2] })
@@ -3518,6 +3526,7 @@ mod tests {
             parked_at: None,
             process_only: quark_systems::ProcessOnly::unknown(),
             started_at: None,
+            no_sign_of_life_since: None,
             warnings: Vec::new(),
         };
         s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
@@ -3943,6 +3952,7 @@ mod tests {
             parked_at: None,
             process_only: quark_systems::ProcessOnly::unknown(),
             started_at: None,
+            no_sign_of_life_since: None,
             warnings: Vec::new(),
         };
         s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })
@@ -4026,6 +4036,7 @@ mod tests {
             parked_at: None,
             process_only: quark_systems::ProcessOnly::unknown(),
             started_at: None,
+            no_sign_of_life_since: None,
             warnings: Vec::new(),
         };
         s.apply_snapshot(&p.id, &crate::engine::FleetSnapshot { tasks: vec![task] })

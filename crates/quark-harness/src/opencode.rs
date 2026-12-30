@@ -175,6 +175,49 @@ pub fn running_jobs(db: &Path, id: &str, since_ms: i64) -> BackgroundJobs {
     }
 }
 
+/// Whether a foreground tool of session `id` is still running: a
+/// `session_part` whose data is a `tool` part with
+/// `state.status == "running"`, created at or after `since_ms`
+/// (the current generation's launch, so a part left over from a
+/// crashed earlier generation does not count). A `question` part
+/// waits for a person, not a command, and does not count. A tool
+/// waiting on a permission request does not count either, but
+/// that is the caller's call: Quark knows the open permission
+/// requests itself, and this function does not guess at the
+/// part's shape for them. Read-only; the filtering happens in
+/// SQL, so a long session's parts are not loaded.
+///
+/// Observed in 2.6.7 (see `crates/quark-supervisor/tests/
+/// opencode_jobs_e2e.rs`): a foreground `shell` command leaves a
+/// `session_part` whose `state.status` is `running` while it
+/// runs and `completed` afterwards, and no `job` row at all. A
+/// shell waiting on a permission request still reads `running`
+/// (with `executed` false), so this function counts it too;
+/// the caller excludes it with Quark's own open-permission
+/// knowledge, which this function does not guess at.
+/// No `time.streamed` gate is applied: the caller's in-turn
+/// guard — not the part's stream state — separates a live tool
+/// from a leftover.
+pub fn foreground_tool_running(db: &Path, id: &str, since_ms: i64) -> BackgroundJobs {
+    if !well_formed_session_id(id) || !db.exists() {
+        return BackgroundJobs::Unknown;
+    }
+    match read_only(db, |con| {
+        let mut stmt = con.prepare(
+            "SELECT 1 FROM session_part WHERE session_id = ?1 AND time_created >= ?2 \
+             AND json_extract(data, '$.type') = 'tool' \
+             AND json_extract(data, '$.name') IS NOT 'question' \
+             AND json_extract(data, '$.state.status') = 'running' \
+             LIMIT 1",
+        )?;
+        stmt.exists(rusqlite::params![id, since_ms])
+    }) {
+        Ok(true) => BackgroundJobs::Running,
+        Ok(false) => BackgroundJobs::None,
+        Err(_) => BackgroundJobs::Unknown,
+    }
+}
+
 /// The first running job's kind and title, when the table can be
 /// read. The title is the only human text the row carries; callers
 /// redact and shorten it before it reaches an event or a message.
@@ -1707,6 +1750,57 @@ mod tests {
             .unwrap();
         assert_eq!(
             running_jobs(&no_table, "ses_live", 0),
+            BackgroundJobs::Unknown
+        );
+    }
+
+    #[test]
+    fn foreground_tool_running_reads_running_tool_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opencode.db");
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, \
+             ordinal INTEGER NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL); \
+             INSERT INTO session_part VALUES ('m1','ses_live',0,1000, \
+              '{\"type\":\"tool\",\"name\":\"shell\",\"state\":{\"status\":\"running\"}}'); \
+             INSERT INTO session_part VALUES ('m2','ses_live',1,2000, \
+              '{\"type\":\"tool\",\"name\":\"shell\",\"state\":{\"status\":\"completed\"}}'); \
+             INSERT INTO session_part VALUES ('m3','ses_live',2,3000, \
+              '{\"type\":\"tool\",\"name\":\"question\",\"state\":{\"status\":\"running\"}}'); \
+             INSERT INTO session_part VALUES ('m4','ses_old',3,4000, \
+              '{\"type\":\"tool\",\"name\":\"shell\",\"state\":{\"status\":\"running\"}}'); \
+             INSERT INTO session_part VALUES ('m5','ses_live',4,10, \
+              '{\"type\":\"tool\",\"name\":\"shell\",\"state\":{\"status\":\"running\"}}');",
+        )
+        .unwrap();
+        drop(con);
+        // The running shell part from this generation counts; the
+        // completed, question, other-session and pre-generation
+        // parts do not.
+        assert_eq!(
+            foreground_tool_running(&db, "ses_live", 1000),
+            BackgroundJobs::Running
+        );
+        // A generation started after the running part sees nothing.
+        assert_eq!(
+            foreground_tool_running(&db, "ses_live", 1001),
+            BackgroundJobs::None
+        );
+        // A pending-status part waits for a person, not a command.
+        let con = rusqlite::Connection::open(&db).unwrap();
+        con.execute_batch(
+            "INSERT INTO session_part VALUES ('m6','ses_pending',0,1000, \
+              '{\"type\":\"tool\",\"name\":\"shell\",\"state\":{\"status\":\"pending\"}}');",
+        )
+        .unwrap();
+        drop(con);
+        assert_eq!(
+            foreground_tool_running(&db, "ses_pending", 1000),
+            BackgroundJobs::None
+        );
+        assert_eq!(
+            foreground_tool_running(&dir.path().join("absent.db"), "ses_live", 0),
             BackgroundJobs::Unknown
         );
     }

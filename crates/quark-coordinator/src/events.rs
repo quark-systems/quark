@@ -67,7 +67,20 @@ pub enum CoordinatorEvent {
     Prompt { prompt: PromptRecord },
     /// A wake asked for from outside the log's own events, such as a
     /// trigger rule's `wake` action or the API.
-    Requested { note: String, by: String },
+    Requested {
+        note: String,
+        by: String,
+        /// The worker generation the wake was about, when the
+        /// caller names one (the fleet check). An older Quark
+        /// ignores the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<String>,
+        /// Short fingerprint of the worker's screen at the wake,
+        /// for the fleet check's once-per-standstill seed. An
+        /// older Quark ignores the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screen: Option<String>,
+    },
     /// The user answered a decision the coordinator raised with `ask_user`
     /// under `key`. Wakes the coordinator with the answer.
     Answered {

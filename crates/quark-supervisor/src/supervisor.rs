@@ -1265,6 +1265,101 @@ pub struct Quiet {
     pub read_message: Option<String>,
     /// Its newest report, when it has one (for the wake note).
     pub last_report: Option<crate::fleet::LastReport>,
+    /// Its last worker signal, when one was recorded (`busy` while
+    /// in a turn, `turn_end` after one).
+    pub last_signal: Option<LastSignal>,
+    /// Messages delivered to the current generation and not
+    /// answered, oldest first, excluding the fleet check's own
+    /// nudges (for the wake note).
+    pub unanswered: Vec<UnansweredMsg>,
+    /// When the worker last showed a sign of life in the log: a
+    /// report, a turn signal, or a message it read or answered.
+    /// A delivery alone is not one.
+    pub last_sign_of_life: Option<SystemTime>,
+    /// Whether a command is provably running, as the fleet check
+    /// last asked; `None` until it has asked.
+    pub background: Option<BackgroundState>,
+    /// Fingerprint of the worker's screen at the last watch, for
+    /// telling the same standstill from a new one after a restart.
+    pub screen_hash: Option<u64>,
+    /// When the screen last changed, as this quarkd has seen it
+    /// (a sign of life the log cannot say).
+    pub last_screen_change: Option<SystemTime>,
+}
+
+/// A wake the fleet check already made, read back from the log
+/// after a restart: a `coordinator.requested` by the fleet check,
+/// with the screen fingerprint it recorded, when it had one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetWakeRecord {
+    pub project: ProjectId,
+    pub task: TaskId,
+    pub generation: String,
+    pub at: SystemTime,
+    pub screen: Option<String>,
+    /// When the fleet check's own nudge was delivered to this
+    /// generation, if one was; the real nudge time, not a guess.
+    pub nudged_at: Option<SystemTime>,
+}
+
+/// A worker's last signal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastSignal {
+    pub name: String,
+    pub at: SystemTime,
+}
+
+/// A delivered message the worker has not answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnansweredMsg {
+    pub delivered_at: Option<SystemTime>,
+    pub first_line: String,
+}
+
+/// The fields of [`Quiet`] both `quiet_workers` and
+/// `background_waiting` compute from the same worker state:
+/// its last signal, its unanswered messages and its last sign
+/// of life. One helper, so the two lists cannot drift apart.
+fn quiet_shared(
+    w: &Worker,
+    g: &Generation,
+) -> (Option<LastSignal>, Vec<UnansweredMsg>, Option<SystemTime>) {
+    let last_signal = g.last_turn_at.map(|at| LastSignal {
+        name: if g.in_turn {
+            "busy".into()
+        } else {
+            "turn_end".into()
+        },
+        at,
+    });
+    let mut unanswered: Vec<UnansweredMsg> = w
+        .steers
+        .iter()
+        .filter(|s| {
+            s.delivered_to.as_deref() == Some(g.id.as_str())
+                && s.answered_at.is_none()
+                && !s.text.starts_with(FLEET_CHECK_NUDGE_PREFIX)
+        })
+        .map(|s| UnansweredMsg {
+            delivered_at: s.delivered_at,
+            // Redact first, then cut.
+            first_line: quark_redact::redact(s.text.lines().next().unwrap_or("").trim())
+                .chars()
+                .take(120)
+                .collect(),
+        })
+        .collect();
+    unanswered.sort_by_key(|m| m.delivered_at);
+    let mut last_sign_of_life = w.last_report().map(|r| r.at);
+    if let Some(t) = g.last_turn_at {
+        last_sign_of_life = Some(last_sign_of_life.map_or(t, |c: SystemTime| c.max(t)));
+    }
+    for s in &w.steers {
+        for t in [s.read_at, s.answered_at].into_iter().flatten() {
+            last_sign_of_life = Some(last_sign_of_life.map_or(t, |c: SystemTime| c.max(t)));
+        }
+    }
+    (last_signal, unanswered, last_sign_of_life)
 }
 
 /// What [`Supervisor::nudge`] did.
@@ -1286,6 +1381,16 @@ struct Watch {
     status: StatusFile,
     screen: u64,
     active_at: Instant,
+    /// Wall time of the last screen change this quarkd saw, if
+    /// any: a sign of life for the no-sign-of-life field, which
+    /// the log alone cannot say. `None` until the screen first
+    /// changes after the watch starts; the first look only sets
+    /// the hash, so the restart itself is not a sign of life.
+    screen_changed_at: Option<SystemTime>,
+    /// Whether this watch has seen a screen yet. The first look
+    /// sets only the hash (and `active_at`), never
+    /// `screen_changed_at`.
+    seen_screen: bool,
     stale_reported: bool,
     /// The prompt on the worker's screen, while one is.
     prompt: Option<PromptSeen>,
@@ -1496,6 +1601,12 @@ pub struct Supervisor {
     /// Last background-job answer per task, reused for
     /// [`BACKGROUND_CACHE`]: a host is asked at most that often.
     background_cache: Arc<Mutex<HashMap<Key, (BackgroundState, Instant)>>>,
+    /// When a worker last showed no sign of life, as decided by the
+    /// fleet check (which alone asks about a running command), with
+    /// the generation it was set for; the task API reads this.
+    /// Dropped at the first sign of life, and a new generation
+    /// never inherits it.
+    no_sign_of_life: Arc<Mutex<HashMap<Key, (SystemTime, String)>>>,
 }
 
 /// How often a done task whose worktree was kept (it held work that had not
@@ -1771,6 +1882,7 @@ impl Supervisor {
             recovered_hook: None,
             before_delivered: None,
             background_cache: Arc::default(),
+            no_sign_of_life: Arc::default(),
         })
     }
 
@@ -6460,6 +6572,73 @@ impl Supervisor {
         }
     }
 
+    /// The fleet check's record of when a worker showed no sign of
+    /// life, only while it is past the limit and still the same
+    /// generation; `None` otherwise.
+    pub fn no_sign_of_life(&self, project: &ProjectId, task: &TaskId) -> Option<SystemTime> {
+        let generation = self
+            .worker(project, task)
+            .ok()
+            .and_then(|w| w.current.map(|g| g.id))?;
+        self.no_sign_of_life
+            .lock()
+            .unwrap()
+            .get(&(project.clone(), task.clone()))
+            .filter(|(_, g)| *g == generation)
+            .map(|(at, _)| *at)
+    }
+
+    /// Record (or drop, with `None`) the fleet check's no-sign-of-life
+    /// time for a task. The fleet check alone decides: it asks about
+    /// a running command, the API read must not. A time already set
+    /// is kept: the first one is the standstill's start, and
+    /// recomputing it each sweep would write a task event for ever.
+    pub fn set_no_sign_of_life(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        generation: &str,
+        since: Option<SystemTime>,
+    ) {
+        let mut map = self.no_sign_of_life.lock().unwrap();
+        match since {
+            Some(s) => {
+                let key = (project.clone(), task.clone());
+                // Keep the first value of this generation.
+                if map.get(&key).is_none_or(|(_, g)| g != generation) {
+                    map.insert(key, (s, generation.to_string()));
+                }
+            }
+            None => {
+                map.remove(&(project.clone(), task.clone()));
+            }
+        }
+    }
+
+    /// Drop the no-sign-of-life time at the first sign of life
+    /// (a report, a signal, a screen change) or a new generation.
+    fn drop_no_sign_of_life(&self, key: &Key) {
+        self.no_sign_of_life.lock().unwrap().remove(key);
+    }
+
+    /// Test hook: pretend the worker has been quiet for `ago`,
+    /// so fleet-check tests need no sleeps. Only moves the
+    /// watch's activity clock; the screen hash is unchanged.
+    #[doc(hidden)]
+    pub fn backdate_watch_activity(&self, project: &ProjectId, task: &TaskId, ago: Duration) {
+        if let Some(w) = self
+            .watches
+            .lock()
+            .unwrap()
+            .get_mut(&(project.clone(), task.clone()))
+        {
+            w.active_at = Instant::now() - ago;
+        }
+        // The working-steer branch caps idle at the steer's read
+        // time, so backdate that (and the turn signal) too.
+        self.fleet.backdate_read_times(project, task, ago);
+    }
+
     /// Every running worker of a current generation with how long it has
     /// been quiet. A worker the supervisor has not watched yet (a daemon
     /// that just started) counts from when it first was.
@@ -6473,8 +6652,17 @@ impl Supervisor {
             .filter_map(|w| {
                 let g = w.current.as_ref().filter(|g| g.exited.is_none())?;
                 let record = states.get(&w.project, &w.task)?;
-                // An in-review worker with nothing to do is waiting, not
-                // quiet. One working on a steer counts from its last
+                // The one condition for a waiting worker to count
+                // as quiet, shared with the screen refresh in
+                // `note_working_screen` (quark-0zm): an in-review
+                // or on-a-decision worker with nothing to do is
+                // waiting, not quiet.
+                if matches!(record.state, TaskState::InReview | TaskState::NeedsDecision)
+                    && !w.review_quiet(record.state)
+                {
+                    return None;
+                }
+                // One working on a steer counts from its last
                 // activity, as a running worker does, but never from
                 // before the busy signal that started the turn. One in
                 // a turn whose newest report is `working` after a
@@ -6490,6 +6678,7 @@ impl Supervisor {
                         .filter(|x| x.generation == g.id)
                         .map(|x| x.active_at.elapsed())
                 };
+                let (last_signal, unanswered, last_sign_of_life) = quiet_shared(&w, g);
                 let (idle, stopped_mid, round_open) = match record.state {
                     TaskState::Running => (watch_idle()?, false, false),
                     TaskState::InReview | TaskState::NeedsDecision => {
@@ -6574,6 +6763,18 @@ impl Supervisor {
                         None
                     },
                     last_report: w.last_report().cloned(),
+                    last_signal,
+                    unanswered,
+                    last_sign_of_life,
+                    background: None,
+                    screen_hash: watches
+                        .get(&(w.project.clone(), w.task.clone()))
+                        .filter(|x| x.generation == g.id && x.seen_screen)
+                        .map(|x| x.screen),
+                    last_screen_change: watches
+                        .get(&(w.project.clone(), w.task.clone()))
+                        .filter(|x| x.generation == g.id)
+                        .and_then(|x| x.screen_changed_at),
                 })
             })
             .collect();
@@ -6607,6 +6808,7 @@ impl Supervisor {
                     .get(&(w.project.clone(), w.task.clone()))
                     .filter(|x| x.generation == g.id)
                     .map(|x| x.active_at.elapsed())?;
+                let (last_signal, unanswered, last_sign_of_life) = quiet_shared(&w, g);
                 Some(Quiet {
                     project: w.project.clone(),
                     task: w.task.clone(),
@@ -6619,6 +6821,18 @@ impl Supervisor {
                     stopped_read: false,
                     read_message: None,
                     last_report: w.last_report().cloned(),
+                    last_signal,
+                    unanswered,
+                    last_sign_of_life,
+                    background: None,
+                    screen_hash: watches
+                        .get(&(w.project.clone(), w.task.clone()))
+                        .filter(|x| x.generation == g.id && x.seen_screen)
+                        .map(|x| x.screen),
+                    last_screen_change: watches
+                        .get(&(w.project.clone(), w.task.clone()))
+                        .filter(|x| x.generation == g.id)
+                        .and_then(|x| x.screen_changed_at),
                 })
             })
             .collect();
@@ -6628,7 +6842,11 @@ impl Supervisor {
 
     /// Whether a background command may still be running for the
     /// task's current generation. Only OpenCode has a reliable signal
-    /// (its `job` table, local or through the host's relay); every
+    /// (its `job` table and, locally, a still-running foreground
+    /// tool part, through the host's relay for jobs only: an older
+    /// relay's `None` proves no background job, not that no
+    /// foreground command runs, so a host answer of `None` is kept
+    /// as-is and callers treat the gate as today's); every
     /// other harness is [`BackgroundState::Unknown`] — there is no
     /// signal to read, and a live child process is not proof the
     /// agent is waiting on a command rather than sitting at its
@@ -6679,7 +6897,53 @@ impl Supervisor {
             .unwrap_or(0);
         match &w.assignment.host {
             None => match &self.config.opencode_db {
-                Some(db) => quark_harness::opencode::running_jobs(db, session, since_ms).into(),
+                Some(db) => {
+                    // A foreground tool still running in a live turn
+                    // counts the same as a background job. Only asked
+                    // while in a turn: a part left over from a crashed
+                    // generation is not proof of anything.
+                    let jobs = quark_harness::opencode::running_jobs(db, session, since_ms);
+                    if matches!(jobs, quark_harness::opencode::BackgroundJobs::Running) {
+                        return BackgroundState::Running;
+                    }
+                    // A running part proves nothing once the
+                    // generation's own server is known gone.
+                    let server_gone = self
+                        .watch_snapshot(&(project.clone(), task.clone(), session.to_string()))
+                        .await
+                        .is_some_and(|w| w.gone_since_ms.is_some());
+                    // A tool waiting on a permission request is
+                    // waiting on a person, not running a command:
+                    // with one open (or a prompt on the screen),
+                    // a running part does not count.
+                    let prompt_open = self
+                        .watches
+                        .lock()
+                        .unwrap()
+                        .get(&(project.clone(), task.clone()))
+                        .filter(|x| x.generation == g.id)
+                        .is_some_and(|x| x.prompt.is_some());
+                    if g.in_turn
+                        && !server_gone
+                        && !prompt_open
+                        && !self.has_open_permission(project, task)
+                    {
+                        let fg =
+                            quark_harness::opencode::foreground_tool_running(db, session, since_ms);
+                        if matches!(fg, quark_harness::opencode::BackgroundJobs::Running) {
+                            return BackgroundState::Running;
+                        }
+                        // A readable database with no job and no
+                        // running tool part: nothing runs. An
+                        // unreadable one stays Unknown.
+                        if matches!(fg, quark_harness::opencode::BackgroundJobs::Unknown)
+                            && matches!(jobs, quark_harness::opencode::BackgroundJobs::None)
+                        {
+                            return BackgroundState::Unknown;
+                        }
+                    }
+                    jobs.into()
+                }
                 None => BackgroundState::Unknown,
             },
             Some(host) => match self.hosts.as_ref().and_then(|h| h.connected(host)) {
@@ -6743,6 +7007,109 @@ impl Supervisor {
             },
         )
         .await
+    }
+
+    /// The newest fleet-check wake per task that still covers the
+    /// current generation: a `coordinator.requested` by the fleet
+    /// check, naming the current generation, after which the worker
+    /// showed no sign of life and no new message was delivered.
+    /// Read by kind, so a long log costs one indexed scan. The
+    /// fleet check seeds its once-per-standstill memory from
+    /// this; older wakes and wakes followed by a sign of life do
+    /// not silence a new standstill.
+    pub async fn fleet_check_wakes(&self) -> Vec<FleetWakeRecord> {
+        let mut newest: std::collections::HashMap<(ProjectId, TaskId), (Seq, FleetWakeRecord)> =
+            std::collections::HashMap::new();
+        let mut after = Seq::ZERO;
+        loop {
+            let Ok(events) = self
+                .log
+                .read_kind("coordinator.requested", after, BATCH)
+                .await
+            else {
+                break;
+            };
+            if events.is_empty() {
+                break;
+            }
+            for e in events {
+                after = e.seq;
+                let Some(task) = &e.task else { continue };
+                if e.payload.get("by").and_then(serde_json::Value::as_str)
+                    != Some("the fleet check")
+                {
+                    continue;
+                }
+                let Some(generation) = e
+                    .payload
+                    .get("generation")
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                let at = SystemTime::UNIX_EPOCH
+                    + Duration::from_secs(e.ts.unix_timestamp().max(0) as u64)
+                    + Duration::from_nanos(e.ts.nanosecond() as u64);
+                newest.insert(
+                    (e.project.clone(), task.clone()),
+                    (
+                        e.seq,
+                        FleetWakeRecord {
+                            project: e.project.clone(),
+                            task: task.clone(),
+                            generation: generation.to_string(),
+                            at,
+                            screen: e
+                                .payload
+                                .get("screen")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_string),
+                            nudged_at: None,
+                        },
+                    ),
+                );
+            }
+        }
+        let mut out = Vec::new();
+        for ((project, task), (_, wake)) in newest {
+            let Ok(w) = self.worker(&project, &task) else {
+                continue;
+            };
+            let Some(g) = w.current.as_ref().filter(|g| g.exited.is_none()) else {
+                continue;
+            };
+            if g.id != wake.generation {
+                continue;
+            }
+            let sign_of_life_after = |at: SystemTime| {
+                w.last_report().is_some_and(|r| r.at > at)
+                    || g.last_turn_at.is_some_and(|t| t > at)
+                    || w.steers.iter().any(|s| {
+                        s.read_at.is_some_and(|t| t > at) || s.answered_at.is_some_and(|t| t > at)
+                    })
+            };
+            let delivered_after = w.steers.iter().any(|s| {
+                !s.text.starts_with(FLEET_CHECK_NUDGE_PREFIX)
+                    && s.delivered_at.is_some_and(|t| t > wake.at)
+            });
+            if !sign_of_life_after(wake.at) && !delivered_after {
+                let mut wake = wake;
+                // The newest fleet-check nudge delivered to this
+                // generation, so a seeded wake can name the real
+                // nudge instead of claiming one that never happened.
+                wake.nudged_at = w
+                    .steers
+                    .iter()
+                    .filter(|s| {
+                        s.delivered_to.as_deref() == Some(g.id.as_str())
+                            && s.text.starts_with(FLEET_CHECK_NUDGE_PREFIX)
+                    })
+                    .filter_map(|s| s.delivered_at)
+                    .max();
+                out.push(wake);
+            }
+        }
+        out
     }
 
     /// Whether the task's worktree (on this machine) has uncommitted
@@ -7078,6 +7445,7 @@ impl Supervisor {
                 if status.offset() != before {
                     w.active_at = Instant::now();
                     w.stale_reported = false;
+                    self.drop_no_sign_of_life(key);
                 }
                 w.status = status;
             }
@@ -7947,6 +8315,7 @@ impl Supervisor {
         if let Some(watch) = self.watches.lock().unwrap().get_mut(&key) {
             watch.active_at = Instant::now();
             watch.stale_reported = false;
+            self.drop_no_sign_of_life(&key);
         }
         // A permission request or form answered before its synthetic
         // `Ask` was handled (its reply beat the synthetic message in
@@ -9095,9 +9464,7 @@ impl Supervisor {
             // has already refreshed the watch and this is a no-op,
             // and with parking off the first look at a change still
             // refreshes `active_at` here instead of counting as idle.
-            if (state == TaskState::InReview && w.round_open())
-                || (state == TaskState::NeedsDecision && w.stopped_mid())
-            {
+            if w.review_quiet(state) {
                 if let Some(snap) = &snap {
                     self.note_working_screen(key, &g, snap);
                 }
@@ -9556,9 +9923,17 @@ impl Supervisor {
         let screen = hash(&snap.bytes);
         let mut watches = self.watches.lock().unwrap();
         if let Some(watch) = watches.get_mut(key).filter(|x| x.generation == g.id) {
+            if !watch.seen_screen {
+                watch.screen = screen;
+                watch.seen_screen = true;
+                watch.active_at = Instant::now();
+                return;
+            }
             if watch.screen != screen {
                 watch.screen = screen;
                 watch.active_at = Instant::now();
+                watch.screen_changed_at = Some(SystemTime::now());
+                self.drop_no_sign_of_life(key);
             }
         }
     }
@@ -9591,9 +9966,17 @@ impl Supervisor {
             let Some(watch) = watches.get_mut(key).filter(|x| x.generation == g.id) else {
                 return Ok(0);
             };
+            if !watch.seen_screen {
+                watch.screen = screen;
+                watch.seen_screen = true;
+                watch.active_at = Instant::now();
+                return Ok(0);
+            }
             if watch.screen != screen {
                 watch.screen = screen;
                 watch.active_at = Instant::now();
+                watch.screen_changed_at = Some(SystemTime::now());
+                self.drop_no_sign_of_life(key);
                 return Ok(0);
             }
             if watch.prompt.is_some() {
@@ -10602,10 +10985,18 @@ impl Supervisor {
             let Some(w) = watches.get_mut(key).filter(|w| w.generation == g.id) else {
                 return Ok(0);
             };
+            if !w.seen_screen {
+                w.screen = screen;
+                w.seen_screen = true;
+                w.active_at = Instant::now();
+                return Ok(0);
+            }
             if w.screen != screen {
                 w.screen = screen;
                 w.active_at = Instant::now();
+                w.screen_changed_at = Some(SystemTime::now());
                 w.stale_reported = false;
+                self.drop_no_sign_of_life(key);
                 return Ok(0);
             }
             let idle = w.active_at.elapsed();
@@ -11329,6 +11720,8 @@ impl Watch {
             status: fresh_status(task, id, dir, repo),
             screen: 0,
             active_at: Instant::now(),
+            screen_changed_at: None,
+            seen_screen: false,
             stale_reported: false,
             prompt: None,
             stall: stall::Stall::default(),

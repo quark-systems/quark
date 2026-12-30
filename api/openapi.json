@@ -28727,6 +28727,13 @@
             ],
             "description": "The model the worker runs: what its session log reports, else what\nit was started with. Absent for the harness default before the log\nsays."
           },
+          "no_sign_of_life_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the task's worker last showed a sign of life, while it\nhas been quiet past the fleet check's limit. Absent while it\nis active, parked, ended or finished, and whenever the\nfleet check is switched off."
+          },
           "parked_at": {
             "type": [
               "string",
