@@ -6,6 +6,7 @@
 
 export * from "./client";
 export * from "./attribution";
+export * from "./agents";
 export * from "./projects";
 export * from "./splits";
 export * from "./transfers";
@@ -38,6 +39,7 @@ export * from "./systemHealth";
 export * from "./pairing";
 export * from "./audit";
 
+import { agentsApi } from "./agents";
 import { projectsApi } from "./projects";
 import { splitsApi } from "./splits";
 import { transfersApi } from "./transfers";
@@ -71,6 +73,7 @@ import { pairingApi } from "./pairing";
 import { auditApi } from "./audit";
 
 export const api = {
+  ...agentsApi,
   ...projectsApi,
   ...splitsApi,
   ...transfersApi,

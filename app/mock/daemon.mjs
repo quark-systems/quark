@@ -498,7 +498,20 @@ function coordinatorContextOf(proj) {
 }
 // Changes of a coordinator's agent (quarkd's switch.rs): each step a moment after the last.
 const switches = new Map();
+// Projects whose next restart stays in "switching" for 7 seconds (POST /mock/restart-slow).
+const slowRestarts = new Set();
 const sameAgent = (a, b) => ["harness", "model", "effort", "pool"].every((k) => (a?.[k] ?? null) === (b?.[k] ?? null));
+// Demo person for starts the mock records itself (change agent, restart).
+const demoPerson = { id: "per_ada", name: "Ada Lovelace", proof: "quark_cloud" };
+function recordGeneration(pid, entry) {
+  const list = agentGenerations.get(pid) ?? [];
+  agentGenerations.set(pid, [entry, ...list]);
+}
+function generationEntry(pid, { task_id = null, kind, cause, started_by, harness = "claude-code", model = null, mins = 0 }) {
+  return { id: `gen-mock-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, project_id: pid, task_id, kind,
+    generation: `gen-mock-${Date.now()}`, cause, started_by, accountable: { source: "asked", person: demoPerson },
+    harness, model, started_at: new Date(Date.now() - mins * 60_000).toISOString() };
+}
 function startSwitch(proj, to) {
   const kind = proj.agent_config?.harness === to.harness ? "resume" : "handoff";
   const sw = { id: `sw_${Date.now()}`, project_id: proj.id, from: proj.agent_config ?? null, to, kind, state: "requested",
@@ -507,8 +520,19 @@ function startSwitch(proj, to) {
   const steps = kind === "handoff" ? ["wrapping_up", "switching", "starting", "briefing", "done"] : ["switching", "starting", "briefing", "done"];
   steps.forEach((state, i) => setTimeout(() => {
     sw.state = state; sw.updated_at = now();
-    if (state === "switching") { proj.agent_config = to; emit("project.updated", { ...proj }, proj.id); }
-    if (state === "done") chat(proj.id, "assistant", kind === "resume" ? "Carrying on with the new model." : "I took over from the previous coordinator.");
+    if (state === "switching") {
+      proj.agent_config = to; emit("project.updated", { ...proj }, proj.id);
+      // A worker start lands first; the coordinator's own follows when
+      // the new session starts.
+      recordGeneration(proj.id, generationEntry(proj.id, { kind: "worker", cause: "spawn", started_by: { kind: "coordinator" } }));
+    }
+    if (state === "starting") {
+      recordGeneration(proj.id, generationEntry(proj.id, { kind: "coordinator", cause: kind === "resume" ? "relaunch" : "spawn",
+        started_by: { kind: "person", person: demoPerson }, harness: to.harness, model: to.model }));
+    }
+    if (state === "done") {
+      chat(proj.id, "assistant", kind === "resume" ? "Carrying on with the new model." : "I took over from the previous coordinator.");
+    }
   }, (QUIET ? 40 : 600) * (i + 1)));
   return sw;
 }
@@ -1643,6 +1667,9 @@ fetch("http://127.0.0.1:${PORT}/v1/health").then(() => { document.getElementById
 const LONG_PATH = "tempo/iris/sandbox/environments/development/gateway-with-the-agentic-presign-route/deploy-the-tagged-release.sh";
 const LONG_URL = "https://tempo-prism.gateway.example.com/arke/v1/agentic/presign?route=agentic-presign-route&release=v0.10.2-rc.1";
 const LONG_SENTENCE = "cut a formal release from main with the merged agentic presign route, then deploy that tagged build to the development cluster and verify it with a bearer token";
+// Agent generations by Project id, newest first (the `GET /v1/projects/{id}/agents`
+// shape from api/openapi.json). Seeded by seedAttribution.
+const agentGenerations = new Map();
 // The long-text Project's split plan (project id to { split, preview }); no other demo Project has one.
 const splits = new Map();
 // Its plan to hand work over, the same way.
@@ -1697,6 +1724,123 @@ function seedAttribution() {
     started_by: { kind: "unknown" }, accountable: { source: "not_known" } });
   addProject({ id: "attribution-started-only", name: "Started, no accountable", agent_config: { harness: "claude-code" },
     started_by: { kind: "coordinator" } });
+  // Agent generations, newest first. The signed-in asker's task has seven
+  // showable starts (one not-known start sits between them); the Project's
+  // coordinator has more than a page of its own among other agents' starts.
+  const G = (id, kind, cause, task_id, started_by, accountable, mins, extra = {}) =>
+    ({ id, project_id: "attribution", task_id, kind, generation: "gen-" + id, cause, started_by, accountable,
+       harness: "claude-code", model: "sonnet", started_at: minutesAgo(mins), ...extra });
+  const askedAda = { source: "asked", person: ada };
+  const ownerGrace = { source: "owner", person: grace };
+  const list = [
+    G("gen-01", "coordinator", "spawn", null, { kind: "person", person: ada }, askedAda, 1),
+    G("gen-02", "worker", "relaunch", "attr-signed-in-asker", { kind: "person", person: grace }, ownerGrace, 2),
+    G("gen-03", "coordinator", "relaunch", null, { kind: "person", person: grace }, ownerGrace, 3),
+    G("gen-04", "worker", "wake", "attr-signed-in-asker", { kind: "coordinator" }, askedAda, 4),
+    G("gen-05", "worker", "spawn", "attr-owner-fallback", { kind: "coordinator" }, ownerGrace, 5),
+    G("gen-06", "coordinator", "recover", null, { kind: "quark", ref: "recover" }, askedAda, 6),
+    G("gen-07", "worker", "spawn", "attr-signed-in-asker", { kind: "person", person: ada }, askedAda, 7),
+    G("gen-08", "reviewer", "spawn", "attr-signed-in-asker", { kind: "quark", ref: "review" }, askedAda, 8, { harness: "codex", model: "gpt-5.5" }),
+    G("gen-09", "coordinator", "wake", null, { kind: "quark", ref: "wake" }, askedAda, 9),
+    G("gen-10", "worker", "recover", "attr-signed-in-asker", { kind: "quark", ref: "recover" }, askedAda, 10),
+    G("gen-11", "verifier", "spawn", "attr-signed-in-asker", { kind: "quark", ref: "verification" }, askedAda, 11, { harness: "codex", model: "gpt-5.5" }),
+    G("gen-12", "coordinator", "spawn", null, { kind: "person", person: ada }, askedAda, 12),
+    G("gen-13", "worker", "spawn", "attr-signed-in-asker", { kind: "quark", ref: "spawn" }, { source: "not_known" }, 13),
+    G("gen-14", "worker", "relaunch", "attr-signed-in-asker", { kind: "person", person: grace }, ownerGrace, 14),
+    G("gen-15", "coordinator", "relaunch", null, { kind: "person", person: grace }, ownerGrace, 15),
+    G("gen-16", "worker", "wake", "attr-signed-in-asker", { kind: "coordinator" }, askedAda, 16),
+    G("gen-17", "coordinator", "spawn", null, { kind: "person", person: ada }, askedAda, 17),
+    G("gen-18", "worker", "spawn", "attr-signed-in-asker", { kind: "person", person: ada }, askedAda, 18),
+    G("gen-19", "coordinator", "wake", null, { kind: "quark", ref: "wake" }, askedAda, 19),
+    G("gen-20", "coordinator", "spawn", null, { kind: "person", person: ada }, askedAda, 20),
+    G("gen-21", "coordinator", "relaunch", null, { kind: "person", person: grace }, ownerGrace, 21),
+  ];
+  // A long-named person on the long-name task, for the long-text check.
+  list.unshift({ id: "gen-long-1", project_id: "attribution", task_id: "attr-long-name", kind: "worker", generation: "gen-long-1",
+    cause: "spawn", started_by: { kind: "person", person: longName }, accountable: { source: "asked", person: longName },
+    harness: "claude-code", model: "claude-sonnet-5-5-with-a-long-model-name-for-the-gateway", started_at: minutesAgo(3) });
+  agentGenerations.set("attribution", list);
+  // Quiet: every start only declared or not known.
+  const quietProj = addProject({ id: "attribution-quiet", name: "Quiet starts", agent_config: { harness: "claude-code" },
+    started_by: { kind: "person", person: declared }, accountable: { source: "declared", person: declared } });
+  const quietTask = addTask(quietProj.id, { id: "attr-quiet", title: "Quiet task", state: "running", harness: "claude-code",
+    started_by: { kind: "person", person: declared }, accountable: { source: "declared", person: declared } }, { silent: true });
+  agentGenerations.set("attribution-quiet", [
+    { id: "gen-q1", project_id: quietProj.id, task_id: quietTask.id, kind: "worker", generation: "gen-q1", cause: "spawn",
+      started_by: { kind: "person", person: declared }, accountable: { source: "declared", person: declared },
+      harness: "claude-code", model: null, started_at: minutesAgo(4) },
+    { id: "gen-q2", project_id: quietProj.id, task_id: quietTask.id, kind: "worker", generation: "gen-q2", cause: "wake",
+      started_by: { kind: "coordinator" }, accountable: { source: "not_known" }, harness: null, model: null, started_at: minutesAgo(9) },
+  ]);
+  // Two projects of their own for the settings change/restart tests,
+  // so recorded starts never leak between them.
+  const seedCoordinatorProject = (id, name) => {
+    const proj = addProject({ id, name, agent_config: { harness: "claude-code" },
+      started_by: { kind: "person", person: ada }, accountable: { source: "asked", person: ada } });
+    const causes = ["spawn", "relaunch", "wake", "recover", "spawn"];
+    agentGenerations.set(id, causes.map((cause, i) => ({
+      id: `gen-${id}-${i + 1}`, project_id: id, task_id: null, kind: "coordinator",
+      generation: `gen-${id}-${i + 1}`, cause,
+      started_by: i % 2 ? { kind: "coordinator" } : { kind: "person", person: ada },
+      accountable: i % 2 ? ownerGrace : askedAda, harness: "claude-code", model: "sonnet",
+      started_at: minutesAgo(i + 1) })));
+    return proj;
+  };
+  seedCoordinatorProject("attribution-change", "Change agent demo");
+  seedCoordinatorProject("attribution-restart", "Restart demo");
+  seedCoordinatorProject("attribution-slow", "Slow restart demo");
+  seedCoordinatorProject("attribution-firstseen", "First seen at starting demo");
+  // More starts for the owner-fallback task, for the held-answer test.
+  list.push(
+    G("gen-22", "worker", "relaunch", "attr-owner-fallback", { kind: "person", person: grace }, ownerGrace, 22),
+    G("gen-23", "worker", "wake", "attr-owner-fallback", { kind: "coordinator" }, ownerGrace, 23),
+  );
+  // A busy Project: well over 15 worker starts newer than the
+  // coordinator's own, so a small page budget would miss them all.
+  const busyProj = addProject({ id: "attribution-busy", name: "Busy project", agent_config: { harness: "claude-code" },
+    started_by: { kind: "person", person: ada }, accountable: { source: "asked", person: ada } });
+  const busyTask = addTask(busyProj.id, { id: "attr-busy", title: "Busy task", state: "running", harness: "claude-code" }, { silent: true });
+  const busy = [];
+  for (let i = 1; i <= 18; i++) busy.push({ id: `gen-busy-w${i}`, project_id: busyProj.id, task_id: busyTask.id, kind: "worker",
+    generation: `gen-busy-w${i}`, cause: i % 2 ? "spawn" : "relaunch", started_by: { kind: "coordinator" },
+    accountable: { source: "asked", person: ada }, harness: "claude-code", model: "sonnet", started_at: minutesAgo(i) });
+  busy.push(
+    { id: "gen-busy-c1", project_id: busyProj.id, task_id: null, kind: "coordinator", generation: "gen-busy-c1", cause: "spawn",
+      started_by: { kind: "person", person: ada }, accountable: { source: "asked", person: ada },
+      harness: "claude-code", model: "sonnet", started_at: minutesAgo(19) },
+    { id: "gen-busy-c2", project_id: busyProj.id, task_id: null, kind: "coordinator", generation: "gen-busy-c2", cause: "relaunch",
+      started_by: { kind: "person", person: grace }, accountable: { source: "owner", person: grace },
+      harness: "claude-code", model: "sonnet", started_at: minutesAgo(20) },
+  );
+  agentGenerations.set("attribution-busy", busy);
+  // A task whose first starts are all quiet, past the page budget,
+  // with showable starts only after them.
+  const qbProj = addProject({ id: "attribution-quiet-budget", name: "Quiet then showable", agent_config: { harness: "claude-code" } });
+  const qbTask = addTask(qbProj.id, { id: "attr-quiet-budget", title: "Quiet then showable task", state: "running", harness: "claude-code" }, { silent: true });
+  const qb = [];
+  for (let i = 1; i <= 16; i++) qb.push({ id: `gen-qb-q${i}`, project_id: qbProj.id, task_id: qbTask.id, kind: "worker",
+    generation: `gen-qb-q${i}`, cause: "wake", started_by: { kind: "coordinator" }, accountable: { source: "not_known" },
+    harness: null, model: null, started_at: minutesAgo(i) });
+  qb.push(
+    { id: "gen-qb-s1", project_id: qbProj.id, task_id: qbTask.id, kind: "worker", generation: "gen-qb-s1", cause: "spawn",
+      started_by: { kind: "person", person: ada }, accountable: { source: "asked", person: ada },
+      harness: "claude-code", model: "sonnet", started_at: minutesAgo(17) },
+    { id: "gen-qb-s2", project_id: qbProj.id, task_id: qbTask.id, kind: "worker", generation: "gen-qb-s2", cause: "relaunch",
+      started_by: { kind: "person", person: grace }, accountable: { source: "owner", person: grace },
+      harness: "claude-code", model: "sonnet", started_at: minutesAgo(18) },
+  );
+  // Twenty quiet starts and nothing else: no section, however many.
+  const q20Task = addTask(qbProj.id, { id: "attr-quiet-20", title: "Twenty quiet starts", state: "running", harness: "claude-code" }, { silent: true });
+  const q20 = [];
+  for (let i = 1; i <= 20; i++) q20.push({ id: `gen-q20-${i}`, project_id: qbProj.id, task_id: q20Task.id, kind: "worker",
+    generation: `gen-q20-${i}`, cause: "wake", started_by: { kind: "coordinator" }, accountable: { source: "not_known" },
+    harness: null, model: null, started_at: minutesAgo(i) });
+  // Stored per project, filtered by task_id; keep the quiet-budget list first.
+  agentGenerations.set("attribution-quiet-budget", [...qb, ...q20]);
+  const p404 = addProject({ id: "attribution-404", name: "Old daemon", agent_config: { harness: "claude-code" } });
+  addTask(p404.id, { id: "attr-404", title: "Old daemon task", state: "running", harness: "claude-code" }, { silent: true });
+  const pErr = addProject({ id: "attribution-error", name: "Failing starts", agent_config: { harness: "claude-code" } });
+  addTask(pErr.id, { id: "attr-error", title: "Failing starts task", state: "running", harness: "claude-code" }, { silent: true });
   return proj;
 }
 function seedLongText() {
@@ -2206,6 +2350,20 @@ const server = http.createServer(async (req, res) => {
     projects.delete(proj.id);
     emit("project.deleted", { id: proj.id, name: proj.name }, proj.id);
     return send(res, 204);
+  }
+  // Agent generations, newest first: `task_id` filters to one task,
+  // `before` is the id of the oldest entry of the previous page.
+  if ((r = m(/^\/v1\/projects\/([^/:]+)\/agents$/)) && req.method === "GET") {
+    const pid = decodeURIComponent(r[1]);
+    if (pid === "attribution-404") return send(res, 404, { error: { code: "route_not_found", message: "no such route" } });
+    if (pid === "attribution-error") return send(res, 500, { error: { code: "boom", message: "generations unavailable" } });
+    const all = agentGenerations.get(pid) ?? [];
+    const taskId = url.searchParams.get("task_id");
+    const before = url.searchParams.get("before");
+    const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 200, 1), 1000);
+    let list = taskId ? all.filter((g) => g.task_id === taskId) : all;
+    if (before) { const i = list.findIndex((g) => g.id === before); list = i >= 0 ? list.slice(i + 1) : []; }
+    return send(res, 200, list.slice(0, limit));
   }
   if ((r = m(/^\/v1\/projects\/([^/:]+)(:provision)?$/))) {
     const proj = projects.get(decodeURIComponent(r[1]));
@@ -3539,6 +3697,34 @@ const server = http.createServer(async (req, res) => {
     if (sameAgent(proj.agent_config, to)) return invalid(res, "the coordinator already runs this agent");
     return send(res, 202, startSwitch(proj, to));
   }
+  if ((r = m(/^\/v1\/coordinators\/([^/:]+):restart$/)) && req.method === "POST") {
+    const proj = projects.get(decodeURIComponent(r[1]));
+    if (!proj) return notFound(res);
+    if (!proj.agent_config) return invalid(res, "the coordinator has no agent to restart");
+    const open = switches.get(proj.id);
+    if (open && open.state !== "done" && open.state !== "failed")
+      return send(res, 409, { error: { code: "conflict", message: "the coordinator is already switching agents" } });
+    // As quarkd: a resume switch to the agent it already runs, walked
+    // through its states; the coordinator's start is recorded when
+    // the new session starts, by the person who pressed it.
+    const to = proj.agent_config;
+    const sw = { id: `sw_${Date.now()}`, project_id: proj.id, from: to, to, kind: "resume", state: "requested",
+      brief: null, error: null, requested_at: now(), updated_at: now() };
+    switches.set(proj.id, sw);
+    // A slow restart stays in "switching" for 7 seconds before the new
+    // session starts, so the starts list's first re-reads miss it.
+    const delays = slowRestarts.has(proj.id) ? [40, 7000, 7040, 7080] : ["switching", "starting", "briefing", "done"].map((_, i) => (QUIET ? 40 : 600) * (i + 1));
+    ["switching", "starting", "briefing", "done"].forEach((state, i) => setTimeout(() => {
+      sw.state = state; sw.updated_at = now();
+      if (state === "switching")
+        recordGeneration(proj.id, generationEntry(proj.id, { kind: "worker", cause: "spawn", started_by: { kind: "coordinator" } }));
+      if (state === "starting")
+        recordGeneration(proj.id, generationEntry(proj.id, { kind: "coordinator", cause: "relaunch",
+          started_by: { kind: "person", person: demoPerson }, harness: to.harness, model: to.model ?? null }));
+      if (state === "done") chat(proj.id, "assistant", "Restarted, carrying on in the same conversation.");
+    }, delays[i]));
+    return send(res, 202, sw);
+  }
   if ((r = m(/^\/v1\/coordinators\/([^/:]+):interrupt$/)) && req.method === "POST") {
     if (!chats.has(decodeURIComponent(r[1]))) return notFound(res);
     return send(res, 202, { coordinator_id: decodeURIComponent(r[1]), confirmed: true, accepted_at: now() });
@@ -3843,6 +4029,11 @@ const server = http.createServer(async (req, res) => {
     }
   }
   if (p === "/mock/long-text" && req.method === "POST") return send(res, 201, seedLongText());
+  if (p === "/mock/restart-slow" && req.method === "POST") {
+    const b = await readJson(req);
+    if (b?.pid) slowRestarts.add(b.pid);
+    return send(res, 204);
+  }
   if (p === "/mock/attribution" && req.method === "POST") return send(res, 201, seedAttribution());
   if (p === "/mock/attribution-event-first" && req.method === "POST") return send(res, 201, seedEventFirst());
   if (p === "/mock/pull-requests/stray" && req.method === "POST") {

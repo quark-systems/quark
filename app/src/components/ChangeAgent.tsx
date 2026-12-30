@@ -1,10 +1,10 @@
 // Settings › Agent: change the coordinator's harness, model, effort or pool, or restart it in
 // the same conversation (`POST /v1/coordinators/{id}:restart`), and follow the switch to its end (`PUT /v1/coordinators/{id}/agent`, then its context's `switch`).
 // The daemon's protocol is in docs/engine/coordinator-switch.md.
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Account, AgentConfig, api, CoordinatorSwitch, HarnessInfo, NotAvailable } from "../api";
 import { poolsFor } from "../accounts";
-import { switching, switchLine } from "../coordinatorContext";
+import { nextSwitchSeen, switching, switchLine, type SwitchSeen } from "../coordinatorContext";
 import { isPaused, useStore } from "../store";
 import { Button, ControlRow, Field, Form, FormActions, FormError, Select, TextInput } from "../ui";
 import { errText } from "../util";
@@ -19,10 +19,31 @@ export function ChangeAgent({ pid, agent, onChanged }: { pid: string; agent?: Ag
   const [sw, setSw] = useState<CoordinatorSwitch | null>(null);
   const [open, setOpen] = useState(false);
   const [unavailable, setUnavailable] = useState(false);
+  const live = useRef(true);
+  useEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
+  const currentPid = useRef(pid);
+  currentPid.current = pid;
+  const onChangedRef = useRef(onChanged);
+  onChangedRef.current = onChanged;
+  const seen = useRef<SwitchSeen | null>(null);
   const read = () => {
     if (isPaused()) return Promise.resolve();
-    return api.coordinatorContext(pid).then((c) => setSw(c.switch ?? null))
-      .catch((e) => { if (e instanceof NotAvailable) setUnavailable(true); });
+    const asked = pid;
+    return api.coordinatorContext(asked).then((c) => {
+      // An answer for a Project no longer shown, or after unmounting,
+      // is dropped: it must not set state or fire onChanged.
+      if (!live.current || currentPid.current !== asked) return;
+      // Compare where the answer arrives, keyed by the pid it was
+      // asked for: the first answer is the baseline (also when it
+      // holds no switch), and every later change of switch id or
+      // state (other than requested/wrapping_up) calls onChanged,
+      // so the starts list re-reads as the new session comes up.
+      // Restarts go through the same states, so they fire here too.
+      const r = nextSwitchSeen(seen.current, asked, c.switch);
+      seen.current = r.seen;
+      setSw(c.switch ?? null);
+      if (r.counts) onChangedRef.current();
+    }).catch((e) => { if (e instanceof NotAvailable) setUnavailable(true); });
   };
   useEffect(() => { if (!paused) void read(); }, [pid, paused]);
   const under = switching(sw);
@@ -31,9 +52,6 @@ export function ChangeAgent({ pid, agent, onChanged }: { pid: string; agent?: Ag
     const t = setInterval(() => void read(), POLL_MS);
     return () => clearInterval(t);
   }, [under, pid, paused]);
-  // The new agent shows once the switch commits it.
-  const state = sw?.state;
-  useEffect(() => { if (state && state !== "requested" && state !== "wrapping_up") onChanged(); }, [state]);
 
   const [restarting, setRestarting] = useState(false);
   const [restartError, setRestartError] = useState<string | null>(null);

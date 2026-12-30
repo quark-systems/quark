@@ -59,10 +59,14 @@ export function Attribution({ startedBy, accountable, quiet = false, subject = "
       {lines.map((l) => (
         <div key={l.label} className="flex min-w-0 items-baseline gap-2">
           <dt className="shrink-0 text-dim">{l.label}</dt>
-          <dd className="m-0 min-w-0 flex items-baseline gap-1.5">
-            {l.name && <Fit className="font-medium text-fg">{l.name}</Fit>}
-            {l.name && <span className="shrink-0 text-dim">·</span>}
-            <span className="min-w-0 text-dim">{l.detail}</span>
+          {/* The name keeps its full width; the explanation flows on
+              behind it as text, wrapping onto the next line when the
+              line fills. The dot travels with the explanation, so it
+              never stands alone at the end of a line. Only a name
+              longer than the whole line is cut (Fit, full text on hover). */}
+          <dd className="m-0 min-w-0 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+            {l.name && <Fit className="max-w-full shrink-0 font-medium text-fg">{l.name}</Fit>}
+            <span className="min-w-0 flex-1 break-words text-dim">{l.name ? `· ${l.detail}` : l.detail}</span>
           </dd>
         </div>
       ))}

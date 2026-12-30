@@ -25,7 +25,9 @@ export interface AttributionLine {
   short: string;
 }
 
-export type AttributionSubject = "task" | "project";
+/** What the words speak of: a task, the Project itself, or a
+ *  coordinator's own start (whose owner is recorded at each launch). */
+export type AttributionSubject = "task" | "project" | "coordinator";
 
 const KNOWN_PROOFS = ["quark_cloud", "oidc", "gateway"];
 
@@ -73,9 +75,11 @@ function personLine(label: string, person: PersonSnapshot, why: string): Attribu
 
 const notKnown = (label: string): AttributionLine => ({ label, detail: "Not known", short: "Not known" });
 
-const askedWhy = (subject: AttributionSubject) => subject === "project" ? "asked for this Project" : "asked for this task";
+const askedWhy = (subject: AttributionSubject) => subject === "task" ? "asked for this task" : "asked for this Project";
 const ownerWhy = (subject: AttributionSubject) =>
-  subject === "project" ? "the Project's owner when this Project was created" : "the Project's owner when this task started";
+  subject === "task" ? "the Project's owner when this task started"
+    : subject === "coordinator" ? "the Project's owner when this agent started"
+      : "the Project's owner when this Project was created";
 
 /** The `accountable` snapshot as words. Absent, null, no person, `not_known` and
  *  unknown sources without a person are all "Not known", so settings always shows it. */
@@ -94,8 +98,14 @@ export function accountableLine(a: Accountable | null | undefined, subject: Attr
   }
 }
 
+// The daemon writes `started_by.ref` for a Quark start in lower case
+// (`spawn`, `relaunch`, `recover`, `wake`, `review`, `verification`);
+// the capitalised forms are kept for older records.
 const CAUSES: Record<string, string> = {
+  relaunch: "relaunched", recover: "recovered", wake: "woken",
+  review: "review", verification: "verification",
   Relaunch: "relaunched", Recover: "recovered", Wake: "woken",
+  Review: "review", Verification: "verification",
 };
 
 /** The `started_by` snapshot as words. */
@@ -155,6 +165,36 @@ export function attributionLines(startedBy: StartedBy | null | undefined, accoun
     }
   }
   return [accountableLine(accountable, subject), startedByLine(startedBy)].filter((l): l is AttributionLine => l !== null);
+}
+
+/** What an agent generation is, in words: the known kinds by name, anything else just an agent. */
+export function agentKindWords(kind: string | null | undefined): string {
+  switch (kind) {
+    case "coordinator": return "Coordinator";
+    case "worker": return "Worker";
+    case "reviewer": return "Reviewer";
+    case "verifier": return "Verifier";
+    default: return "Agent";
+  }
+}
+
+/** Why an agent generation started, in reader words; an unknown cause claims nothing. */
+export function generationCauseWords(cause: string | null | undefined): string {
+  switch (cause) {
+    case "spawn": return "started";
+    case "relaunch": return "relaunched";
+    case "recover": return "recovered";
+    case "wake": return "woken";
+    default: return "not known how it started";
+  }
+}
+
+/** The attribution subject for a generation: a coordinator start has
+ *  its own words (the owner is recorded at each launch, so a later
+ *  owner is named, not the one at creation); every other agent's
+ *  wording speaks of its task. */
+export function generationSubject(kind: string | null | undefined): AttributionSubject {
+  return kind === "coordinator" ? "coordinator" : "task";
 }
 
 /** Whether the task view shows anything: nothing when `accountable` is absent,

@@ -1,7 +1,18 @@
 // Who is accountable and what started the work: a task view and Project settings
 // with mocked started_by / accountable snapshots, including the quiet case.
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Response } from "@playwright/test";
 import { findOverflows } from "./overflow";
+
+// waitForResponse resolves when the answer comes in, not when React
+// has worked it in and drawn it. Wait for the response to finish, then
+// two animation frames and a zero timeout after them (as in audit.spec).
+const settle = async (page: Page, response: Response) => {
+  await response.finished();
+  await page.evaluate(async () => {
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    await new Promise((r) => setTimeout(r, 0));
+  });
+};
 
 const DAEMON = "http://127.0.0.1:7392";
 const open = (page: Page, hash: string) => page.goto(`/?daemon=${DAEMON}` + hash);
@@ -197,6 +208,414 @@ test("an old Project asks once and says Not known", async ({ page }) => {
   await expect(page.getByTestId("setting-started").getByTestId("attribution")).toHaveText(/Not known/);
   await page.waitForTimeout(500);
   expect(asks).toHaveLength(1);
+});
+
+const openWhy = async (page: Page, hash: string) => {
+  await open(page, hash);
+  await page.getByRole("tab", { name: "Why this agent" }).click();
+  await expect(page.getByTestId("why-this-agent")).toBeVisible();
+};
+
+test("agent starts: a worker's starts, newest first, the rest behind Show more", async ({ page }) => {
+  await openWhy(page, "#/t/attr-signed-in-asker");
+  const starts = page.getByTestId("agent-starts");
+  await expect(starts).toBeVisible();
+  await expect(starts.getByTestId("agent-start")).toHaveCount(5);
+  const first = starts.getByTestId("agent-start").first();
+  await expect(first).toContainText("Worker");
+  await expect(first).toContainText("relaunched");
+  await expect(first).toContainText("Grace Hopper");
+  await expect(first).toContainText("claude-code · sonnet");
+  await expect(starts).toContainText("Reviewer");
+  await expect(starts).toContainText("Quark · review");
+  // The generation id and person ids are never shown.
+  await expect(starts).not.toContainText("gen-");
+  await expect(starts).not.toContainText("per_");
+  await page.screenshot({ path: "test-results/agent-starts-worker.png" });
+  await starts.getByRole("button", { name: "Show more" }).click();
+  await expect(starts.getByTestId("agent-start")).toHaveCount(9);
+  await expect(starts).toContainText("Verifier");
+  await expect(starts).toContainText("Quark · verification");
+  await page.screenshot({ path: "test-results/agent-starts-worker-more.png" });
+});
+
+test("agent starts: Show more asks the next page with before when the held page is used up", async ({ page }) => {
+  const ada = { id: "per_ada", name: "Ada Lovelace", proof: "quark_cloud" };
+  let seen: string[] = [];
+  await page.route("**/v1/projects/attribution/agents*", async (r) => {
+    const url = r.request().url();
+    const before = new URL(url).searchParams.get("before");
+    seen.push(url);
+    // Full pages of 200 entries with only one showable each: the
+    // first load stops at the three-page budget with three rows, so
+    // "Show more" must ask the next page by its cursor.
+    const start = before ? Number(before.split("-").pop()) + 1 : 1;
+    const entries = Array.from({ length: 200 }, (_, i) => {
+      const n = start + i;
+      const showable = (n - 1) % 200 === 0;
+      return { id: `synth-${n}`, project_id: "attribution", task_id: "attr-signed-in-asker", kind: "worker",
+        generation: `synth-${n}`, cause: "spawn",
+        started_by: showable ? { kind: "person", person: ada } : { kind: "coordinator" },
+        accountable: showable ? { source: "asked", person: ada } : { source: "not_known" },
+        harness: "claude-code", model: "sonnet",
+        started_at: new Date(Date.now() - n * 60_000).toISOString() };
+    });
+    await r.fulfill({ status: 200, json: entries });
+  });
+  await openWhy(page, "#/t/attr-signed-in-asker");
+  const starts = page.getByTestId("agent-starts");
+  await expect(starts.getByTestId("agent-start")).toHaveCount(3);
+  await starts.getByRole("button", { name: "Show more" }).click();
+  await expect(starts.getByTestId("agent-start")).toHaveCount(6);
+  expect(seen.some((u) => new URL(u).searchParams.get("before") === "synth-600")).toBe(true);
+});
+
+test("agent starts: the coordinator's own starts in Project settings", async ({ page }) => {
+  await open(page, "#/p/attribution/settings/coordinator");
+  const row = page.getByTestId("setting-agent");
+  await expect(row).toBeVisible();
+  const starts = row.getByTestId("agent-starts");
+  await expect(starts).toBeVisible();
+  await expect(starts.getByTestId("agent-start")).toHaveCount(5);
+  await expect(starts.getByTestId("agent-start").first()).toContainText("Coordinator");
+  // Only coordinator entries, even though the Project has other agents' starts.
+  await expect(starts).not.toContainText("Worker");
+  await expect(starts).not.toContainText("Reviewer");
+  await row.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: "test-results/agent-starts-settings.png" });
+  await starts.getByRole("button", { name: "Show more" }).click();
+  await expect(starts.getByTestId("agent-start")).toHaveCount(10);
+});
+
+test("agent starts: changing the agent shows the new coordinator start on the open page", async ({ page }) => {
+  let agentRequests = 0;
+  page.on("request", (r) => { if (r.url().includes("/agents")) agentRequests++; });
+  await open(page, "#/p/attribution-change/settings/coordinator");
+  const section = page.getByTestId("setting-agent");
+  const starts = section.getByTestId("agent-starts");
+  await expect(starts.getByTestId("agent-start")).toHaveCount(5);
+  const before = agentRequests;
+  await section.getByTestId("change-agent").click();
+  const form = section.getByTestId("change-agent-form");
+  await form.getByLabel("Model", { exact: true }).fill("opus");
+  await form.getByTestId("change-agent-save").click();
+  // The new coordinator start (model opus) appears without leaving.
+  // Honest bound: each state change re-reads at most three times, and
+  // this switch shows at most three states after requested.
+  await expect(starts.getByTestId("agent-start").first()).toContainText("opus", { timeout: 10000 });
+  expect(agentRequests - before).toBeLessThanOrEqual(9);
+  await expect(starts.getByTestId("agent-start")).toHaveCount(5);
+});
+
+test("agent starts: restarting the coordinator shows its new start, although a worker start came first", async ({ page }) => {
+  let agentRequests = 0;
+  page.on("request", (r) => { if (r.url().includes("/agents")) agentRequests++; });
+  await open(page, "#/p/attribution-restart/settings/coordinator");
+  const section = page.getByTestId("setting-agent");
+  const starts = section.getByTestId("agent-starts");
+  await expect(starts.getByTestId("agent-start")).toHaveCount(5);
+  const before = agentRequests;
+  await section.getByTestId("restart-coordinator").click();
+  await expect(starts.getByTestId("agent-start").first()).toContainText("relaunched", { timeout: 10000 });
+  await expect(starts.getByTestId("agent-start").first()).toContainText("Ada Lovelace");
+  // Honest bound: each state change re-reads at most three times, and
+  // this restart shows at most three states after requested.
+  expect(agentRequests - before).toBeLessThanOrEqual(9);
+  await expect(starts.getByTestId("agent-start")).toHaveCount(5);
+});
+
+test("agent starts: a restart whose start lands after 7s still shows on the open page", async ({ page }) => {
+  const slow = await fetch(`${DAEMON}/mock/restart-slow`, { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ pid: "attribution-slow" }) });
+  expect(slow.ok).toBe(true);
+  await open(page, "#/p/attribution-slow/settings/coordinator");
+  const section = page.getByTestId("setting-agent");
+  const starts = section.getByTestId("agent-starts");
+  await expect(starts.getByTestId("agent-start")).toHaveCount(5);
+  await section.getByTestId("restart-coordinator").click();
+  // The new session starts only after 7 seconds, past the first
+  // re-read round: the later state change must re-read again.
+  await expect(starts.getByTestId("agent-start").first()).toContainText("relaunched", { timeout: 15000 });
+  await expect(starts.getByTestId("agent-start")).toHaveCount(5);
+});
+
+test("agent starts: settings show the changed model when the switch is first seen at starting", async ({ page }) => {
+  let putSeen = false;
+  let forced = false;
+  await page.route("**/v1/coordinators/*/agent", async (r) => { if (r.request().method() === "PUT") putSeen = true; await r.continue(); });
+  await page.route("**/v1/coordinators/*/context", async (r) => {
+    if (putSeen && !forced) {
+      forced = true;
+      const resp = await r.fetch();
+      const body = await resp.json() as { switch?: { state: string } | null };
+      if (body.switch) body.switch.state = "starting";
+      return r.fulfill({ status: 200, json: body });
+    }
+    await r.continue();
+  });
+  await open(page, "#/p/attribution-firstseen/settings/coordinator");
+  const section = page.getByTestId("setting-agent");
+  const starts = section.getByTestId("agent-starts");
+  await expect(starts.getByTestId("agent-start")).toHaveCount(5);
+  await section.getByTestId("change-agent").click();
+  const form = section.getByTestId("change-agent-form");
+  await form.getByLabel("Model", { exact: true }).fill("opus");
+  await form.getByTestId("change-agent-save").click();
+  await expect(section.locator("dd").first()).toHaveText("claude-code");
+  await expect(section).toContainText("opus");
+  await expect(starts.getByTestId("agent-start").first()).toContainText("opus", { timeout: 10000 });
+});
+
+test("agent starts: a switch first seen already done still shows the new model and start", async ({ page }) => {
+  // A fresh Project with no switch at all: the first answer holds none.
+  const pid = await page.evaluate(async () => {
+    const r = await fetch("http://127.0.0.1:7392/v1/projects", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "First seen done", repos: [{ url: "git@github.com:quark-systems/quark.git" }], agent_config: { harness: "claude-code", model: null } }) });
+    return (await r.json() as { id: string }).id;
+  });
+  let putSeen = false;
+  let forced = false;
+  await page.route("**/v1/coordinators/*/agent", async (r) => { if (r.request().method() === "PUT") putSeen = true; await r.continue(); });
+  await page.route("**/v1/coordinators/*/context", async (r) => {
+    if (putSeen && !forced) {
+      forced = true;
+      const resp = await r.fetch();
+      const body = await resp.json() as { switch?: { state: string } | null };
+      if (body.switch) body.switch.state = "done";
+      return r.fulfill({ status: 200, json: body });
+    }
+    await r.continue();
+  });
+  await open(page, `#/p/${pid}/settings/coordinator`);
+  const section = page.getByTestId("setting-agent");
+  const starts = section.getByTestId("agent-starts");
+  await expect(section).toBeVisible();
+  await section.getByTestId("change-agent").click();
+  const form = section.getByTestId("change-agent-form");
+  await form.getByLabel("Model", { exact: true }).fill("opus");
+  await form.getByTestId("change-agent-save").click();
+  // The first answer after the change already says "done": the
+  // baseline (no switch) must still make it count.
+  await expect(section.locator("dd").first()).toHaveText("claude-code");
+  await expect(section).toContainText("opus");
+  await expect(starts.getByTestId("agent-start").first()).toContainText("opus", { timeout: 10000 });
+});
+
+test("agent starts: opening settings with a switch long done asks the starts once", async ({ page }) => {
+  // A fresh Project whose switch already finished before the page opens.
+  const pid = await page.evaluate(async () => {
+    const r = await fetch("http://127.0.0.1:7392/v1/projects", { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Done switch", repos: [{ url: "git@github.com:quark-systems/quark.git" }], agent_config: { harness: "claude-code", model: null } }) });
+    const proj = await r.json() as { id: string };
+    await fetch(`http://127.0.0.1:7392/v1/coordinators/${proj.id}/agent`, { method: "PUT", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ harness: "claude-code", model: "opus", effort: null, pool: null }) });
+    for (;;) {
+      const c = await (await fetch(`http://127.0.0.1:7392/v1/coordinators/${proj.id}/context`)).json() as { switch?: { state: string } | null };
+      if (c.switch?.state === "done") break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return proj.id;
+  });
+  let agentRequests = 0;
+  page.on("request", (r) => { if (r.url().includes(`${DAEMON}/v1/projects/`) && r.url().includes("/agents")) agentRequests++; });
+  const context = page.waitForResponse((r) => r.url().includes("/context"));
+  await open(page, `#/p/${pid}/settings/coordinator`);
+  const starts = page.getByTestId("setting-agent").getByTestId("agent-starts");
+  await expect(starts).toBeVisible();
+  await expect(starts.getByTestId("agent-start").first()).toContainText("opus");
+  await settle(page, await context);
+  expect(agentRequests).toBe(1);
+});
+
+test("agent starts: a failed re-read after a restart keeps the list and Show more", async ({ page }) => {
+  await open(page, "#/p/attribution-restart/settings/coordinator");
+  const section = page.getByTestId("setting-agent");
+  const starts = section.getByTestId("agent-starts");
+  await expect(starts.getByTestId("agent-start")).toHaveCount(5);
+  let failed = 0;
+  await page.route("**/v1/projects/attribution-restart/agents*", async (r) => {
+    failed++;
+    return r.fulfill({ status: 500, json: { error: { code: "boom", message: "no" } } });
+  });
+  await section.getByTestId("restart-coordinator").click();
+  await expect.poll(() => failed, { timeout: 10000 }).toBe(3);
+  await expect(starts.getByTestId("agent-start")).toHaveCount(5);
+  await expect(starts.getByRole("button", { name: "Show more" })).toBeVisible();
+  await expect(starts).not.toContainText("Couldn");
+});
+
+test("agent starts: a busy Project still finds the coordinator's starts", async ({ page }) => {
+  const limits: string[] = [];
+  page.on("request", (r) => { if (r.url().includes("/agents")) limits.push(r.url()); });
+  await open(page, "#/p/attribution-busy/settings/coordinator");
+  const starts = page.getByTestId("setting-agent").getByTestId("agent-starts");
+  await expect(starts).toBeVisible();
+  await expect(starts.getByTestId("agent-start")).toHaveCount(2);
+  await expect(starts.getByTestId("agent-start").first()).toContainText("Coordinator");
+  await expect(starts).not.toContainText("Worker");
+  expect(limits.some((u) => new URL(u).searchParams.get("limit") === "200")).toBe(true);
+});
+
+test("agent starts: showable starts past quiet ones show at once; twenty quiet ones show nothing", async ({ page }) => {
+  // One page of 200 reads past the quiet starts: the showable ones show at once.
+  await openWhy(page, "#/t/attr-quiet-budget");
+  const starts = page.getByTestId("agent-starts");
+  await expect(starts).toBeVisible();
+  await expect(starts.getByTestId("agent-start")).toHaveCount(2);
+  await expect(starts.getByTestId("agent-start").first()).toContainText("Ada Lovelace");
+  await expect(starts.getByRole("button", { name: "Show more" })).toHaveCount(0);
+  // A Quark used alone gets no section, however many quiet starts it has.
+  const quiet20 = page.waitForResponse((r) => r.url().includes("/agents") && r.url().includes("task_id=attr-quiet-20"));
+  await openWhy(page, "#/t/attr-quiet-20");
+  await expect(page.getByTestId("worker-view")).toBeVisible();
+  await settle(page, await quiet20);
+  await expect(page.getByTestId("agent-starts")).toHaveCount(0);
+});
+
+test("agent starts: a failed Show more keeps the list, with a quiet line", async ({ page }) => {
+  // One full page of 200 (five showable, the rest quiet), then failures:
+  // "Show more" must fetch, fail, and keep what is shown.
+  const ada = { id: "per_ada", name: "Ada Lovelace", proof: "quark_cloud" };
+  let requests = 0;
+  await page.route("**/v1/projects/attribution/agents*", async (r) => {
+    requests++;
+    if (requests > 1) return r.fulfill({ status: 500, json: { error: { code: "boom", message: "no" } } });
+    const entries = Array.from({ length: 200 }, (_, i) => {
+      const n = i + 1;
+      const showable = n <= 5;
+      return { id: `fail-${n}`, project_id: "attribution", task_id: "attr-signed-in-asker", kind: "worker",
+        generation: `fail-${n}`, cause: "spawn",
+        started_by: showable ? { kind: "person", person: ada } : { kind: "coordinator" },
+        accountable: showable ? { source: "asked", person: ada } : { source: "not_known" },
+        harness: "claude-code", model: "sonnet", started_at: new Date(Date.now() - n * 60_000).toISOString() };
+    });
+    await r.fulfill({ status: 200, json: entries });
+  });
+  await openWhy(page, "#/t/attr-signed-in-asker");
+  const starts = page.getByTestId("agent-starts");
+  await expect(starts.getByTestId("agent-start")).toHaveCount(5);
+  await starts.getByRole("button", { name: "Show more" }).click();
+  await expect(starts).toContainText("Couldn’t load more starts");
+  await expect(starts.getByRole("button", { name: "Retry" })).toBeVisible();
+  await expect(starts.getByRole("button", { name: "Show more" })).toHaveCount(0);
+  await expect(starts.getByTestId("agent-start")).toHaveCount(5);
+});
+
+test("agent starts: a held Show more answer does not land after a re-read starts", async ({ page }) => {
+  const ada = { id: "per_ada", name: "Ada Lovelace", proof: "quark_cloud" };
+  let releaseHeld: (() => void) | null = null;
+  let heldSeen = false;
+  let firstPages = 0;
+  await page.route("**/v1/projects/attribution/agents*", async (r) => {
+    const url = new URL(r.request().url());
+    if (url.searchParams.get("task_id") === "attr-signed-in-asker") {
+      const start = url.searchParams.get("before") ? Number(url.searchParams.get("before")!.split("-").pop()) + 1 : 1;
+      const entries = Array.from({ length: 200 }, (_, i) => {
+        const n = start + i;
+        const showable = (n - 1) % 200 < 5;
+        return { id: `hold-${n}`, project_id: "attribution", task_id: "attr-signed-in-asker", kind: "worker",
+          generation: `hold-${n}`, cause: "spawn",
+          started_by: showable ? { kind: "person", person: ada } : { kind: "coordinator" },
+          accountable: showable ? { source: "asked", person: ada } : { source: "not_known" },
+          harness: "claude-code", model: "sonnet", started_at: new Date(Date.now() - n * 60_000).toISOString() };
+      });
+      if (start > 1) {
+        heldSeen = true;
+        await new Promise<void>((res) => { releaseHeld = res; });
+      } else firstPages++;
+      return r.fulfill({ status: 200, json: entries });
+    }
+    await r.continue();
+  });
+  await openWhy(page, "#/t/attr-signed-in-asker");
+  const starts = page.getByTestId("agent-starts");
+  await expect(starts.getByTestId("agent-start")).toHaveCount(5);
+  await starts.getByRole("button", { name: "Show more" }).click();
+  await expect.poll(() => heldSeen).toBe(true);
+  // Relaunch in the same mount: the task changes, so a re-read
+  // starts while "Show more" is still held. Its answer must not land.
+  const heldResponse = page.waitForResponse((resp) =>
+    resp.url().includes("before=") && resp.url().includes("task_id=attr-signed-in-asker"));
+  const relaunch = await page.request.post(`${DAEMON}/v1/tasks/attr-signed-in-asker:relaunch`);
+  expect(relaunch.ok()).toBe(true);
+  await expect.poll(() => firstPages).toBeGreaterThanOrEqual(2); // the re-read asked again
+  releaseHeld!();
+  // Only look once the released answer has really been handled.
+  const resp = await heldResponse;
+  await settle(page, resp);
+  await expect(starts.getByTestId("agent-start")).toHaveCount(5);
+});
+
+test("agent starts: names keep their full width at 390px", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await openWhy(page, "#/t/attr-signed-in-asker");
+  const starts = page.getByTestId("agent-starts");
+  await expect(starts).toBeVisible();
+  const cut = await starts.evaluate((el) => {
+    const spans = [...el.querySelectorAll("span")];
+    const isCut = (name: string) => {
+      const s = spans.find((x) => x.textContent === name)!;
+      return s.scrollWidth > s.clientWidth + 1;
+    };
+    return { grace: isCut("Grace Hopper"), ada: isCut("Ada Lovelace") };
+  });
+  expect(cut).toEqual({ grace: false, ada: false });
+  await expect.poll(async () => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});
+
+test("agent starts: declared and not-known starts stay quiet", async ({ page }) => {
+  const quietTask = page.waitForResponse((r) => r.url().includes("/agents") && r.url().includes("task_id=attr-quiet"));
+  await openWhy(page, "#/t/attr-quiet");
+  await settle(page, await quietTask);
+  await expect(page.getByTestId("agent-starts")).toHaveCount(0);
+  const quietSettings = page.waitForResponse((r) => r.url().includes("/projects/attribution-quiet/agents"));
+  await open(page, "#/p/attribution-quiet/settings/coordinator");
+  await expect(page.getByTestId("setting-agent")).toBeVisible();
+  await settle(page, await quietSettings);
+  await expect(page.getByTestId("agent-starts")).toHaveCount(0);
+});
+
+test("agent starts: an older daemon shows nothing, a failure shows one quiet line", async ({ page }) => {
+  const oldDaemon = page.waitForResponse((r) => r.url().includes("/agents") && r.url().includes("task_id=attr-404"));
+  await openWhy(page, "#/t/attr-404");
+  await settle(page, await oldDaemon);
+  await expect(page.getByTestId("agent-starts")).toHaveCount(0);
+  await expect(page.getByTestId("why-this-agent")).not.toContainText("Couldn");
+  await openWhy(page, "#/t/attr-error");
+  const starts = page.getByTestId("agent-starts");
+  await expect(starts).toBeVisible();
+  await expect(starts).toContainText("Couldn");
+  await expect(starts.getByRole("button", { name: "Retry" })).toBeVisible();
+  await expect(starts.getByTestId("agent-start")).toHaveCount(0);
+});
+
+test("agent starts: a very long person name stays inside its box at 390px", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await openWhy(page, "#/t/attr-long-name");
+  const starts = page.getByTestId("agent-starts");
+  await expect(starts).toBeVisible();
+  await expect(starts).toContainText("An extraordinarily long name");
+  // Only a name longer than the whole line is cut.
+  const cut = await starts.evaluate((el) => {
+    const name = [...el.querySelectorAll("span")].find((s) => s.textContent!.startsWith("An extraordinarily"))!;
+    return name.scrollWidth > name.clientWidth + 1;
+  });
+  expect(cut).toBe(true);
+  await expect.poll(async () => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  expect(await findOverflows(page)).toEqual([]);
+  await page.screenshot({ path: "test-results/agent-starts-long-name-390.png" });
+});
+
+test("agent starts: dark, worker view and settings", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "dark" });
+  await openWhy(page, "#/t/attr-signed-in-asker");
+  await expect(page.getByTestId("agent-starts")).toBeVisible();
+  await page.screenshot({ path: "test-results/agent-starts-worker-dark.png" });
+  await open(page, "#/p/attribution/settings/coordinator");
+  const starts = page.getByTestId("setting-agent").getByTestId("agent-starts");
+  await expect(starts).toBeVisible();
+  await page.getByTestId("setting-agent").scrollIntoViewIfNeeded();
+  await page.screenshot({ path: "test-results/agent-starts-settings-dark.png" });
 });
 
 test("Project settings: a Project with nothing recorded says one 'Not known' line", async ({ page }) => {
