@@ -22,9 +22,9 @@ func TestSweepStoreMarkedEntryAndSwept(t *testing.T) {
 	now := time.Unix(1000, 0)
 	store := &ddbIdleStore{ddb: d, users: "users", leaseKey: sweepLeaseKey, now: func() time.Time { return now }}
 
-	cands, err := store.MarkedClusters(context.Background())
-	if err != nil {
-		t.Fatal(err)
+	cands, more, err := store.MarkedClusters(context.Background())
+	if err != nil || more {
+		t.Fatalf("marked: more=%v err=%v", more, err)
 	}
 	if len(cands) != 2 {
 		t.Fatalf("candidates %+v", cands)

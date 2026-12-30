@@ -29,6 +29,8 @@ type sweepFakeStore struct {
 	// loseAfter, when > 0, makes the Lease call after that many fail: the
 	// lease has gone to another replica.
 	loseAfter int
+	// more, when set, makes MarkedClusters report the page limit each round.
+	more bool
 }
 
 func (s *sweepFakeStore) Lease(_ context.Context, holder string, until time.Time) (bool, error) {
@@ -54,7 +56,7 @@ func (s *sweepFakeStore) Release(_ context.Context, holder string) error {
 	return nil
 }
 
-func (s *sweepFakeStore) MarkedClusters(_ context.Context) ([]sweepCandidate, error) {
+func (s *sweepFakeStore) MarkedClusters(_ context.Context) ([]sweepCandidate, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.forceCandidates) > 0 {
@@ -62,7 +64,7 @@ func (s *sweepFakeStore) MarkedClusters(_ context.Context) ([]sweepCandidate, er
 		for _, dp := range s.forceCandidates {
 			out = append(out, sweepCandidate{dp: dp, entry: sweepEntry{exists: true, marked: true, deletingAt: s.keys.deletingAt[dp]}})
 		}
-		return out, nil
+		return out, s.more, nil
 	}
 	var out []sweepCandidate
 	for dp := range s.keys.marked {
@@ -73,7 +75,7 @@ func (s *sweepFakeStore) MarkedClusters(_ context.Context) ([]sweepCandidate, er
 			deletingAt: s.keys.deletingAt[dp], deletedAt: s.keys.deletedAt[dp], sweptAt: s.keys.sweptAt[dp]}})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].dp < out[j].dp })
-	return out, nil
+	return out, s.more, nil
 }
 
 func (s *sweepFakeStore) SweepEntry(ctx context.Context, dp string) (sweepEntry, error) {
