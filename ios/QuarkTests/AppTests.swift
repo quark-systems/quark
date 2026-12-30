@@ -57,9 +57,13 @@ final class NotificationTests: XCTestCase {
         XCTAssertNotEqual(c.identifier, try note(#"{"about":"decision","id":"dec_1","project":"p","options":["Ship"]}"#).category(for: .cloud(control: "https://cloud.example"))?.identifier)
 
         let content = UNMutableNotificationContent()
-        n.fill(content)
+        n.fill(content, signIn: .cloud(control: "https://cloud.example"))
         XCTAssertEqual([content.title, content.body, content.categoryIdentifier], ["Orchard", "Ship it?", c.identifier])
         XCTAssertEqual(PushNote(userInfo: content.userInfo), n)
+        // Without a sign-in there are no buttons to set.
+        let unsigned = UNMutableNotificationContent()
+        n.fill(unsigned)
+        XCTAssertEqual(unsigned.categoryIdentifier, "")
     }
 
     func testAnOpenQuestionTakesTheirOwnWords() throws {
