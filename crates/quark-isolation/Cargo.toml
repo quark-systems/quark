@@ -15,6 +15,7 @@ tokio = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 tempfile = "3"
+libc = "0.2"
 tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

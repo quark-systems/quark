@@ -31,6 +31,7 @@ pub mod opencode_watch;
 // The settle code lives in `quark-settle`, shared with the relay on a
 // worker host; the path stays `quark_supervisor::opencode_settle`.
 pub use quark_settle as opencode_settle;
+pub mod process_only;
 pub mod prompt;
 pub mod pull_requests;
 mod ready;

@@ -3887,6 +3887,75 @@
         }
       }
     },
+    "/v1/process-only": {
+      "get": {
+        "tags": [
+          "process-only"
+        ],
+        "summary": "The process-only setting for workers on this machine, and whether\nthe mode can be used here.",
+        "operationId": "get_process_only",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProcessOnlyStatus"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`process-only.json` does not parse (`process_only_invalid`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "process-only"
+        ],
+        "summary": "Turn the process-only mode on or off for workers on this machine.",
+        "description": "Takes effect at the next worker launch; running workers keep how\nthey started. Off by default. Linux only: on another system the\nsetting is stored but the mode is never used.",
+        "operationId": "put_process_only",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProcessOnlySetting"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProcessOnlyStatus"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`process-only.json` could not be written (`process_only_invalid`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects": {
       "get": {
         "tags": [
@@ -24281,6 +24350,44 @@
               "null"
             ],
             "description": "The target directory it is about, when it is about one."
+          }
+        }
+      },
+      "ProcessOnlySetting": {
+        "type": "object",
+        "description": "The setting as the API reads and writes it.",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Wrap workers started on this machine in their own PID\nnamespace. Linux only; off by default."
+          }
+        }
+      },
+      "ProcessOnlyStatus": {
+        "type": "object",
+        "description": "The setting and whether the mode can be used on this machine.",
+        "required": [
+          "enabled",
+          "available"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "description": "Whether the wrapper was honestly checked and can be used."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "The setting, as saved."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it cannot be used, when it cannot; absent when available."
           }
         }
       },

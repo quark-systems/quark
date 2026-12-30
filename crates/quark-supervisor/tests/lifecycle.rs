@@ -3,7 +3,10 @@
 
 mod common;
 
+use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 use common::{eventually, git, received, Env};
 use quark_core::session::{SessionBackend, SessionSpec};
@@ -11292,4 +11295,233 @@ async fn a_message_to_a_running_worker_does_not_name_its_sender_on_a_later_wake(
         launches.last(),
         Some(&(quark_supervisor::Cause::Wake, None))
     );
+}
+
+#[cfg(target_os = "linux")]
+async fn real_supervisor(
+    env: &Env,
+    pty: Arc<quark_sessions::pty::PtySupervisor>,
+    enabled: Option<bool>,
+) -> (Supervisor, PathBuf) {
+    let mut config = env.config();
+    let file = env.dir.path().join("process-only.json");
+    config.process_only_file = Some(file.clone());
+    if let Some(enabled) = enabled {
+        quark_supervisor::process_only::write(&file, enabled).unwrap();
+    }
+    let iso = Arc::new(common::RealIsolation(Arc::new(
+        quark_isolation::HostIsolation::detect().await,
+    )));
+    let sup = env.supervisor_with_isolation(pty, config, iso).await;
+    (sup, file)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_only_is_off_by_default_and_records_it() {
+    let env = Env::new();
+    let (sup, _file) = real_supervisor(&env, Arc::new(PtySupervisor::new()), None).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    assert_eq!(w.current.unwrap().process_only, Some(false));
+    assert!(sup.task(&p, &t).unwrap().1.warnings.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_only_on_wraps_or_warns_with_the_reason() {
+    let env = Env::new();
+    let (sup, _file) = real_supervisor(&env, Arc::new(PtySupervisor::new()), Some(true)).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    let wrapped = w.current.unwrap().process_only;
+    // The generation's record is the truth: wrapped exactly when
+    // this host passes the check, else unwrapped with a visible
+    // launch warning naming the reason.
+    let iso = quark_isolation::HostIsolation::detect().await;
+    let usable =
+        <quark_isolation::HostIsolation as quark_core::Isolation>::check_process_only(&iso)
+            .await
+            .is_ok();
+    assert_eq!(wrapped, Some(usable));
+    if !usable {
+        let warnings = &sup.task(&p, &t).unwrap().1.warnings;
+        assert!(
+            warnings.iter().any(|w| w
+                .reason
+                .contains("process-only isolation is on but cannot be used here")),
+            "warnings: {warnings:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_only_wrapped_worker_stops_cleanly() {
+    let env = Env::new();
+    let iso = quark_isolation::HostIsolation::detect().await;
+    if <quark_isolation::HostIsolation as quark_core::Isolation>::check_process_only(&iso)
+        .await
+        .is_err()
+    {
+        eprintln!("SKIPPED process_only_wrapped_worker_stops_cleanly: host check failed");
+        return;
+    }
+    let pty = Arc::new(PtySupervisor::new());
+    let (sup, _file) = real_supervisor(&env, pty.clone(), Some(true)).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    assert_eq!(w.current.unwrap().process_only, Some(true));
+    sup.cancel(&p, &t).await.unwrap();
+    eventually("the wrapped worker to exit", async || {
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .is_some_and(|g| g.exited.is_some())
+    })
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_only_wrapped_worker_lives_past_the_spawning_thread() {
+    let env = Env::new();
+    let iso = quark_isolation::HostIsolation::detect().await;
+    if <quark_isolation::HostIsolation as quark_core::Isolation>::check_process_only(&iso)
+        .await
+        .is_err()
+    {
+        eprintln!(
+            "SKIPPED process_only_wrapped_worker_lives_past_the_spawning_thread: host check failed"
+        );
+        return;
+    }
+    let (sup, _file) = real_supervisor(&env, Arc::new(PtySupervisor::new()), Some(true)).await;
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    assert_eq!(w.current.unwrap().process_only, Some(true));
+    // The PTY supervisor starts sessions on a blocking thread that
+    // ends after about 10 seconds idle; --die-with-parent would kill
+    // the worker with it. Wait past that and confirm it is alive.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let (p, t) = ids("t1");
+    assert!(
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .is_some_and(|g| g.exited.is_none()),
+        "wrapped worker ended with its starting thread"
+    );
+}
+
+async fn fake_supervisor(
+    env: &Env,
+    behaviour: common::FakeProcessOnly,
+    file_text: Option<&str>,
+) -> (Supervisor, PathBuf) {
+    let mut config = env.config();
+    let file = env.dir.path().join("process-only.json");
+    config.process_only_file = Some(file.clone());
+    match file_text {
+        Some(text) => {
+            std::fs::write(&file, text).unwrap();
+        }
+        None => {
+            quark_supervisor::process_only::write(&file, true).unwrap();
+        }
+    }
+    let sup = env
+        .supervisor_with_isolation(
+            Arc::new(PtySupervisor::new()),
+            config,
+            Arc::new(common::FakeIsolation(behaviour)),
+        )
+        .await;
+    (sup, file)
+}
+
+fn process_only_warning(sup: &Supervisor, p: &ProjectId, t: &TaskId) -> Vec<String> {
+    sup.task(p, t)
+        .unwrap()
+        .1
+        .warnings
+        .iter()
+        .map(|w| w.reason.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn process_only_fake_usable_wraps() {
+    let env = Env::new();
+    let (sup, _file) = fake_supervisor(&env, common::FakeProcessOnly::Usable, None).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    assert_eq!(w.current.unwrap().process_only, Some(true));
+    assert!(
+        !process_only_warning(&sup, &p, &t)
+            .iter()
+            .any(|r| r.contains("process-only")),
+        "warnings: {:?}",
+        process_only_warning(&sup, &p, &t)
+    );
+}
+
+#[tokio::test]
+async fn process_only_fake_check_no_falls_back_with_the_reason() {
+    let env = Env::new();
+    let (sup, _file) = fake_supervisor(&env, common::FakeProcessOnly::CheckNo, None).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    assert_eq!(w.current.unwrap().process_only, Some(false));
+    let warnings = process_only_warning(&sup, &p, &t);
+    assert!(
+        warnings.iter().any(|r| r.contains("fake: no bubblewrap")),
+        "warnings: {warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn process_only_fake_wrap_failure_falls_back_with_the_reason() {
+    let env = Env::new();
+    let (sup, _file) = fake_supervisor(&env, common::FakeProcessOnly::WrapFails, None).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    assert_eq!(w.current.unwrap().process_only, Some(false));
+    let warnings = process_only_warning(&sup, &p, &t);
+    assert!(
+        warnings.iter().any(|r| r.contains("wrapping failed")),
+        "warnings: {warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn process_only_broken_setting_file_starts_unwrapped_with_a_warning_naming_it() {
+    let env = Env::new();
+    let (sup, file) =
+        fake_supervisor(&env, common::FakeProcessOnly::Usable, Some("{not json")).await;
+    let (p, t) = ids("t1");
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    assert_eq!(w.current.unwrap().process_only, Some(false));
+    let warnings = process_only_warning(&sup, &p, &t);
+    assert!(
+        warnings.iter().any(|r| r.contains(file.to_str().unwrap())),
+        "warnings: {warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn process_only_setting_without_enabled_or_with_a_misspelled_key_warns() {
+    for text in ["{}", r#"{"enable": true}"#] {
+        let env = Env::new();
+        let (sup, file) = fake_supervisor(&env, common::FakeProcessOnly::Usable, Some(text)).await;
+        let (p, t) = ids("t1");
+        let w = sup.spawn(env.request("t1")).await.unwrap();
+        assert_eq!(w.current.unwrap().process_only, Some(false), "{text}");
+        let warnings = process_only_warning(&sup, &p, &t);
+        assert!(
+            warnings.iter().any(|r| r.contains(file.to_str().unwrap())),
+            "{text} warnings: {warnings:?}"
+        );
+    }
 }

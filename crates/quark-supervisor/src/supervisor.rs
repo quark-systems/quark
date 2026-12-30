@@ -465,6 +465,10 @@ pub struct Config {
     /// The per-harness default models and efforts
     /// ([`quark_harness::defaults`]), read at each launch; `None` uses none.
     pub harness_defaults: Option<PathBuf>,
+    /// The process-only setting file (`process-only.json` under
+    /// Quark's home), read at each launch. `None` leaves every
+    /// worker unwrapped, as before.
+    pub process_only_file: Option<PathBuf>,
     /// The one-time agreements people gave ([`quark_harness::consents`]),
     /// read at each launch; `None` writes none.
     pub consents: Option<PathBuf>,
@@ -532,6 +536,7 @@ impl Config {
             exit_grace: Duration::from_secs(3),
             agent_home: std::env::var_os("HOME").map(PathBuf::from),
             harness_defaults: None,
+            process_only_file: None,
             consents: None,
             park_after: Some(PARK_AFTER),
             background_limit: BACKGROUND_LIMIT,
@@ -2980,6 +2985,73 @@ impl Supervisor {
         Ok(true)
     }
 
+    /// Decide, at this launch, whether a local worker starts in the
+    /// process-only wrapper. Returns `(wrapped, fallback_reason, argv/env)`.
+    ///
+    /// Only a worker on this machine with a `Native` assignment is
+    /// eligible: worker hosts and the coordinator are not wrapped, and
+    /// a `Sandbox` assignment keeps its own wrapper. The setting is
+    /// read fresh each launch, so a change affects the next generation
+    /// only. When the setting is on but the mode cannot be used (or the
+    /// wrap fails), the worker starts exactly as today and the reason
+    /// is returned for a launch warning — never silently.
+    async fn process_only_wrap(
+        &self,
+        spec: &ProcessSpec,
+    ) -> Result<(
+        bool,
+        Option<String>,
+        (Vec<String>, std::collections::BTreeMap<String, String>),
+    )> {
+        if spec.mode != quark_core::IsolationMode::Native {
+            return Ok((false, None, self.isolation.wrap(spec).await?));
+        }
+        let Some(file) = &self.config.process_only_file else {
+            return Ok((false, None, self.isolation.wrap(spec).await?));
+        };
+        let enabled = match crate::process_only::read(file) {
+            Ok(enabled) => enabled,
+            Err(e) => {
+                // A setting that cannot be read or parsed counts as
+                // off, but the person must see it: an unwrapped
+                // worker with no warning would look like the mode
+                // being off on purpose.
+                tracing::warn!(error = %e, "process-only setting unreadable; launching without the wrapper");
+                return Ok((
+                    false,
+                    Some(format!(
+                        "the process-only setting could not be read ({e}); this worker started without the wrapper"
+                    )),
+                    self.isolation.wrap(spec).await?,
+                ));
+            }
+        };
+        if !enabled {
+            return Ok((false, None, self.isolation.wrap(spec).await?));
+        }
+        // Check and wrap use the same fresh detection: the path
+        // the check proved is the path the wrap runs, so a bwrap
+        // that appears after start-up works without a restart.
+        let exe = match self.isolation.process_only_exe().await {
+            Ok(exe) => exe,
+            Err(reason) => {
+                let fallback = format!(
+                    "process-only isolation is on but cannot be used here ({reason}); this worker started without it"
+                );
+                return Ok((false, Some(fallback), self.isolation.wrap(spec).await?));
+            }
+        };
+        match self.isolation.wrap_process_only_at(spec, &exe).await {
+            Ok(pair) => Ok((true, None, pair)),
+            Err(e) => {
+                let fallback = format!(
+                    "process-only isolation is on but wrapping failed ({e}); this worker started without it"
+                );
+                Ok((false, Some(fallback), self.isolation.wrap(spec).await?))
+            }
+        }
+    }
+
     /// Launch a new worker generation on the task's worktree. The caller
     /// holds the task's lock.
     #[allow(clippy::too_many_arguments)]
@@ -3349,6 +3421,7 @@ impl Supervisor {
             .map_err(CoreError::Invalid)?;
         // The pre-resolution environment, for the Launched hook below.
         let launch_env = env.clone();
+        let mut process_only: Option<bool> = None;
         let (argv, env) = match &place {
             // Isolation is this machine's; a worker host is the boundary.
             // The environment goes in a private file, not on tmux's command
@@ -3363,15 +3436,22 @@ impl Supervisor {
                 )
             }
             None => {
-                self.isolation
-                    .wrap(&ProcessSpec {
-                        argv: plan.argv,
-                        cwd: worktree.path.clone(),
-                        env: plan_env,
-                        mode: a.isolation,
-                        policy,
-                    })
-                    .await?
+                let spec = ProcessSpec {
+                    argv: plan.argv,
+                    cwd: worktree.path.clone(),
+                    env: plan_env,
+                    mode: a.isolation,
+                    policy,
+                };
+                let (wrapped, fallback, pair) = self
+                    .process_only_wrap(&spec)
+                    .await
+                    .map_err(LaunchError::Failed)?;
+                if let Some(reason) = fallback {
+                    warnings.push((reason, WarningKind::Launch));
+                }
+                process_only = Some(wrapped);
+                pair
             }
         };
         // The task may have ended or gone into review while this
@@ -3455,6 +3535,7 @@ impl Supervisor {
                 agent_session,
                 token_hash: Some(token_hash),
                 start_id,
+                process_only,
             },
         )
         .await?;
@@ -10935,6 +11016,7 @@ mod tests {
                         agent_session: None,
                         token_hash: None,
                         start_id: None,
+                        process_only: None,
                     },
                 ))
                 .await

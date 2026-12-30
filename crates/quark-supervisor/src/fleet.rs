@@ -327,6 +327,10 @@ pub struct Generation {
     /// generation launched before tokens existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_hash: Option<String>,
+    /// Whether this generation was started in the process-only
+    /// wrapper; `None` for older generations and worker hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_only: Option<bool>,
     /// Set once its session ended, with the exit code if one is known.
     pub exited: Option<Option<i32>>,
     /// When its session ended, as recorded: an anchor, in this
@@ -737,6 +741,7 @@ impl Worker {
                 effort,
                 agent_session,
                 token_hash,
+                process_only,
                 ..
             } => {
                 self.unhealthy = None;
@@ -794,6 +799,7 @@ impl Worker {
                     effort,
                     agent_session,
                     token_hash,
+                    process_only,
                     exited: None,
                     exited_at: None,
                     started_at: Some(at),
@@ -1484,6 +1490,7 @@ mod tests {
                     agent_session: None,
                     token_hash: None,
                     start_id: None,
+                    process_only: None,
                 },
             ),
         ]
@@ -1686,6 +1693,7 @@ mod tests {
                     agent_session: None,
                     token_hash: None,
                     start_id: None,
+                    process_only: None,
                 },
             )
         };
@@ -2198,6 +2206,7 @@ mod tests {
                     agent_session: None,
                     token_hash: None,
                     start_id: None,
+                    process_only: None,
                 },
             ))
             .await
@@ -2728,6 +2737,7 @@ mod tests {
                     agent_session: None,
                     token_hash: None,
                     start_id: None,
+                    process_only: None,
                 },
             ))
             .await
@@ -3165,6 +3175,7 @@ mod tests {
                     agent_session: None,
                     token_hash: None,
                     start_id: None,
+                    process_only: None,
                 },
             ))
             .await
@@ -3222,6 +3233,7 @@ mod tests {
                     agent_session: None,
                     token_hash: None,
                     start_id: None,
+                    process_only: None,
                 },
             ))
             .await
@@ -3720,6 +3732,7 @@ mod tests {
                 agent_session: None,
                 token_hash: None,
                 start_id: None,
+                process_only: None,
             },
         )
     }

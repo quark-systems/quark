@@ -100,6 +100,13 @@ pub enum SupervisorEvent {
         /// events leave it out.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start_id: Option<String>,
+        /// Whether this generation was started in the process-only
+        /// wrapper (its own PID namespace), decided at launch from
+        /// the machine setting. Absent for older events, for worker
+        /// hosts and for the coordinator: an older version ignores
+        /// it, and no new value is added to a stored enum.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        process_only: Option<bool>,
     },
     /// A steering message for the task's worker, kept until delivered.
     Steer {
@@ -313,6 +320,24 @@ impl SupervisorEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launched_without_process_only_reads_as_absent() {
+        // An event recorded by an older version has no `process_only`
+        // field; it must still read, as must one that carries it.
+        let old = r#"{"type":"launched","generation":"g1","session":"s1","backend":"pty","cause":"spawn","dir":"/state/g1","harness":"fake","model":null,"effort":null}"#;
+        let e: SupervisorEvent = serde_json::from_str(old).unwrap();
+        let SupervisorEvent::Launched { process_only, .. } = e else {
+            panic!("not launched");
+        };
+        assert_eq!(process_only, None);
+        let new = r#"{"type":"launched","generation":"g1","session":"s1","backend":"pty","cause":"spawn","dir":"/state/g1","harness":"fake","model":null,"effort":null,"process_only":true}"#;
+        let e: SupervisorEvent = serde_json::from_str(new).unwrap();
+        let SupervisorEvent::Launched { process_only, .. } = e else {
+            panic!("not launched");
+        };
+        assert_eq!(process_only, Some(true));
+    }
 
     #[test]
     fn kind_matches_tag() {

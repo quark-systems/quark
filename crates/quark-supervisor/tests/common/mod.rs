@@ -267,12 +267,22 @@ exit = "/exit"
         sessions: Arc<dyn SessionBackend>,
         config: Config,
     ) -> Supervisor {
+        self.supervisor_with_isolation(sessions, config, Arc::new(NativeOnly))
+            .await
+    }
+
+    pub async fn supervisor_with_isolation(
+        &self,
+        sessions: Arc<dyn SessionBackend>,
+        config: Config,
+        isolation: Arc<dyn Isolation>,
+    ) -> Supervisor {
         Supervisor::open(
             self.log(),
             self.manifests.clone(),
             self.worktrees.clone(),
             sessions,
-            Arc::new(NativeOnly),
+            isolation,
             config,
         )
         .await
@@ -437,6 +447,113 @@ impl WorktreeProvider for GitWorktrees {
 
     async fn status(&self) -> Result<ProviderStatus> {
         Ok(ProviderStatus::default())
+    }
+}
+
+/// The real host isolation (sandbox detection plus the
+/// process-only wrapper), for tests that exercise the wrapper.
+pub struct RealIsolation(pub std::sync::Arc<quark_isolation::HostIsolation>);
+
+#[async_trait]
+impl Isolation for RealIsolation {
+    fn modes(&self) -> Vec<IsolationMode> {
+        self.0.modes()
+    }
+
+    async fn wrap(&self, spec: &ProcessSpec) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        self.0.wrap(spec).await
+    }
+
+    async fn wrap_process_only(
+        &self,
+        spec: &ProcessSpec,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        <quark_isolation::HostIsolation as Isolation>::wrap_process_only(&self.0, spec).await
+    }
+
+    async fn check_process_only(&self) -> Result<(), String> {
+        <quark_isolation::HostIsolation as Isolation>::check_process_only(&self.0).await
+    }
+
+    async fn process_only_exe(&self) -> Result<std::path::PathBuf, String> {
+        <quark_isolation::HostIsolation as Isolation>::process_only_exe(&self.0).await
+    }
+
+    async fn wrap_process_only_at(
+        &self,
+        spec: &ProcessSpec,
+        exe: &std::path::Path,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        <quark_isolation::HostIsolation as Isolation>::wrap_process_only_at(&self.0, spec, exe)
+            .await
+    }
+}
+
+/// What a fake process-only host answers, so the supervisor's
+/// launch decision is tested the same way on every host, not only
+/// where bubblewrap really works.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FakeProcessOnly {
+    /// The check passes and wrapping returns the command as given
+    /// (marked in the environment, like the real wrapper).
+    Usable,
+    /// The check says the mode cannot be used.
+    CheckNo,
+    /// The check passes but wrapping fails.
+    WrapFails,
+}
+
+pub struct FakeIsolation(pub FakeProcessOnly);
+
+#[async_trait]
+impl Isolation for FakeIsolation {
+    fn modes(&self) -> Vec<IsolationMode> {
+        vec![IsolationMode::Native]
+    }
+
+    async fn wrap(&self, spec: &ProcessSpec) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        Ok((spec.argv.clone(), spec.env.clone()))
+    }
+
+    async fn wrap_process_only(
+        &self,
+        spec: &ProcessSpec,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        match self.0 {
+            FakeProcessOnly::Usable => {
+                let mut env = spec.env.clone();
+                env.insert("QUARK_ISOLATION".into(), "bubblewrap-process-only".into());
+                Ok((spec.argv.clone(), env))
+            }
+            FakeProcessOnly::CheckNo => Ok((spec.argv.clone(), spec.env.clone())),
+            FakeProcessOnly::WrapFails => Err(quark_core::CoreError::Unsupported(
+                "fake: wrapping failed".into(),
+            )),
+        }
+    }
+
+    async fn check_process_only(&self) -> Result<(), String> {
+        match self.0 {
+            FakeProcessOnly::Usable | FakeProcessOnly::WrapFails => Ok(()),
+            FakeProcessOnly::CheckNo => Err("fake: no bubblewrap".into()),
+        }
+    }
+
+    async fn process_only_exe(&self) -> Result<std::path::PathBuf, String> {
+        match self.0 {
+            FakeProcessOnly::Usable | FakeProcessOnly::WrapFails => {
+                Ok(std::path::PathBuf::from("/fake/bwrap"))
+            }
+            FakeProcessOnly::CheckNo => Err("fake: no bubblewrap".into()),
+        }
+    }
+
+    async fn wrap_process_only_at(
+        &self,
+        spec: &ProcessSpec,
+        _exe: &std::path::Path,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        self.wrap_process_only(spec).await
     }
 }
 

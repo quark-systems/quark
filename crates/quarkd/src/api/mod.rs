@@ -40,6 +40,7 @@ mod owners;
 mod pairing;
 mod personas;
 mod preferences;
+mod process_only;
 mod project_export;
 mod project_import;
 mod project_links;
@@ -164,6 +165,10 @@ const MODULES: &[Module] = &[
     Module {
         router: dispatch::router,
         openapi: <dispatch::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: process_only::router,
+        openapi: <process_only::Api as OpenApi>::openapi,
     },
     Module {
         router: decisions::router,

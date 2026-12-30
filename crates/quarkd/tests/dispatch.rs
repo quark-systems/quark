@@ -1223,3 +1223,64 @@ async fn harness_defaults_save_and_refuse_what_a_harness_cannot_take() {
     let (_, d) = call(&app, "GET", "/v1/harness-defaults", None).await;
     assert_eq!(d, want);
 }
+
+#[tokio::test]
+async fn process_only_setting_is_off_by_default_and_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let Served { app, .. } = served(dir.path());
+    let (status, d) = call(&app, "GET", "/v1/process-only", None).await;
+    assert_eq!(status, 200, "{d}");
+    assert_eq!(d["enabled"], false, "{d}");
+    assert!(d["available"].is_boolean(), "{d}");
+    // The named reason is present exactly when unavailable.
+    assert_eq!(
+        d["available"].as_bool() == Some(true),
+        d.get("reason").is_none(),
+        "{d}"
+    );
+
+    let (status, d) = call(
+        &app,
+        "PUT",
+        "/v1/process-only",
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, 200, "{d}");
+    assert_eq!(d["enabled"], true, "{d}");
+    let (_, d) = call(&app, "GET", "/v1/process-only", None).await;
+    assert_eq!(d["enabled"], true, "{d}");
+    let (status, d) = call(
+        &app,
+        "PUT",
+        "/v1/process-only",
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(status, 200, "{d}");
+    assert_eq!(d["enabled"], false, "{d}");
+    assert!(dir.path().join("process-only.json").exists());
+}
+
+#[tokio::test]
+async fn process_only_broken_file_is_409_and_put_repairs_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let Served { app, .. } = served(dir.path());
+    for text in ["{}", r#"{"enable": true}"#, "{not json"] {
+        std::fs::write(dir.path().join("process-only.json"), text).unwrap();
+        let (status, d) = call(&app, "GET", "/v1/process-only", None).await;
+        assert_eq!(status, 409, "{text}: {d}");
+        assert_eq!(d["error"]["code"], "process_only_invalid", "{text}: {d}");
+        let (status, d) = call(
+            &app,
+            "PUT",
+            "/v1/process-only",
+            Some(json!({"enabled": true})),
+        )
+        .await;
+        assert_eq!(status, 200, "{text}: {d}");
+        assert_eq!(d["enabled"], true, "{text}: {d}");
+        let (_, d) = call(&app, "GET", "/v1/process-only", None).await;
+        assert_eq!(d["enabled"], true, "{text}: {d}");
+    }
+}
