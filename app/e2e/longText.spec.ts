@@ -101,6 +101,23 @@ test("long text stays inside its box: worker view", async ({ page }) => {
   expect(found, JSON.stringify(found, null, 1)).toEqual([]);
 });
 
+test("long text stays inside its box: agent starts with a long name", async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await open(page, "#/t/attr-long-name");
+  await page.getByRole("tab", { name: "Why this agent" }).click();
+  const starts = page.getByTestId("agent-starts");
+  await expect(starts).toBeVisible();
+  await expect(starts).toContainText("An extraordinarily long name");
+  await expect(starts).toContainText("claude-sonnet-5-5-with-a-long-model-name-for-the-gateway");
+  const cut = await starts.evaluate((el) => {
+    const name = [...el.querySelectorAll("span")].find((s) => s.textContent!.startsWith("An extraordinarily"))!;
+    return name.scrollWidth > name.clientWidth + 1;
+  });
+  expect(cut).toBe(true);
+  expect(await findOverflows(page)).toEqual([]);
+  await page.screenshot({ path: "test-results/long-text-agent-starts.png" });
+});
+
 test("long text stays inside its box: dispatch candidate editor", async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 900 });
   await open(page, "#/p/longtext/settings/dispatch");

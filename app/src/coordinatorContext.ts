@@ -96,6 +96,25 @@ export function switching(s: CoordinatorSwitch | null | undefined): boolean {
   return !!s && s.state !== "done" && s.state !== "failed";
 }
 
+/** The last switch answer seen for one Project: its id and state, or
+ *  both null when the answer held no switch. */
+export interface SwitchSeen { pid: string; id: string | null; state: CoordinatorSwitch["state"] | null }
+
+/** Whether a new `coordinatorContext` answer counts as news worth
+ *  re-reading for. The first answer for a pid is the baseline, also
+ *  when it holds no switch; after it, every change of switch id or
+ *  state to one other than `requested`/`wrapping_up` counts — a
+ *  later state of the same switch, and a new switch ending in the
+ *  same state as the last. A different pid starts a new baseline. */
+export function nextSwitchSeen(prev: SwitchSeen | null, pid: string, next: CoordinatorSwitch | null | undefined):
+  { seen: SwitchSeen; counts: boolean } {
+  const seen: SwitchSeen = { pid, id: next?.id ?? null, state: next?.state ?? null };
+  if (!prev || prev.pid !== pid) return { seen, counts: false };
+  if (prev.id === seen.id && prev.state === seen.state) return { seen: prev, counts: false };
+  const counts = !!next && next.state !== "requested" && next.state !== "wrapping_up";
+  return { seen, counts };
+}
+
 /** How far a change of agent got, in a sentence. */
 export function switchLine(s: CoordinatorSwitch): string {
   const to = agentWords(s.to);

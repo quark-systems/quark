@@ -26,7 +26,7 @@ import { IssueTracking } from "../dashboard/IssueTracking";
 import { Dispatch } from "../Dispatch";
 import { AwayPolicy, TriggerRules } from "./automation";
 import { SettingDef } from "./registry";
-import { Attribution, Badge, Button, ButtonLink, Field, FieldHint, FormError, Select, SettingRow, TextInput, Toggle } from "../../ui";
+import { AgentStarts, Attribution, Badge, Button, ButtonLink, Field, FieldHint, FormError, Select, SettingRow, TextInput, Toggle } from "../../ui";
 
 /** What every row can read and change. */
 export interface SettingsCtx {
@@ -56,6 +56,20 @@ export interface RowProps {
 }
 
 type Parts = { control?: React.ReactNode; children?: React.ReactNode; help?: React.ReactNode };
+
+/** Change agent and the coordinator's starts together: a completed
+ *  change or restart bumps the counter, which becomes the starts'
+ *  watchKey, so the list re-reads (bounded) for the new start. */
+function CoordinatorAgent({ pid, agent, onChanged }: { pid: string; agent?: AgentConfig | null; onChanged: () => void }) {
+  const [starts, setStarts] = useState(0);
+  const bump = () => setStarts((n) => n + 1);
+  return (
+    <>
+      <ChangeAgent pid={pid} agent={agent} onChanged={() => { onChanged(); bump(); }} />
+      <AgentStarts projectId={pid} coordinatorOnly title="Coordinator starts" watchKey={String(starts)} />
+    </>
+  );
+}
 
 const DELIVERY = {
   gated: ["Gated", "Every change passes the verification gates before its pull request opens."],
@@ -100,7 +114,7 @@ const PARTS: Record<string, (p: RowProps) => Parts> = {
             <dt className="text-dim">Pool</dt><dd className="m-0 font-mono text-fg" data-testid="settings-pool">{agent.pool ?? "default account"}</dd>
           </dl>
         ) : <span className="font-sans text-s text-dim">No agent configured.</span>}
-        <ChangeAgent pid={ctx.pid} agent={agent} onChanged={() => void ctx.reload()} />
+        <CoordinatorAgent pid={ctx.pid} agent={agent} onChanged={() => void ctx.reload()} />
       </>,
     };
   },

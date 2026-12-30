@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import type { Accountable, PersonSnapshot, StartedBy } from "./api/attribution";
-import { accountableLine, attributionLines, proofWords, startedByLine, taskViewShows } from "./attribution";
+import { accountableLine, agentKindWords, attributionLines, generationCauseWords, generationSubject, proofWords, startedByLine, taskViewShows } from "./attribution";
 
 const signedIn = (over: Partial<PersonSnapshot> = {}): PersonSnapshot =>
   ({ id: "per_ada", name: "Ada Lovelace", proof: "quark_cloud", ...over });
@@ -106,6 +106,15 @@ describe("startedByLine", () => {
     expect(startedByLine({ kind: "quark", ref: "Wake" })?.detail).toBe("Quark · woken");
     expect(startedByLine({ kind: "quark", ref: "NewCause" })?.detail).toBe("Quark");
   });
+  test("quark: the daemon's lower-case refs read the same, plus review and verification", () => {
+    expect(startedByLine({ kind: "quark", ref: "spawn" })?.detail).toBe("Quark");
+    expect(startedByLine({ kind: "quark", ref: "relaunch" })?.detail).toBe("Quark · relaunched");
+    expect(startedByLine({ kind: "quark", ref: "recover" })?.detail).toBe("Quark · recovered");
+    expect(startedByLine({ kind: "quark", ref: "wake" })?.detail).toBe("Quark · woken");
+    expect(startedByLine({ kind: "quark", ref: "review" })?.detail).toBe("Quark · review");
+    expect(startedByLine({ kind: "quark", ref: "verification" })?.detail).toBe("Quark · verification");
+    expect(startedByLine({ kind: "quark", ref: "unknown" })?.detail).toBe("Quark");
+  });
   test("unknown and unknown kinds are Not known", () => {
     for (const kind of ["unknown", "brand-new-kind"]) {
       expect(startedByLine({ kind })).toEqual({ label: "Started by", detail: "Not known", short: "Not known" });
@@ -166,6 +175,52 @@ describe("attributionLines", () => {
   });
   test("a different person who started it stays a second line", () => {
     expect(attributionLines({ kind: "person", person: signedIn({ id: "per_other" }) }, { source: "asked", person: signedIn() })).toHaveLength(2);
+  });
+});
+
+describe("agent generation words", () => {
+  test("kinds by name, anything else just an agent", () => {
+    expect(agentKindWords("coordinator")).toBe("Coordinator");
+    expect(agentKindWords("worker")).toBe("Worker");
+    expect(agentKindWords("reviewer")).toBe("Reviewer");
+    expect(agentKindWords("verifier")).toBe("Verifier");
+    expect(agentKindWords("unknown")).toBe("Agent");
+    expect(agentKindWords("brand-new-kind")).toBe("Agent");
+    expect(agentKindWords(undefined)).toBe("Agent");
+  });
+  test("causes in reader words, unknown claims nothing", () => {
+    expect(generationCauseWords("spawn")).toBe("started");
+    expect(generationCauseWords("relaunch")).toBe("relaunched");
+    expect(generationCauseWords("recover")).toBe("recovered");
+    expect(generationCauseWords("wake")).toBe("woken");
+    expect(generationCauseWords("unknown")).toBe("not known how it started");
+    expect(generationCauseWords(undefined)).toBe("not known how it started");
+  });
+  test("coordinator generations have their own subject, others of the task", () => {
+    expect(generationSubject("coordinator")).toBe("coordinator");
+    expect(generationSubject("worker")).toBe("task");
+    expect(generationSubject("reviewer")).toBe("task");
+    expect(generationSubject("verifier")).toBe("task");
+  });
+  test("a coordinator's asked wording uses the Project, its owner the start", () => {
+    expect(accountableLine({ source: "asked", person: signedIn() }, generationSubject("coordinator"))?.detail)
+      .toBe("asked for this Project · confirmed by sign-in");
+    expect(accountableLine({ source: "owner", person: signedIn() }, generationSubject("coordinator"))?.detail)
+      .toBe("the Project's owner when this agent started · confirmed by sign-in");
+  });
+  test("a hand-over: the Project keeps its first owner, a later coordinator start names the new one", () => {
+    const ada = signedIn();
+    const bob = signedIn({ id: "per_bob", name: "Bob Stone" });
+    // The Project itself: created under Ada.
+    expect(accountableLine({ source: "owner", person: ada }, "project")?.detail)
+      .toBe("the Project's owner when this Project was created · confirmed by sign-in");
+    // A coordinator started after the hand-over: Bob, at the start.
+    expect(accountableLine({ source: "owner", person: bob }, generationSubject("coordinator"))?.detail)
+      .toBe("the Project's owner when this agent started · confirmed by sign-in");
+  });
+  test("a worker's owner is still the owner when its task started", () => {
+    expect(accountableLine({ source: "owner", person: signedIn() }, generationSubject("worker"))?.detail)
+      .toBe("the Project's owner when this task started · confirmed by sign-in");
   });
 });
 

@@ -5,6 +5,7 @@ import type { Decision } from "../api";
 import { useStore } from "../store";
 import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES, Dialog, Spinner, Banner, ToastProvider, useToast, PersonMark, ProductMark, AgentRow, SetupList, SecretField, CopyField, SecretBox, TokenInput, RolePicker, StatTile, UsageBar, EmptyState, Drawer, Facts, inviteeKind, Meter, ScopeMark, ScopeStrip, AlarmRow, StackBar, NodeCard, GroupChip, TreeCell, LineChart, HostColumn, WorkerChip, MapLinks, mapWidth, mapHeight, Lane, LaneCard, EventSpark, CostBar, CostKey, SlotTrack, Attribution } from ".";
 import type { OrgRole, SecretState } from ".";
+import { AgentStartRow } from "./AgentStarts";
 
 export interface CatalogueEntry {
   /** The export's name in `src/ui`. */
@@ -148,6 +149,21 @@ export const CATALOGUE: CatalogueEntry[] = [
           accountable={{ source: "asked", person: { id: "per_ada", name: "Ada Lovelace", proof: "quark_cloud" } }} />
         <Attribution startedBy={{ kind: "automatic_rule", ref: "rule-42" }} accountable={{ source: "declared" }} />
       </div>
+    ),
+  },
+  {
+    name: "AgentStarts",
+    when: "Each start of one agent, newest first: a worker's “Why this agent” tab (its task's starts) and Project settings › Coordinator agent (the coordinator's own starts). Never in the header or task lists.",
+    contract: "projectId; taskId for one task's starts, else coordinatorOnly lists only kind coordinator entries (asked Project-wide, page 200). watchKey (the task's state and last change) re-reads the list at most three times with growing waits when it changes. Shows the newest five, the rest behind “Show more” (next pages read with before, at most three pages per load). Quiet: no section when every entry read is only declared or not known, or there are none, or an older daemon answers 404/501; any other failure keeps a good list, or is one quiet line with Retry when nothing loaded. Rows reuse Attribution's wording and show the cause in reader words (started, relaunched, recovered, woken), plus harness and model when known. The section carries data-person-text, so clicks send no element text.",
+    example: () => (
+      <ul className="m-0 flex max-w-[560px] flex-col gap-0 p-0 font-sans text-s">
+        <AgentStartRow entry={{ id: "cat-1", project_id: "catalogue", task_id: null, kind: "coordinator", generation: "gen-cat-1", cause: "relaunch", started_at: new Date(Date.now() - 4 * 60_000).toISOString(), harness: "claude-code", model: "sonnet",
+          started_by: { kind: "person", person: { id: "per_ada", name: "Ada Lovelace", proof: "quark_cloud" } },
+          accountable: { source: "asked", person: { id: "per_ada", name: "Ada Lovelace", proof: "quark_cloud" } } }} />
+        <AgentStartRow entry={{ id: "cat-2", project_id: "catalogue", task_id: "cat-task", kind: "worker", generation: "gen-cat-2", cause: "spawn", started_at: new Date(Date.now() - 9 * 60_000).toISOString(), harness: "codex", model: "gpt-5.5",
+          started_by: { kind: "coordinator" },
+          accountable: { source: "owner", person: { id: "per_grace", name: "Grace Hopper", proof: "oidc" } } }} />
+      </ul>
     ),
   },
   {

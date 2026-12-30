@@ -6,6 +6,7 @@ import { getState, loadAccounts, loadDispatch, useStore, taskOf } from "../store
 import { href } from "../nav";
 import { ago, errText } from "../util";
 import { Unavailable } from "./Unavailable";
+import { AgentStarts } from "../ui";
 
 const NONE: DispatchRecord[] = [];
 
@@ -27,7 +28,8 @@ const STATUS: Record<DispatchStatus, { label: string; cls: string }> = {
 
 export function WhyThisAgent({ taskId }: { taskId: string }) {
   const records = useStore((s) => s.dispatch[taskId]) ?? NONE;
-  const projectId = useStore((s) => taskOf(s, taskId)?.project_id);
+  const task = useStore((s) => taskOf(s, taskId));
+  const projectId = task?.project_id;
   const [status, setStatus] = useState<"loading" | "ok" | "unavailable" | "error">("loading");
   const [err, setErr] = useState<string | null>(null);
 
@@ -47,6 +49,8 @@ export function WhyThisAgent({ taskId }: { taskId: string }) {
       {status === "loading" && <div className="empty">Loading…</div>}
       {status === "ok" && !records.length && <div className="empty">No dispatch recorded yet: this task's worker has not started.</div>}
       {newest.map((r, i) => <RecordView key={r.id} r={r} latest={i === 0} projectId={projectId} />)}
+      {projectId && <AgentStarts projectId={projectId} taskId={taskId}
+        watchKey={task ? `${task.state}:${task.updated_at}` : undefined} />}
     </div>
   );
 }

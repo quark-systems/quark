@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CoordinatorContext, CoordinatorSwitch } from "./api";
-import { agentLine, agentParts, compactingNow, modelNote, compactionLine, contextLine, fullness, switching, switchLine, tokens } from "./coordinatorContext";
+import { agentLine, agentParts, compactingNow, modelNote, compactionLine, contextLine, fullness, nextSwitchSeen, switching, switchLine, tokens, type SwitchSeen } from "./coordinatorContext";
 
 const ctx = (c: Partial<CoordinatorContext> = {}): CoordinatorContext => ({
   coordinator_id: "p",
@@ -8,6 +8,48 @@ const ctx = (c: Partial<CoordinatorContext> = {}): CoordinatorContext => ({
   context_tokens: 46_000, window_tokens: 200_000,
   compaction: { auto: true, at_percent: 70 }, compact_at_tokens: 140_000, compacting: "idle",
   ...c,
+});
+
+const sw = (id: string, state: CoordinatorSwitch["state"]): CoordinatorSwitch => ({
+  id, project_id: "p", from: null, to: { harness: "claude-code", model: "opus", effort: null, pool: null },
+  kind: "resume", state, requested_at: "t", updated_at: "t",
+});
+
+describe("nextSwitchSeen (when onChanged fires)", () => {
+  const feed = (answers: (CoordinatorSwitch | null | undefined)[], pid = "p") =>
+    answers.reduce<{ seen: SwitchSeen | null; counts: boolean[] }>(
+      (acc, next) => { const r = nextSwitchSeen(acc.seen, pid, next); return { seen: r.seen, counts: [...acc.counts, r.counts] }; },
+      { seen: null, counts: [] });
+  it("no switch, then switching, counts", () => {
+    expect(feed([null, sw("sw1", "switching")]).counts).toEqual([false, true]);
+  });
+  it("done(a) to starting(b) counts", () => {
+    expect(feed([sw("a", "done"), sw("b", "starting")]).counts).toEqual([false, true]);
+  });
+  it("done(a) to done(b) counts: the id counts too", () => {
+    expect(feed([sw("a", "done"), sw("b", "done")]).counts).toEqual([false, true]);
+  });
+  it("the same answer twice counts nothing", () => {
+    expect(feed([sw("a", "done"), sw("a", "done")]).counts).toEqual([false, false]);
+    expect(feed([null, null]).counts).toEqual([false, false]);
+  });
+  it("a first answer of done counts nothing", () => {
+    expect(feed([sw("a", "done")]).counts).toEqual([false]);
+  });
+  it("requested counts nothing", () => {
+    expect(feed([null, sw("a", "requested")]).counts).toEqual([false, false]);
+    expect(feed([sw("a", "requested"), sw("a", "requested")]).counts).toEqual([false, false]);
+  });
+  it("a new pid starts a new baseline", () => {
+    const first = nextSwitchSeen(null, "p1", sw("a", "done"));
+    const other = nextSwitchSeen(first.seen, "p2", sw("a", "done"));
+    expect(other.counts).toBe(false);
+    expect(other.seen.pid).toBe("p2");
+  });
+  it("every later state of one switch counts", () => {
+    expect(feed([sw("a", "requested"), sw("a", "switching"), sw("a", "starting"), sw("a", "done")]).counts)
+      .toEqual([false, true, true, true]);
+  });
 });
 
 describe("coordinator context", () => {

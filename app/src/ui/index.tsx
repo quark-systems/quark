@@ -37,6 +37,7 @@ export { controlClass } from "./form";
 export { cx } from "./cx";
 export { Fit, showFullTextWhenCut } from "./Fit";
 export { Attribution } from "./Attribution";
+export { AgentStarts, showableStarts, needsMorePages, STARTS_PAGE, MAX_PAGES, REREAD_DELAYS_MS } from "./AgentStarts";
 export type { ButtonKind } from "./button";
 export { FilterChip } from "./FilterChip";
 export { Badge } from "./Badge";
