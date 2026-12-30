@@ -2752,8 +2752,9 @@ async fn relay_binary(home: &Path, target: &str, local: &dyn Exec) -> anyhow::Re
     Ok(std::fs::read(&path)?)
 }
 
-/// Share of its memory in use past which a worker host's workers are checkpointed at once.
-const HIGH_MEMORY: f64 = 0.8;
+/// Share of its memory in use past which a worker host's workers are checkpointed at once: before
+/// `quark-relay accept` starts to end their commands (its `memory.rs`), as a sample is a minute apart.
+const HIGH_MEMORY: f64 = 0.7;
 
 /// Share of its memory in use past which workers lost with a host wait to be
 /// started there again, as admission control's own limit for new ones.

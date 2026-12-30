@@ -22,9 +22,13 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Share of its memory in use from which a host is about to be lost: the
-/// same as quarkd's own (`memory_guard.rs`).
-const FULL: f64 = 0.9;
+/// Share of its memory in use, as the sandbox counts it, from which a host
+/// is about to be lost. What the sandbox is killed for is more than that:
+/// memory its processes have just freed counts until gVisor has given it
+/// back, and so does what gVisor needs for each process. In a build, which
+/// starts and ends many, that is gigabytes: a 24 GiB host was killed with
+/// 87% in use by its own count two minutes before, and this never saw 90%.
+const FULL: f64 = 0.8;
 /// How often memory is looked at.
 const EVERY: Duration = Duration::from_secs(1);
 /// How long the memory of an ended command has to come back.
@@ -279,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn a_host_is_full_from_ninety_percent() {
+    fn a_host_is_full_well_before_its_own_count_says_so() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(Memory::read(dir.path()), None);
         let write = |available: u64| {
@@ -287,8 +291,8 @@ mod tests {
             std::fs::write(dir.path().join("meminfo"), text).unwrap();
             Memory::read(dir.path()).unwrap()
         };
-        assert!(!write(101).full());
-        assert!(write(100).full());
+        assert!(!write(201).full());
+        assert!(write(200).full());
     }
 
     /// Real processes, set up as tmux and a harness do. Only they are looked

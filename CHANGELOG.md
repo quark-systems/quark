@@ -53,6 +53,7 @@ page lists every merged pull request.
 
 ### Fixed
 
+- A Quark Cluster's worker host is less likely to run out of memory during heavy builds. Quark ends a worker's largest command from 80% of the host's memory instead of 90%, because memory that ended processes used still counts for a while, and saves everyone's work from 70%.
 - When a finished task's issue still has open child issues, Quark now waits for them and closes it after the last one closes, instead of trying a close that Beads refuses every few minutes.
 - The iPhone and iPad app no longer shows its sign-in screen, with every connection gone, after a notification started it while the device was locked. Signing in there also replaced the other connections.
 - Pages start afresh after you sign in again in the app; typed drafts are kept.
