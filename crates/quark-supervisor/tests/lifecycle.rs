@@ -6913,6 +6913,10 @@ async fn an_artifact_line_keeps_its_file_before_done_gives_the_worktree_back() {
 async fn parking(env: &Env, conversations: bool) -> quark_supervisor::Supervisor {
     let mut config = env.config();
     config.park_after = Some(std::time::Duration::ZERO);
+    // So launches hand the worker its access token.
+    config.worker_urls = Some(quark_supervisor::WorkerUrls {
+        base: "http://127.0.0.1:9/worker".into(),
+    });
     config.restart_retry_base = std::time::Duration::from_millis(50);
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
@@ -9416,6 +9420,31 @@ async fn done_with_no_pull_request_meant_finishes_normally() {
 }
 
 #[tokio::test]
+async fn a_done_without_a_pull_request_keeps_the_live_worker_access() {
+    // A local `done` is not a landing: the binding must carry no
+    // `landed_at`, so the live generation keeps access past any
+    // grace window.
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "commit it", None).await.unwrap();
+    sup.steer(&p, &t, "none meant", None).await.unwrap();
+    eventually("done", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Done
+    })
+    .await;
+    let binding = sup.recorder().binding(&t).await.unwrap();
+    // The generation may have ended with the task, but the task did
+    // not land: no `landed_at`, so access ends only with the
+    // generation's own end, not as a landing.
+    assert!(binding.landed_at.is_none(), "a local done is not a landing");
+    assert!(!binding.cancelled && !binding.released);
+}
+
+#[tokio::test]
 async fn a_message_to_a_merged_task_is_refused() {
     let env = Env::new();
     let pty = Arc::new(PtySupervisor::new());
@@ -11613,4 +11642,413 @@ async fn process_only_setting_without_enabled_or_with_a_misspelled_key_warns() {
             "{text} warnings: {warnings:?}"
         );
     }
+}
+
+/// Memory for the worker-access tests: one known entry.
+struct FixedMemory;
+
+#[async_trait::async_trait]
+impl quark_worker::ProjectMemory for FixedMemory {
+    async fn memories(
+        &self,
+        _project: &quark_core::ProjectId,
+    ) -> quark_core::Result<std::collections::BTreeMap<String, String>> {
+        Ok(std::collections::BTreeMap::from([(
+            "gates".to_string(),
+            "Run the gates.".to_string(),
+        )]))
+    }
+}
+
+/// The token the supervisor gave `gen` (written by the fake agent
+/// into its own generation directory, atomically). Never printed.
+/// A launch being recorded does not mean the shell has run yet,
+/// so wait for the file to be there and complete.
+async fn worker_token(gen: &quark_supervisor::Generation) -> String {
+    let path = gen.dir.join("token");
+    eventually("the worker's token file", async || {
+        std::fs::read_to_string(&path).is_ok_and(|s| !s.trim().is_empty())
+    })
+    .await;
+    std::fs::read_to_string(&path).unwrap().trim().to_string()
+}
+
+async fn http_call(
+    app: &axum::Router,
+    method: axum::http::Method,
+    uri: &str,
+    token: Option<&str>,
+    body: &str,
+) -> (axum::http::StatusCode, serde_json::Value, String) {
+    use tower::ServiceExt;
+    let mut req = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(tok) = token {
+        req = req.header("authorization", format!("Bearer {tok}"));
+    }
+    let req = req.body(axum::body::Body::from(body.to_string())).unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    (status, json, text)
+}
+
+fn worker_app(sup: &Supervisor) -> axum::Router {
+    quark_worker::router(sup.recorder())
+}
+
+/// A hook, a report over MCP and a memory read, all with `gen`'s
+/// own token. Memory gets no end grace, so it proves full access.
+async fn access_works(sup: &Supervisor, gen: &quark_supervisor::Generation) {
+    let app = worker_app(sup);
+    let token = worker_token(gen).await;
+    let (s, _, _) = http_call(
+        &app,
+        axum::http::Method::POST,
+        &format!("/hooks/t1/{}/turn_end", gen.id),
+        Some(&token),
+        "",
+    )
+    .await;
+    assert_eq!(s, axum::http::StatusCode::OK, "hook with the token");
+    let (s, b, _) = http_call(
+        &app,
+        axum::http::Method::POST,
+        &format!("/mcp/t1/{}", gen.id),
+        Some(&token),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"report","arguments":{"state":"working","note":"access check"}}}"#,
+    )
+    .await;
+    assert_eq!(s, axum::http::StatusCode::OK, "MCP report");
+    assert_eq!(b["result"]["isError"], false, "MCP report accepted: {b}");
+    let (s, _, text) = http_call(
+        &app,
+        axum::http::Method::GET,
+        &format!("/memory/t1/{}?key=gates", gen.id),
+        Some(&token),
+        "",
+    )
+    .await;
+    assert_eq!(s, axum::http::StatusCode::OK, "memory with the token");
+    assert_eq!(text, "Run the gates.");
+}
+
+/// Park the first generation in review, then wake it by a message.
+/// Returns the first and woken generations.
+async fn park_and_wake(
+    env: &Env,
+    sup: &Supervisor,
+    p: &ProjectId,
+    t: &TaskId,
+) -> (quark_supervisor::Generation, quark_supervisor::Generation) {
+    let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    access_works(sup, &first).await;
+    sup.steer(p, t, "ship it", None).await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(p, t).unwrap();
+        record.state == TaskState::InReview && w.parked_since().is_some()
+    })
+    .await;
+    sup.steer(p, t, "fix the failing check", None)
+        .await
+        .unwrap();
+    unparked(sup, p, t).await;
+    let (record, w) = sup.task(p, t).unwrap();
+    assert_eq!(record.state, TaskState::InReview);
+    let woken = w.current.unwrap();
+    assert_ne!(woken.id, first.id);
+    assert_eq!(woken.cause, Cause::Wake);
+    (first, woken)
+}
+
+/// A library sink that accepts everything, for access tests.
+struct AcceptingLibrary;
+
+#[async_trait::async_trait]
+impl quark_worker::ArtifactSink for AcceptingLibrary {
+    async fn publish(
+        &self,
+        _: &ProjectId,
+        _: &TaskId,
+        _: quark_worker::ArtifactRequest,
+    ) -> quark_core::Result<String> {
+        Ok("Published.".into())
+    }
+}
+
+/// (a) The host is out of reach, so cancelling records nothing but
+/// the transition: the binding must still say cancelled, and the
+/// worker's token must be refused for a report and for memory.
+#[tokio::test]
+async fn a_cancel_on_an_unreachable_host_cuts_access_at_once() {
+    let env = Env::new();
+    let (sup, _host) = asleep(&env).await;
+    let sup = sup
+        .with_memory(Arc::new(FixedMemory))
+        .with_artifacts(Arc::new(AcceptingLibrary));
+    let (p, t) = ids("t1");
+    let gen = sup.task(&p, &t).unwrap().1.current.unwrap();
+    let token = worker_token(&gen).await;
+    sup.cancel(&p, &t).await.unwrap();
+    // No tick, no refresh: the transition itself must have brought
+    // the Fleet up to date.
+    assert!(sup.recorder().binding(&t).await.unwrap().cancelled);
+    let app = worker_app(&sup);
+    let (s, _, _) = http_call(
+        &app,
+        axum::http::Method::GET,
+        &format!("/memory/t1/{}?key=gates", gen.id),
+        Some(&token),
+        "",
+    )
+    .await;
+    assert_eq!(s, axum::http::StatusCode::CONFLICT);
+    let (s, b, _) = http_call(
+        &app,
+        axum::http::Method::POST,
+        &format!("/mcp/t1/{}", gen.id),
+        Some(&token),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"report","arguments":{"state":"working"}}}"#,
+    )
+    .await;
+    assert_eq!(s, axum::http::StatusCode::OK);
+    assert_eq!(b["result"]["isError"], true);
+}
+
+/// (b) The host is out of reach, so completing records nothing but
+/// the transition: memory and artifacts are refused at once, while
+/// a report within the end grace still passes.
+#[tokio::test]
+async fn a_landing_on_an_unreachable_host_cuts_reads_but_keeps_the_grace() {
+    let env = Env::new();
+    let host = Arc::new(Sleepy {
+        there: HereAsThere {
+            root: env.dir.path().join("there"),
+            reads: Arc::default(),
+        },
+        pty: Arc::new(PtySupervisor::new()),
+        up: true.into(),
+        wakes: true.into(),
+    });
+    let sup = env.supervisor(host.clone()).await.with_hosts(host.clone());
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let gen = sup.spawn(req).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
+    eventually("in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    let sup = sup
+        .with_memory(Arc::new(FixedMemory))
+        .with_artifacts(Arc::new(AcceptingLibrary));
+    let token = worker_token(&gen).await;
+    host.set(false, false);
+    sup.complete(&p, &t).await.unwrap();
+    let binding = sup.recorder().binding(&t).await.unwrap();
+    assert!(binding.landed_at.is_some());
+    let app = worker_app(&sup);
+    let (s, _, _) = http_call(
+        &app,
+        axum::http::Method::GET,
+        &format!("/memory/t1/{}?key=gates", gen.id),
+        Some(&token),
+        "",
+    )
+    .await;
+    assert_eq!(s, axum::http::StatusCode::CONFLICT);
+    let (s, b, _) = http_call(
+        &app,
+        axum::http::Method::POST,
+        &format!("/mcp/t1/{}", gen.id),
+        Some(&token),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"artifact","arguments":{"content":"x","name":"x.md"}}}"#,
+    )
+    .await;
+    assert_eq!(s, axum::http::StatusCode::OK);
+    assert_eq!(b["result"]["isError"], true);
+    // Within the grace a report still passes.
+    let (s, b, _) = http_call(
+        &app,
+        axum::http::Method::POST,
+        &format!("/mcp/t1/{}", gen.id),
+        Some(&token),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"report","arguments":{"state":"working"}}}"#,
+    )
+    .await;
+    assert_eq!(s, axum::http::StatusCode::OK);
+    assert_eq!(b["result"]["isError"], false);
+}
+
+#[tokio::test]
+async fn a_parked_worker_has_access_again_after_a_wake() {
+    let env = Env::new();
+    let sup = parking(&env, true).await.with_memory(Arc::new(FixedMemory));
+    let (p, t) = ids("t1");
+    let (_first, woken) = park_and_wake(&env, &sup, &p, &t).await;
+    access_works(&sup, &woken).await;
+}
+
+#[tokio::test]
+async fn the_old_token_is_stopped_after_a_wake_and_the_new_one_is_undisturbed() {
+    let env = Env::new();
+    let sup = parking(&env, true).await.with_memory(Arc::new(FixedMemory));
+    let (p, t) = ids("t1");
+    let (first, woken) = park_and_wake(&env, &sup, &p, &t).await;
+    let app = worker_app(&sup);
+    let old = worker_token(&first).await;
+    // Memory gets no grace: the old generation is refused, and the
+    // refusal says the worker was stopped.
+    let (s, _, text) = http_call(
+        &app,
+        axum::http::Method::GET,
+        &format!("/memory/t1/{}?key=gates", first.id),
+        Some(&old),
+        "",
+    )
+    .await;
+    assert_eq!(s, axum::http::StatusCode::CONFLICT);
+    assert!(text.contains("this worker was stopped"), "{text}");
+    // A report from the old generation changes nothing in the task.
+    let before = sup.task(&p, &t).unwrap().0.state;
+    let (s, b, _) = http_call(
+        &app,
+        axum::http::Method::POST,
+        &format!("/mcp/t1/{}", first.id),
+        Some(&old),
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"report","arguments":{"state":"blocked","note":"old worker"}}}"#,
+    )
+    .await;
+    assert_eq!(s, axum::http::StatusCode::OK);
+    // Within the end grace a report from the old generation is
+    // recorded, then refused as replaced; it still changes nothing.
+    assert_eq!(b["result"]["isError"], true);
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, before);
+    // The new generation is undisturbed.
+    access_works(&sup, &woken).await;
+}
+
+#[tokio::test]
+async fn a_parked_worker_has_access_again_after_a_restart_and_a_wake() {
+    let env = Env::new();
+    let (p, t) = ids("t1");
+    {
+        let sup = parking(&env, true).await.with_memory(Arc::new(FixedMemory));
+        let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+        access_works(&sup, &first).await;
+        sup.steer(&p, &t, "ship it", None).await.unwrap();
+        eventually("parked in review", async || {
+            sup.tick().await.unwrap();
+            let (record, w) = sup.task(&p, &t).unwrap();
+            record.state == TaskState::InReview && w.parked_since().is_some()
+        })
+        .await;
+    }
+    // Quark restarts while the worker is parked.
+    let sup = parking(&env, true).await.with_memory(Arc::new(FixedMemory));
+    sup.recover().await.unwrap();
+    sup.steer(&p, &t, "fix the failing check", None)
+        .await
+        .unwrap();
+    unparked(&sup, &p, &t).await;
+    let (record, w) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::InReview);
+    let woken = w.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    access_works(&sup, &woken).await;
+}
+
+#[tokio::test]
+async fn a_running_worker_keeps_access_after_a_quark_restart() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let (p, t) = ids("t1");
+    let first = {
+        let mut config = env.config();
+        config.worker_urls = Some(quark_supervisor::WorkerUrls {
+            base: "http://127.0.0.1:9/worker".into(),
+        });
+        let sup = env
+            .supervisor_with(pty.clone(), config)
+            .await
+            .with_memory(Arc::new(FixedMemory));
+        let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+        sup.steer(&p, &t, "ship it", None).await.unwrap();
+        eventually("in review", async || {
+            sup.tick().await.unwrap();
+            sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+        })
+        .await;
+        access_works(&sup, &first).await;
+        first
+    };
+    let mut config = env.config();
+    config.worker_urls = Some(quark_supervisor::WorkerUrls {
+        base: "http://127.0.0.1:9/worker".into(),
+    });
+    let sup = env
+        .supervisor_with(pty.clone(), config)
+        .await
+        .with_memory(Arc::new(FixedMemory));
+    sup.tick().await.unwrap();
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_eq!(w.current.as_ref().unwrap().id, first.id, "same generation");
+    access_works(&sup, &w.current.unwrap()).await;
+}
+
+#[tokio::test]
+async fn a_parked_worker_woken_by_an_answer_has_access_again() {
+    let env = Env::new();
+    let sup = parking(&env, true).await.with_memory(Arc::new(FixedMemory));
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    sup.steer(&p, &t, "ask now", None).await.unwrap();
+    eventually("parked on its decision", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::NeedsDecision && w.parked_since().is_some()
+    })
+    .await;
+    sup.answer(&p, &t, "k1", "left", "user", None)
+        .await
+        .unwrap();
+    unparked(&sup, &p, &t).await;
+    let (record, w) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    let woken = w.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    access_works(&sup, &woken).await;
+}
+
+#[tokio::test]
+async fn a_recovered_worker_in_review_has_access_again() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let mut config = env.config();
+    config.worker_urls = Some(quark_supervisor::WorkerUrls {
+        base: "http://127.0.0.1:9/worker".into(),
+    });
+    let sup = env
+        .supervisor_with(pty.clone(), config)
+        .await
+        .with_conversations(Arc::new(Logged))
+        .with_memory(Arc::new(FixedMemory));
+    let (p, t) = ids("t1");
+    let first = in_review_with_unread_steer(&sup, &env, &pty, &p, &t).await;
+    pty.kill(&first.session).await.unwrap();
+    new_generation(&sup, &p, &t, &first.id).await;
+    let (record, w) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::InReview);
+    let recovered = w.current.unwrap();
+    assert_eq!(recovered.cause, Cause::Recover);
+    access_works(&sup, &recovered).await;
 }

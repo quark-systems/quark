@@ -30,7 +30,7 @@ use quark_core::{CoreError, EventId};
 use serde_json::{json, Value};
 
 use crate::mcp::{codes, error, McpServer};
-use crate::recorder::{Recorder, WorkerIdentity};
+use crate::recorder::{Access, Recorder, WorkerIdentity};
 
 /// The worker transport routes over `recorder`.
 pub fn router(recorder: Arc<Recorder>) -> Router {
@@ -106,7 +106,7 @@ async fn memory(
     Query(q): Query<MemoryQuery>,
 ) -> Response {
     let who = who(task, generation, &headers);
-    if let Err(e) = recorder.authorize(&who).await {
+    if let Err(e) = recorder.authorize(&who, Access::Other).await {
         return reply(e);
     }
     let arg = |s: &Option<String>| {
@@ -170,7 +170,7 @@ async fn permission_answer(
     headers: HeaderMap,
 ) -> Response {
     let who = who(task, generation, &headers);
-    if let Err(e) = recorder.authorize(&who).await {
+    if let Err(e) = recorder.authorize(&who, Access::Other).await {
         return reply(e);
     }
     match recorder.binding_of(&who.task, &who.generation).await {
@@ -190,7 +190,7 @@ async fn form_answer(
     headers: HeaderMap,
 ) -> Response {
     let who = who(task, generation, &headers);
-    if let Err(e) = recorder.authorize(&who).await {
+    if let Err(e) = recorder.authorize(&who, Access::Other).await {
         return reply(e);
     }
     match recorder.binding_of(&who.task, &who.generation).await {
@@ -210,7 +210,7 @@ async fn form_cancel(
     headers: HeaderMap,
 ) -> Response {
     let who = who(task, generation, &headers);
-    if let Err(e) = recorder.authorize(&who).await {
+    if let Err(e) = recorder.authorize(&who, Access::Other).await {
         return reply(e);
     }
     match recorder.binding_of(&who.task, &who.generation).await {
@@ -243,6 +243,7 @@ fn reply(e: CoreError) -> Response {
 mod tests {
     use super::*;
     use crate::recorder::tests::setup;
+    use crate::recorder::TaskDirectory;
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
@@ -328,9 +329,17 @@ mod tests {
             send(&app, post("/hooks/t1/g2/busy", "")).await.0,
             StatusCode::OK
         );
+        // A replaced generation with its own token is recorded, then
+        // refused; with the current generation's token it is refused
+        // before recording.
+        let req = Request::post("/hooks/t1/g1/Stop")
+            .header("authorization", "Bearer tok-g1")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&app, req).await.0, StatusCode::CONFLICT);
         assert_eq!(
             send(&app, post("/hooks/t1/g1/Stop", "")).await.0,
-            StatusCode::CONFLICT
+            StatusCode::UNAUTHORIZED
         );
         assert_eq!(
             send(&app, post("/hooks/nope/g2/Stop", "")).await.0,
@@ -469,12 +478,11 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(b["decision"], "reject");
         // A replaced generation does not pick up the answer.
-        assert_eq!(
-            send(&app, get("/hooks/t1/g1/permission-answer/per_1"))
-                .await
-                .0,
-            StatusCode::CONFLICT
-        );
+        let req = Request::get("/hooks/t1/g1/permission-answer/per_1")
+            .header("authorization", "Bearer tok-g1")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&app, req).await.0, StatusCode::CONFLICT);
         rec.clear_permission_answer(&quark_core::TaskId::from("t1"), "g2", "per_1");
         assert_eq!(
             send(&app, get("/hooks/t1/g2/permission-answer/per_1"))
@@ -525,12 +533,53 @@ mod tests {
             text(r).await,
             (StatusCode::OK, "- `gates`: Run the gates.\n".into())
         );
-        let (s, _) = send(&app, get("/memory/t1/g1")).await;
+        let req = Request::get("/memory/t1/g1")
+            .header("authorization", "Bearer tok-g1")
+            .body(Body::empty())
+            .unwrap();
+        let (s, _) = send(&app, req).await;
         assert_eq!(s, StatusCode::CONFLICT);
         let (s, _) = send(&app, get("/memory/nope/g1")).await;
         assert_eq!(s, StatusCode::NOT_FOUND);
         assert_eq!(log.events().len(), 2, "one memory.read per answer");
         assert_eq!(log.events()[0].payload["found"], 1);
+    }
+
+    #[tokio::test]
+    async fn ended_generation_hooks_have_a_grace_but_memory_does_not() {
+        let (rec, log, tasks) = setup();
+        let mut b = tasks
+            .binding(&quark_core::TaskId::from("t1"))
+            .await
+            .unwrap()
+            .unwrap();
+        b.ended_at = Some(std::time::SystemTime::now() - std::time::Duration::from_secs(5));
+        tasks.bind("t1", b);
+        let app = router(rec);
+        // A hook within the grace is still recorded.
+        assert_eq!(
+            send(&app, post("/hooks/t1/g2/Stop", "")).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(log.events().len(), 1);
+        // Memory gets no grace.
+        assert_eq!(
+            send(&app, get("/memory/t1/g2")).await.0,
+            StatusCode::CONFLICT
+        );
+        // Past the grace the hook is refused too.
+        let mut b = tasks
+            .binding(&quark_core::TaskId::from("t1"))
+            .await
+            .unwrap()
+            .unwrap();
+        b.ended_at = Some(std::time::SystemTime::now() - std::time::Duration::from_secs(60));
+        tasks.bind("t1", b);
+        assert_eq!(
+            send(&app, post("/hooks/t1/g2/Stop", "")).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(log.events().len(), 1);
     }
 
     #[tokio::test]
@@ -558,7 +607,11 @@ mod tests {
             .unwrap();
         assert_eq!(send(&app, req).await.0, StatusCode::UNAUTHORIZED);
         // generation id alone (old g1) refused
-        let (s, _) = send(&app, get("/memory/t1/g1")).await;
+        let req = Request::get("/memory/t1/g1")
+            .header("authorization", "Bearer tok-g1")
+            .body(Body::empty())
+            .unwrap();
+        let (s, _) = send(&app, req).await;
         assert_eq!(s, StatusCode::CONFLICT);
     }
 }

@@ -2454,7 +2454,17 @@ impl Supervisor {
         self.ledger
             .record(project.clone(), task.clone(), e)
             .await
-            .map(drop)
+            .map(drop)?;
+        // The Fleet serves worker bindings from its own fold, so
+        // bring it up to this transition at once: a cancel or a
+        // landing must cut worker access before the slow stop that
+        // follows, not at the next refresh. The transition is
+        // already recorded, so a replay failure must not abort the
+        // stop: the next refresh brings the Fleet up to date.
+        if let Err(e) = replay(self.log.as_ref(), &self.fleet, BATCH).await {
+            tracing::warn!(project = %project, task = %task, error = %e, "fleet did not catch up with the task transition");
+        }
+        Ok(())
     }
 
     /// Whether the generation's round is over at an exit: the task

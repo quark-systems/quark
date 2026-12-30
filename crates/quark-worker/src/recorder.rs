@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use quark_core::event::kinds;
@@ -82,6 +82,21 @@ impl WorkerIdentity {
     }
 }
 
+/// A generation that is no longer current: its token hash (only the
+/// hash, never the token) and when it ended, so a late message from it
+/// can still be checked against its own token. Held only in the
+/// recorder's in-memory binding, rebuilt from the recorded launches;
+/// never served, exported or logged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PreviousGeneration {
+    /// SHA-256 hex of its access token, or `None` for a generation
+    /// launched before tokens existed.
+    pub token_hash: Option<String>,
+    /// When it ended: its session's exit, its parking, or the launch
+    /// of its replacement, whichever came first.
+    pub ended_at: Option<SystemTime>,
+}
+
 /// What the recorder needs to know about a live task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
@@ -95,6 +110,40 @@ pub struct Binding {
     /// The harness manifest's `hooks.events`: harness hook name to neutral
     /// signal (`busy`, `turn_end`, `report`).
     pub hook_events: BTreeMap<String, String>,
+    /// When the current generation ended: its session exited, or it was
+    /// parked. `None` while it is live.
+    pub ended_at: Option<SystemTime>,
+    /// When the task's work landed (a merged pull request), if it has.
+    /// A worker reporting `done` without a pull request is not this.
+    pub landed_at: Option<SystemTime>,
+    /// The task was cancelled. No grace: access ends at once.
+    pub cancelled: bool,
+    /// The task's worktree was given back. No grace: access ends at once.
+    pub released: bool,
+    /// Generations replaced by the current one, by generation id.
+    pub previous: BTreeMap<String, PreviousGeneration>,
+}
+
+impl Binding {
+    /// A live binding for `generation` on `project`, with no end,
+    /// landing or previous generations.
+    pub fn live(
+        project: impl Into<ProjectId>,
+        generation: impl Into<String>,
+        token_hash: Option<String>,
+    ) -> Self {
+        Self {
+            project: project.into(),
+            generation: generation.into(),
+            token_hash,
+            hook_events: BTreeMap::new(),
+            ended_at: None,
+            landed_at: None,
+            cancelled: false,
+            released: false,
+            previous: BTreeMap::new(),
+        }
+    }
 }
 
 /// Looks up the task a message names. quarkd implements it from its task
@@ -137,6 +186,26 @@ impl TaskDirectory for MemoryTasks {
 /// for its launch to be recorded.
 pub const LAUNCH_GRACE: Duration = Duration::from_secs(5);
 
+/// How long after a generation ends (its session exited, it was parked,
+/// or the task's work landed) its last reports and hooks are still
+/// accepted. Measured from the recorded end, so a restart of Quark
+/// does not start it again. Reading memory and publishing artifacts
+/// get no grace.
+pub const END_GRACE: Duration = Duration::from_secs(30);
+
+/// The refusal for a task whose work is over.
+pub const TASK_OVER: &str = "this task is over; stop working on it";
+/// The refusal for a generation that ended while its task goes on.
+pub const WORKER_STOPPED: &str = "this worker was stopped; stop working on this task";
+
+/// What kind of access a call asks for: reports and hooks get the end
+/// grace, everything else (memory, artifacts, answer polls) does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Report,
+    Other,
+}
+
 /// The [`WorkerProtocol`] every transport feeds.
 ///
 /// `receive` appends a `worker.message` event and only then answers, so an
@@ -166,6 +235,8 @@ pub struct Recorder {
     /// carries its own id, so a refused one is dropped by id and a
     /// later one for the same form is tried afresh.
     pending_form_cancels: Mutex<HashMap<(TaskId, String, String), String>>,
+    /// The clock `END_GRACE` is measured against; injectable for tests.
+    now: Arc<dyn Fn() -> SystemTime + Send + Sync>,
 }
 
 impl Recorder {
@@ -179,7 +250,18 @@ impl Recorder {
             pending_permission_answers: Mutex::new(HashMap::new()),
             pending_form_answers: Mutex::new(HashMap::new()),
             pending_form_cancels: Mutex::new(HashMap::new()),
+            now: Arc::new(SystemTime::now),
         }
+    }
+
+    /// Replaces the clock the end grace is measured against.
+    pub fn with_clock(mut self, now: Arc<dyn Fn() -> SystemTime + Send + Sync>) -> Self {
+        self.now = now;
+        self
+    }
+
+    fn now(&self) -> SystemTime {
+        (self.now)()
     }
 
     /// Stash `decision` for the plugin of `generation` to pick up for the
@@ -350,12 +432,7 @@ impl Recorder {
             return Err(CoreError::Unsupported("this Quark has no library".into()));
         };
         let binding = self.binding_of(&who.task, &who.generation).await?;
-        if binding.generation != who.generation {
-            return Err(CoreError::Refused(format!(
-                "worker generation {} on task {} was replaced; stop working on it",
-                who.generation, who.task
-            )));
-        }
+        Self::strict_check(&binding, who)?;
         Ok((sink.as_ref(), binding.project))
     }
 
@@ -450,15 +527,11 @@ impl Recorder {
     }
 
     /// The Project whose memories `who` may read: its task must exist and
-    /// `who` must be its current worker.
+    /// `who` must be its current worker, with its generation not ended
+    /// and its task not over.
     async fn memory_reader(&self, who: &WorkerIdentity) -> Result<ProjectId> {
         let binding = self.binding_of(&who.task, &who.generation).await?;
-        if binding.generation != who.generation {
-            return Err(CoreError::Refused(format!(
-                "worker generation {} on task {} was replaced; stop working on it",
-                who.generation, who.task
-            )));
-        }
+        Self::strict_check(&binding, who)?;
         Ok(binding.project)
     }
 
@@ -478,24 +551,82 @@ impl Recorder {
         }
     }
 
-    /// Check `who`'s token against the current binding, when the current
-    /// generation has one. A generation that is not current is left to the
-    /// caller's replaced-generation handling (record, then refuse), so its
-    /// token is not checked here. The status-file transport is trusted:
-    /// quarkd reads it from a private directory.
-    pub async fn authorize(&self, who: &WorkerIdentity) -> Result<Binding> {
+    /// Check `who`'s access against the task's binding. This is the
+    /// only token check: every HTTP, hook and MCP path goes through
+    /// it before recording anything, and `receive_as` does no token
+    /// check of its own (it is also fed by the supervisor and by the
+    /// status-file transport, which carry no token).
+    ///
+    /// A generation with a recorded token hash must show its own
+    /// token, current or not, before anything it sends is recorded.
+    /// A generation Quark never launched for this task is refused
+    /// outright. A generation launched before tokens existed (no
+    /// hash) is accepted by generation id alone, as before. An ended
+    /// generation or a landed task keeps reports and hooks for
+    /// [`END_GRACE`] from the recorded end; cancelled and released
+    /// tasks end access at once. The status-file transport is
+    /// trusted: quarkd reads it from a private directory.
+    pub async fn authorize(&self, who: &WorkerIdentity, access: Access) -> Result<Binding> {
         let binding = self.binding_of(&who.task, &who.generation).await?;
-        if who.file || binding.generation != who.generation || binding.token_hash.is_none() {
+        if who.file {
             return Ok(binding);
         }
-        match &who.token {
-            Some(token) if token_matches(token, binding.token_hash.as_deref().unwrap_or("")) => {
-                Ok(binding)
+        // The generation's own record: the current one, or a replaced
+        // one kept from its recorded launch.
+        let (token_hash, ended_at) = if binding.generation == who.generation {
+            (binding.token_hash.clone(), binding.ended_at)
+        } else if let Some(prev) = binding.previous.get(&who.generation) {
+            (prev.token_hash.clone(), prev.ended_at)
+        } else {
+            return Err(CoreError::Refused(format!(
+                "worker generation {} on task {} was never launched; stop working on it",
+                who.generation, who.task
+            )));
+        };
+        if let Some(expected) = &token_hash {
+            match &who.token {
+                Some(token) if token_matches(token, expected) => {}
+                _ => {
+                    return Err(CoreError::Refused(
+                        "unauthorized: worker access token missing or wrong".into(),
+                    ));
+                }
             }
-            _ => Err(CoreError::Refused(
-                "unauthorized: worker access token missing or wrong".into(),
-            )),
         }
+        // The task itself is over: no grace for a cancel or a release.
+        if binding.cancelled || binding.released {
+            return Err(CoreError::Refused(TASK_OVER.into()));
+        }
+        let in_grace = |ended: Option<SystemTime>| {
+            access == Access::Report
+                && ended.is_some_and(|e| self.now().duration_since(e).is_ok_and(|d| d <= END_GRACE))
+        };
+        if let Some(landed) = binding.landed_at {
+            if !in_grace(Some(landed)) {
+                return Err(CoreError::Refused(TASK_OVER.into()));
+            }
+        }
+        if ended_at.is_some() && !in_grace(ended_at) {
+            return Err(CoreError::Refused(WORKER_STOPPED.into()));
+        }
+        Ok(binding)
+    }
+
+    /// The strict check for memory and the library, which get no end
+    /// grace: `who` must be the current generation of a task that is
+    /// not over and whose generation has not ended. The token is
+    /// checked by [`Recorder::authorize`] before these are called.
+    fn strict_check(binding: &Binding, who: &WorkerIdentity) -> Result<()> {
+        if binding.generation != who.generation {
+            return Err(CoreError::Refused(WORKER_STOPPED.into()));
+        }
+        if binding.cancelled || binding.released || binding.landed_at.is_some() {
+            return Err(CoreError::Refused(TASK_OVER.into()));
+        }
+        if binding.ended_at.is_some() {
+            return Err(CoreError::Refused(WORKER_STOPPED.into()));
+        }
+        Ok(())
     }
 
     /// The task's binding, or `NotFound`.
@@ -643,19 +774,21 @@ pub(crate) mod tests {
     pub(crate) fn setup() -> (Arc<Recorder>, MemoryEventLog, MemoryTasks) {
         let log = MemoryEventLog::new();
         let tasks = MemoryTasks::new();
-        tasks.bind(
-            "t1",
-            Binding {
-                project: ProjectId::from("p"),
-                generation: "g2".into(),
-                token_hash: Some(hash_token("tok-g2")),
-                hook_events: BTreeMap::from([
-                    ("Stop".to_string(), "turn_end".to_string()),
-                    ("UserPromptSubmit".to_string(), "busy".to_string()),
-                    ("Notify".to_string(), "report".to_string()),
-                ]),
+        let mut b = Binding::live("p", "g2", Some(hash_token("tok-g2")));
+        b.hook_events = BTreeMap::from([
+            ("Stop".to_string(), "turn_end".to_string()),
+            ("UserPromptSubmit".to_string(), "busy".to_string()),
+            ("Notify".to_string(), "report".to_string()),
+        ]);
+        // g1 is a recorded previous generation, with its own token.
+        b.previous.insert(
+            "g1".into(),
+            PreviousGeneration {
+                token_hash: Some(hash_token("tok-g1")),
+                ended_at: None,
             },
         );
+        tasks.bind("t1", b);
         let recorder = Recorder::new(
             Arc::new(log.clone()),
             Arc::new(tasks.clone()),
@@ -709,15 +842,7 @@ pub(crate) mod tests {
         let later = tasks.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            later.bind(
-                "t1",
-                Binding {
-                    project: ProjectId::from("p"),
-                    generation: "g3".into(),
-                    token_hash: Some(hash_token("tok-g3")),
-                    hook_events: BTreeMap::new(),
-                },
-            );
+            later.bind("t1", Binding::live("p", "g3", Some(hash_token("tok-g3"))));
         });
         rec.receive(learned("g3")).await.unwrap();
         assert_eq!(log.events().len(), 1);
@@ -727,38 +852,29 @@ pub(crate) mod tests {
     async fn legacy_generation_accepts_no_token_only_while_current() {
         let (rec, log, tasks) = setup();
         // A generation launched before tokens: no hash on the binding.
-        tasks.bind(
-            "t1",
-            Binding {
-                project: ProjectId::from("p"),
-                generation: "g9".into(),
-                token_hash: None,
-                hook_events: BTreeMap::new(),
-            },
-        );
+        tasks.bind("t1", Binding::live("p", "g9", None));
         let who = WorkerIdentity::new("t1", "g9");
-        assert!(rec.authorize(&who).await.is_ok());
+        assert!(rec.authorize(&who, Access::Report).await.is_ok());
         // A token-protected generation refuses no token and a wrong one.
-        tasks.bind(
-            "t1",
-            Binding {
-                project: ProjectId::from("p"),
-                generation: "g2".into(),
-                token_hash: Some(hash_token("tok-g2")),
-                hook_events: BTreeMap::new(),
-            },
-        );
+        tasks.bind("t1", Binding::live("p", "g2", Some(hash_token("tok-g2"))));
         assert!(matches!(
-            rec.authorize(&WorkerIdentity::new("t1", "g2")).await,
-            Err(CoreError::Refused(_))
-        ));
-        assert!(matches!(
-            rec.authorize(&WorkerIdentity::new("t1", "g2").with_token("wrong"))
+            rec.authorize(&WorkerIdentity::new("t1", "g2"), Access::Report)
                 .await,
             Err(CoreError::Refused(_))
         ));
+        assert!(matches!(
+            rec.authorize(
+                &WorkerIdentity::new("t1", "g2").with_token("wrong"),
+                Access::Report
+            )
+            .await,
+            Err(CoreError::Refused(_))
+        ));
         assert!(rec
-            .authorize(&WorkerIdentity::new("t1", "g2").with_token("tok-g2"))
+            .authorize(
+                &WorkerIdentity::new("t1", "g2").with_token("tok-g2"),
+                Access::Report
+            )
             .await
             .is_ok());
         assert!(log.events().is_empty());
@@ -774,6 +890,179 @@ pub(crate) mod tests {
             CoreError::Invalid(_)
         ));
         assert!(log.events().is_empty());
+    }
+
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn rec_at(now: u64, binding: Binding) -> (Arc<Recorder>, MemoryEventLog, MemoryTasks) {
+        let log = MemoryEventLog::new();
+        let tasks = MemoryTasks::new();
+        tasks.bind("t1", binding);
+        let rec = Recorder::new(
+            Arc::new(log.clone()),
+            Arc::new(tasks.clone()),
+            HostId::from("h"),
+        )
+        .with_clock(Arc::new(move || at(now)));
+        (Arc::new(rec), log, tasks)
+    }
+
+    #[tokio::test]
+    async fn ended_generation_has_a_short_grace_for_reports_only() {
+        let mut b = Binding::live("p", "g2", Some(hash_token("tok-g2")));
+        b.ended_at = Some(at(990));
+        let (rec, _, _) = rec_at(1000, b);
+        let who = WorkerIdentity::new("t1", "g2").with_token("tok-g2");
+        assert!(rec.authorize(&who, Access::Report).await.is_ok());
+        assert!(matches!(
+            rec.authorize(&who, Access::Other).await,
+            Err(CoreError::Refused(_))
+        ));
+        // Past the grace the same report is refused, nothing recorded.
+        let (rec, _, _) = {
+            let mut b = Binding::live("p", "g2", Some(hash_token("tok-g2")));
+            b.ended_at = Some(at(969));
+            rec_at(1000, b)
+        };
+        let err = rec.authorize(&who, Access::Report).await.unwrap_err();
+        assert!(err.to_string().contains(WORKER_STOPPED), "{err}");
+    }
+
+    #[tokio::test]
+    async fn landed_has_a_grace_but_cancelled_and_released_do_not() {
+        let who = WorkerIdentity::new("t1", "g2").with_token("tok-g2");
+        let mut b = Binding::live("p", "g2", Some(hash_token("tok-g2")));
+        b.landed_at = Some(at(995));
+        let (rec, _, _) = rec_at(1000, b);
+        assert!(rec.authorize(&who, Access::Report).await.is_ok());
+        assert!(matches!(
+            rec.authorize(&who, Access::Other).await,
+            Err(CoreError::Refused(_))
+        ));
+        let mut b = Binding::live("p", "g2", Some(hash_token("tok-g2")));
+        b.cancelled = true;
+        let (rec, _, _) = rec_at(1000, b);
+        assert!(rec
+            .authorize(&who, Access::Report)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains(TASK_OVER));
+        let mut b = Binding::live("p", "g2", Some(hash_token("tok-g2")));
+        b.released = true;
+        let (rec, _, _) = rec_at(1000, b);
+        assert!(rec
+            .authorize(&who, Access::Report)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains(TASK_OVER));
+    }
+
+    #[tokio::test]
+    async fn previous_generation_needs_its_own_token_until_its_grace_ends() {
+        let mut b = Binding::live("p", "g3", Some(hash_token("tok-g3")));
+        b.previous.insert(
+            "g2".into(),
+            PreviousGeneration {
+                token_hash: Some(hash_token("tok-g2")),
+                ended_at: Some(at(995)),
+            },
+        );
+        let (rec, _, _) = rec_at(1000, b);
+        // Its own token: passes the gate (receive then records, refused).
+        assert!(rec
+            .authorize(
+                &WorkerIdentity::new("t1", "g2").with_token("tok-g2"),
+                Access::Report
+            )
+            .await
+            .is_ok());
+        // The current generation's token, or none: refused here.
+        assert!(matches!(
+            rec.authorize(
+                &WorkerIdentity::new("t1", "g2").with_token("tok-g3"),
+                Access::Report
+            )
+            .await,
+            Err(CoreError::Refused(_))
+        ));
+        assert!(matches!(
+            rec.authorize(&WorkerIdentity::new("t1", "g2"), Access::Report)
+                .await,
+            Err(CoreError::Refused(_))
+        ));
+        // Past the grace even its own token is refused.
+        let mut b = Binding::live("p", "g3", Some(hash_token("tok-g3")));
+        b.previous.insert(
+            "g2".into(),
+            PreviousGeneration {
+                token_hash: Some(hash_token("tok-g2")),
+                ended_at: Some(at(969)),
+            },
+        );
+        let (rec, _, _) = rec_at(1000, b);
+        assert!(rec
+            .authorize(
+                &WorkerIdentity::new("t1", "g2").with_token("tok-g2"),
+                Access::Report
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains(WORKER_STOPPED));
+    }
+
+    #[tokio::test]
+    async fn never_launched_and_legacy_previous_generations() {
+        let (rec, _, _) = rec_at(1000, Binding::live("p", "g2", Some(hash_token("tok-g2"))));
+        assert!(matches!(
+            rec.authorize(
+                &WorkerIdentity::new("t1", "ghost").with_token("tok-g2"),
+                Access::Report
+            )
+            .await,
+            Err(CoreError::Refused(_))
+        ));
+        // A previous generation launched before tokens: generation id
+        // alone passes the gate, as before.
+        let mut b = Binding::live("p", "g2", Some(hash_token("tok-g2")));
+        b.previous.insert(
+            "g1".into(),
+            PreviousGeneration {
+                token_hash: None,
+                ended_at: None,
+            },
+        );
+        let (rec, _, _) = rec_at(1000, b);
+        assert!(rec
+            .authorize(&WorkerIdentity::new("t1", "g1"), Access::Report)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_live_worker_on_a_done_without_a_pull_request_keeps_access() {
+        // A local `done` is not a landing: the same live worker can
+        // still be messaged, and a resumed generation works as before.
+        let (rec, _, _) = rec_at(1000, Binding::live("p", "g2", Some(hash_token("tok-g2"))));
+        assert!(rec
+            .authorize(
+                &WorkerIdentity::new("t1", "g2").with_token("tok-g2"),
+                Access::Report
+            )
+            .await
+            .is_ok());
+        let (rec, _, _) = rec_at(1000, Binding::live("p", "g3", Some(hash_token("tok-g3"))));
+        assert!(rec
+            .authorize(
+                &WorkerIdentity::new("t1", "g3").with_token("tok-g3"),
+                Access::Report
+            )
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
