@@ -609,11 +609,13 @@ async fn a_dead_opencode_server_is_recovered_and_a_live_elsewhere_session_is_hel
     let (p, t) = ids("t1");
     let db = env.dir.path().join("opencode.db");
     let probe = StdArc::new(StdMutex::new(ServerState::Present));
+    let probe_calls = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
     let known = ById::new();
     async fn make_sup(
         env: &Env,
         known: &ById,
         probe: &StdArc<StdMutex<ServerState>>,
+        probe_calls: &StdArc<std::sync::atomic::AtomicUsize>,
         db: &std::path::Path,
     ) -> Supervisor {
         let mut config = env.config();
@@ -624,12 +626,16 @@ async fn a_dead_opencode_server_is_recovered_and_a_live_elsewhere_session_is_hel
             .with_conversations(StdArc::new(known.shared()))
             .with_server_probe({
                 let probe = probe.clone();
-                StdArc::new(move |_| *probe.lock().unwrap())
+                let probe_calls = probe_calls.clone();
+                StdArc::new(move |_| {
+                    probe_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    *probe.lock().unwrap()
+                })
             })
     }
     let mut req = env.request("t1");
     req.assignment.harness = "oc".into();
-    let sup = make_sup(&env, &known, &probe, &db).await;
+    let sup = make_sup(&env, &known, &probe, &probe_calls, &db).await;
     let first = sup.spawn(req).await.unwrap().current.unwrap();
     let id = first.agent_session.clone().expect("a session id");
     known.keep(&id);
@@ -679,8 +685,18 @@ async fn a_dead_opencode_server_is_recovered_and_a_live_elsewhere_session_is_hel
     assert!(sup.task(&p, &t).unwrap().1.health().is_none());
     // The new generation's server is seen present once, then the
     // session is claimed by another server and this server dies.
+    // Recovery may still hold the task's lock, and a pass leaves
+    // out a task whose lock is taken: a `Present` pass skipped
+    // that way notes nothing, and later `Gone` passes then do
+    // not count. Wait until a pass actually asks the probe for
+    // the new generation before moving on to `Gone`.
     *probe.lock().unwrap() = ServerState::Present;
-    sup.tick().await.unwrap();
+    let present_before = probe_calls.load(std::sync::atomic::Ordering::SeqCst);
+    eventually("present noted for the new generation", async || {
+        sup.tick().await.unwrap();
+        probe_calls.load(std::sync::atomic::Ordering::SeqCst) > present_before
+    })
+    .await;
     {
         // A claim after the first Gone check can only be another
         // server's: this worker's own claims all predate its death.
@@ -699,10 +715,17 @@ async fn a_dead_opencode_server_is_recovered_and_a_live_elsewhere_session_is_hel
     }
     *probe.lock().unwrap() = ServerState::Gone;
     // Two Gone checks end this screen; recovery then holds.
-    sup.tick().await.unwrap();
-    sup.tick().await.unwrap();
-    sup.tick().await.unwrap();
-    sup.tick().await.unwrap();
+    // Wait for the exit to be recorded instead of counting passes.
+    eventually("the exit recorded", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t)
+            .unwrap()
+            .1
+            .current
+            .as_ref()
+            .is_some_and(|g| g.exited.is_some())
+    })
+    .await;
     let w = sup.task(&p, &t).unwrap().1;
     assert!(w.current.as_ref().unwrap().exited.is_some());
     assert_eq!(
@@ -710,7 +733,7 @@ async fn a_dead_opencode_server_is_recovered_and_a_live_elsewhere_session_is_hel
         Some(quark_supervisor::Supervisor::LIVE_REASON)
     );
     // A restart of quarkd forgets nothing: still held, told once.
-    let sup2 = make_sup(&env, &known, &probe, &db).await;
+    let sup2 = make_sup(&env, &known, &probe, &probe_calls, &db).await;
     sup2.tick().await.unwrap();
     let w = sup2.task(&p, &t).unwrap().1;
     assert!(w.current.as_ref().unwrap().exited.is_some());
@@ -9362,17 +9385,22 @@ async fn a_steer_drops_the_answer_and_the_refresh_asks_again() {
         .unwrap(),
         None
     );
-    // Awake and the turn ended: the refresh asks again.
+    // Awake and the turn ended: the refresh asks again. End the
+    // turn with a `ship` report, not `/exit`: an exit starts a
+    // recovery that relaunches the task in the background, and
+    // warming against the exited generation races that launch,
+    // which drops kept answers and makes the ask store an
+    // untrusted one (the turn is over before the ask and not
+    // over after it). A Done report ends the turn in place, so
+    // the ask stores a trusted answer.
     std::fs::remove_file(there.join("asleep")).unwrap();
-    sup.steer(&p, &t, "/exit", None).await.unwrap();
-    eventually("the generation ended, so the turn is over", async || {
+    sup.steer(&p, &t, "ship", None).await.unwrap();
+    eventually("the turn ended", async || {
         sup.tick().await.unwrap();
-        sup.task(&p, &t)
-            .unwrap()
-            .1
-            .current
-            .as_ref()
-            .is_some_and(|g| g.exited.is_some())
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::InReview
+            && w.current.as_ref().is_some_and(|g| !g.in_turn)
+            && w.steers.last().is_some_and(|s| s.answered_at.is_some())
     })
     .await;
     let (_, worker) = sup.task(&p, &t).unwrap();
