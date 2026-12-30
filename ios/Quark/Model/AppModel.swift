@@ -45,6 +45,14 @@ final class AppModel {
         var finished = false
         /// Who signed in, once known; nil before that.
         var who: SignInRelation?
+        /// This attempt put the address in the held set: only it may take
+        /// the hold away, release or mark the connection.
+        var ownsHold = false
+    }
+
+    /// A second sign-in at an address that is already signing in.
+    struct AlreadySigningIn: LocalizedError {
+        var errorDescription: String? { "Signing in is already in progress." }
     }
     @ObservationIgnored private var isActive = false
     /// Quark Cloud addresses with a sign-in in progress, by address, not by
@@ -143,16 +151,18 @@ final class AppModel {
         _ = await show(project: project, opening: place, signIn: said("signIn").map(PushSignIn.init(id:)))
     }
 
-    /// Looks in what was read on this device, then asks each Quark Cloud: a Project may be new,
-    /// or on a connection not opened here yet.
     /// A sign-in at this home's address is in progress: who it is is not
     /// known yet, so nothing here talks to it with the sign-in.
     func isHeld(_ home: Home) -> Bool { !home.isDirect && heldAddresses.contains(home.control) }
 
+    /// Looks in what was read on this device, then asks each Quark Cloud: a Project may be new,
+    /// or on a connection not opened here yet.
     private func owner(of project: String, signIn: PushSignIn? = nil) async -> Home? {
         let candidates = (signIn.map { s in homes.filter { $0.signIn == s } } ?? homes).filter { !isHeld($0) }
         if let home = candidates.first(where: { LiveQuark.knows(project, in: $0, files: files) }) { return home }
         for home in candidates {
+            // The hold can come while an earlier home was being asked.
+            if isHeld(home) { continue }
             if let client = home.directClient(signIns) {
                 if let there = try? await client.projects(), there.contains(where: { $0.id == project }) {
                     return self.homes.first { $0.id == home.id }
@@ -220,19 +230,31 @@ final class AppModel {
         let attempt = try CloudSignIn(address: address)
         let state = SignInAttempt()
         lastAddress = address
-        let replaced = homes.filter { !$0.isDirect && $0.control == attempt.control }
+        guard !heldAddresses.contains(attempt.control) else { throw AlreadySigningIn() }
+        var replaced: [Home] = []
         do {
             let callback = try await authenticate(attempt.startURL(device: "Quark on \(UIDevice.current.model)"))
             // Hold only from just before `finish`: the new sign-in is stored
             // before `adopt` knows who it is, and connections at this
             // address send nothing meanwhile. The browser sheet may take
-            // minutes, and the connection shows as it is until then.
+            // minutes, and the connection shows as it is until then. Two
+            // sheets can be open while nothing is held yet: refuse here too.
+            // `replaced` is taken in this same step, with the hold and with
+            // no await between: another sign-in may have finished while the
+            // sheet was open, and `adopt` must compare with who is here now.
+            guard !heldAddresses.contains(attempt.control) else { throw AlreadySigningIn() }
             heldAddresses.insert(attempt.control)
+            replaced = homes.filter { !$0.isDirect && $0.control == attempt.control }
+            state.ownsHold = true
             if let live = replacedLive(replaced) { await live.hold() }
             try await cloud.finish(attempt, callback: callback)
             state.finished = true
             try await adopt(attempt.control, state: state, replaced: replaced)
         } catch {
+            // Only the attempt that put the address in the held set may
+            // settle it: a refused second sign-in, or a sheet closed before
+            // the hold, touches nothing.
+            guard state.ownsHold else { throw error }
             // The one place a failed sign-in is settled: `adopt` only throws
             // and says through `state` who it is. First the new sign-in is
             // taken away on this device, then the connection at the address
@@ -241,15 +263,19 @@ final class AppModel {
             // here. Not finished, or the same person: the hold goes and
             // everything goes on, and what was skipped is made up for.
             if !state.finished || state.who == .same {
-                if let live = replacedLive(replaced) { await live.release() }
                 heldAddresses.remove(attempt.control)
-                notifications.registerAgain()
-                Task { await notifications.register() }
+                if let live = replacedLive(replaced) { await live.release() }
             } else {
+                // First the sign-in is gone on this device, then the address
+                // leaves the held set, so a connection opened during the
+                // settling below starts unheld, then settle whichever
+                // connection at the address is open.
                 let refresh = await cloud.signOutLocal(attempt.control)
+                heldAddresses.remove(attempt.control)
                 Task { await cloud.signOutServer(attempt.control, refresh: refresh) }
                 if let live = replacedLive(replaced) { await live.markSignedOut() }
-                heldAddresses.remove(attempt.control)
+            }
+            if !homes.isEmpty {
                 notifications.registerAgain()
                 Task { await notifications.register() }
             }

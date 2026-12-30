@@ -355,7 +355,8 @@ final class LiveQuark {
             await readCloud()
             if phase == .signedOut { return }
             guard let client = await route.client else {
-                if case .offline = phase {} else { phase = .empty }
+                if isHeld { phase = .connecting }
+                else if case .offline = phase {} else { phase = .empty }
                 await pause(30)
                 continue
             }
@@ -392,10 +393,13 @@ final class LiveQuark {
                 return
             }
             if end == .signedOut {
+                // Held: go on with the loop instead of asking for a token.
+                if isHeld { continue }
                 // Its own token was refused; Quark Cloud has the last word on the sign-in.
                 do {
                     guard let id = home.runtime?.id else { continue }
                     _ = try await cloud.clusterToken(home.control, cluster: id, fresh: true)
+                    if isHeld { continue }
                     refused += 1
                     if refused > 1 { phase = .offline("Quark refused the sign-in") }
                     await pause(refused > 1 ? 30 : 1)
@@ -458,8 +462,9 @@ final class LiveQuark {
         var next = cache
         // Each on its own: an older quarkd may lack one, and the rest still count.
         if let p = try? await projects { next.projects = p }
+        let openDecisions = try? await decisions
         guard !ended else { return }
-        if let d = try? await decisions {
+        if let d = openDecisions {
             next.decisions = d
             onRead?(Set(d.map(\.id)), Set(next.projects.map(\.id)))
         }

@@ -29,7 +29,7 @@ final class Notifications: NSObject {
     @ObservationIgnored static var switchOffOverride: (() -> Void)?
     @ObservationIgnored private let center = UNUserNotificationCenter.current()
     @ObservationIgnored private lazy var registration = PushRegistration(
-        signIns: { [weak self] in self?.model?.homes.filter { !(self?.model?.isHeld($0) ?? false) }.map(\.signIn) ?? [] },
+        signIns: { [weak self] in self?.model?.homes.map(\.signIn) ?? [] },
         knownKeys: { PushKey.signIns() },
         register: { [weak self] signIn in await self?.registerOne(signIn) ?? .unreachable },
         forgetKey: { PushKey.forget(for: $0) },
@@ -102,7 +102,12 @@ final class Notifications: NSObject {
     /// One sign-in, with its own key. A Keychain failure makes no key and
     /// counts as unreachable, so a later pass tries again.
     private func registerOne(_ signIn: PushSignIn) async -> RegistrationOutcome {
-        guard let token, let model, let key = try? PushKey.own(for: signIn) else { return .unreachable }
+        guard let token, let model else { return .unreachable }
+        // Held: a sign-in at this address is in progress. Register nothing
+        // there, and leave what was asked and what sends as they are, so
+        // the key is not deleted either.
+        if signIn.isCloud, model.heldAddresses.contains(signIn.control) { return .unreachable }
+        guard let key = try? PushKey.own(for: signIn) else { return .unreachable }
         if signIn.isCloud {
             guard let registered = try? await model.registerCloud(control: signIn.control, token: token, sandbox: isSandbox, key: key.publicKey) else {
                 askedCloud.remove(signIn.control)
@@ -114,7 +119,7 @@ final class Notifications: NSObject {
             return .registered
         }
         var outcome: RegistrationOutcome = .unreachable
-        for home in model.homes where home.signIn == signIn && !model.isHeld(home) {
+        for home in model.homes where home.signIn == signIn {
             guard model.homes.contains(where: { $0.id == home.id }) else { continue }
             switch await model.registerDirect(home: home, token: token, sandbox: isSandbox, key: key.publicKey) {
             case let .registered(registeredSends):

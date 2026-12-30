@@ -89,7 +89,7 @@ struct PullRequestView: View {
             if notSent { Text("Your request was not sent.").font(.footnote).foregroundStyle(.red) }
             Button {
                 asked = live.send(target(pr), text)
-                if asked == nil { notSent = true }
+                notSent = asked == nil
             } label: {
                 Text(pr.taskId == nil ? "Ask the coordinator to fix it" : "Ask its worker to fix it")
                     .fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 28)

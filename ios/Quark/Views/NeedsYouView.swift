@@ -118,7 +118,7 @@ struct DecisionAnswer: View {
                 ForEach(decision.options, id: \.label) { option in
                     let picked = decision.isRecommended(option)
                     Button {
-                        if live.send(.decision(decision.id), option.label) == nil { notSent = true }
+                        notSent = live.send(.decision(decision.id), option.label) == nil
                     } label: {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
