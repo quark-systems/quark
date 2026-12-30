@@ -560,6 +560,7 @@ fn server_conf() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_helpers::write_script;
 
     #[test]
     fn parses_pane_lines() {
@@ -648,9 +649,7 @@ mod tests {
         // A tmux that always fails: `has-session` answers false, and
         // `new-window` errors, so no pane shell ever runs.
         let fake = dir.path().join("tmux");
-        std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
-        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        write_script(&fake, "#!/bin/sh\nexit 1\n");
         let server = Server::new(&fake, dir.path().join("tmux.sock")).unwrap();
         let spec = WindowSpec {
             name: "doomed".into(),
@@ -699,16 +698,13 @@ mod tests {
         // A tmux stand-in that records every argument it is given, then
         // fails `new-window` (so the env file must be cleaned up too).
         let fake = dir.path().join("tmux");
-        std::fs::write(
+        write_script(
             &fake,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \" $* \" in *' has-session '*) exit 0;; esac\nexit 1\n",
                 recorded.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        );
         let socket = dir.path().join("tmux.sock");
         // `has_session` answers from the socket's existence alone.
         std::fs::write(&socket, "").unwrap();
@@ -744,16 +740,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let recorded = dir.path().join("recorded.txt");
         let fake = dir.path().join("tmux");
-        std::fs::write(
+        write_script(
             &fake,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\ncase \" $* \" in *' has-session '*) exit 0;; esac\nexit 1\n",
                 recorded.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        );
         let socket = dir.path().join("tmux.sock");
         std::fs::write(&socket, "").unwrap();
         let server = Server::new(&fake, socket).unwrap();

@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{read_exit, read_until, short_dir, spec};
+use common::{read_exit, read_until, short_dir, spec, write_script};
 use quark_core::session::{SessionBackend, TermSize};
 use quark_core::CoreError;
 use quark_sessions::tmux::server::{Server, WindowSpec};
@@ -95,16 +95,10 @@ async fn list_reports_the_pane_pid_and_its_serve_child_inner() {
     let fake = bindir.join("opencode");
     // Stay alive as the `serve` process (an `exec` would erase
     // the argv the check looks for).
-    std::fs::write(
+    write_script(
         &fake,
         "#!/bin/sh\nif [ \"$1\" = serve ]; then sleep 30; fi\nexit 0\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let parent = dir.path().join("parent.sh");
     std::fs::write(
         &parent,

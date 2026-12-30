@@ -8,7 +8,7 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
-use common::{eventually, git, received, Env};
+use common::{eventually, git, received, write_script, Env};
 use quark_core::session::{SessionBackend, SessionSpec};
 use quark_core::worker::{Transport, WorkerMessage};
 use quark_core::worktree::ReturnOutcome;
@@ -11654,24 +11654,6 @@ impl quark_core::Isolation for FakeBwrapIsolation {
     async fn check_process_only(&self) -> Result<(), String> {
         Ok(())
     }
-}
-
-/// Write a stand-in script through a child process, so the file
-/// is closed (and executable) before any test runs it: writing
-/// it from this process and running it at once races with
-/// another thread's child still holding it open ("Text file busy").
-fn write_script(path: &std::path::Path, script: impl AsRef<str>) {
-    use std::io::Write;
-    let mut sh = std::process::Command::new("sh")
-        .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
-        .arg(path)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = sh.stdin.take().unwrap();
-    stdin.write_all(script.as_ref().as_bytes()).unwrap();
-    drop(stdin);
-    assert!(sh.wait().unwrap().success(), "writing {}", path.display());
 }
 
 #[cfg(target_os = "linux")]

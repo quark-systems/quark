@@ -741,6 +741,7 @@ fn bind(a: &mut Vec<String>, flag: &str, p: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_helpers::write_script;
 
     #[test]
     fn carve_outs_follow_writable_binds() {
@@ -830,9 +831,7 @@ mod tests {
     fn outer_script_inserts_binds_after_the_exe_and_skips_gone_files() {
         let dir = tempfile::tempdir().unwrap();
         let fake_bwrap = dir.path().join("bwrap");
-        std::fs::write(&fake_bwrap, "#!/bin/sh\nprintf '%s|' \"$@\"\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&fake_bwrap, "#!/bin/sh\nprintf '%s|' \"$@\"\n");
         let present = dir.path().join("present.conf");
         std::fs::write(&present, "Host *\n").unwrap();
         let out = std::process::Command::new("sh")
@@ -863,13 +862,10 @@ mod tests {
     fn outer_script_preserves_the_workers_environment() {
         let dir = tempfile::tempdir().unwrap();
         let fake_bwrap = dir.path().join("bwrap");
-        std::fs::write(
+        write_script(
             &fake_bwrap,
             "#!/bin/sh\nprintf 'n=%s i=%s path=%s exe=%s f=%s fd=%s remaining=%s p5=%s qiso_i=%s\\n' \"$n\" \"$i\" \"$path\" \"$exe\" \"$f\" \"$fd\" \"$remaining\" \"$p5\" \"${__quark_iso_i-unset}\"\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let out = std::process::Command::new("sh")
             .arg("-c")
             .arg(OUTER_SCRIPT)
@@ -905,9 +901,7 @@ mod tests {
         // open, which must not end the shell (command eval).
         let dir = tempfile::tempdir().unwrap();
         let fake_bwrap = dir.path().join("bwrap");
-        std::fs::write(&fake_bwrap, "#!/bin/sh\nprintf '%s|' \"$@\"\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&fake_bwrap, "#!/bin/sh\nprintf '%s|' \"$@\"\n");
         let not_a_file = dir.path().join("p5-target");
         let out = std::process::Command::new("sh")
             .arg("-c")

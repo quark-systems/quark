@@ -357,6 +357,7 @@ pub fn sourced(env_file: &Path, cwd: &Path, argv: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_helpers::write_script;
 
     #[test]
     fn a_host_launch_drops_this_machines_account_dir_and_adds_the_hosts_env() {
@@ -476,17 +477,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let launcher = d.path().join(GH_LAUNCHER);
         std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
-        // Written by a child: another test's fork would keep it busy.
-        let made = std::process::Command::new("sh")
-            .args([
-                "-c",
-                r#"printf '#!/bin/sh\nQ=guarded exec "$@"\n' >"$1" && chmod 755 "$1""#,
-                "sh",
-            ])
-            .arg(&launcher)
-            .status()
-            .unwrap();
-        assert!(made.success());
+        write_script(&launcher, "#!/bin/sh\nQ=guarded exec \"$@\"\n");
         let started = |home: &Path| {
             let f = d.path().join(ENV_FILE);
             std::fs::write(&f, "export Q=plain\n").unwrap();

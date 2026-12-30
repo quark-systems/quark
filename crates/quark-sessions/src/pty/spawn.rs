@@ -205,6 +205,7 @@ pub fn set_size(master: BorrowedFd<'_>, size: TermSize) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_helpers::write_script;
 
     #[test]
     fn resolvable_finds_paths_and_path_names() {
@@ -225,11 +226,9 @@ mod tests {
 
     #[test]
     fn resolvable_uses_the_session_cwd_and_path() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let tool = dir.path().join("worker");
-        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&tool, "#!/bin/sh\n");
         let env: std::collections::BTreeMap<String, String> = Default::default();
         // A relative path resolves against the session's cwd, not
         // the supervisor's.
