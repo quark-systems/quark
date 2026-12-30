@@ -16,6 +16,7 @@ page lists every merged pull request.
 - Quark's servers and both of its edges now write request addresses to their logs without the part after the question mark.
 - System health now says when a worker host has less than 10 GiB of disk space left, before new workers stop starting there (5 GiB) and before builds and saves fail.
 - A worker that reads a message and ends its turn without reporting done or asking is no longer parked silently: Quark nudges it, tells the coordinator, and holds a pull request merge until it reports. An OpenCode worker with a background command still running is not parked before the coordinator is told, since only OpenCode can say a command is still running. When such a worker is woken on this machine, it is told which background command was stopped with it.
+- On a phone or a window narrower than 960px, the left list opens as a drawer from a button at the top left instead of taking room from the page; the Project tabs scroll sideways in one row, and the status bar, inbox header and ask box keep room to use.
 - Quark Cloud now says publicly which sign-in parameters it supports, so apps can ask before they sign in.
 - The agents list for a Project now shows what started each agent and who is accountable for it, newest first. Agents started before this change are not in the list, and a later change of owner does not rewrite what was recorded.
 

@@ -327,3 +327,62 @@ button.since-item { width: 100%; font: inherit; text-align: left; cursor: pointe
 .telemetry-events { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .telemetry-events li { overflow-wrap: anywhere; }
 .telemetry-ask, .updated-bar { padding: 8px 12px 0; }
+
+/* The left list as a drawer, below the breakpoint (breakpoint.ts: 960px). The list takes
+   no room in the layout; the page, header, dock and status bar get the full width. */
+.nav-drawer-opener-wrap { display: none; }
+@media (max-width: 959px) {
+  .app { grid-template-columns: 1fr; }
+  .app > * { min-width: 0; }
+  /* The panel (worker, side chat, artifact) takes the whole width; the coordinator
+     chat gives way until the panel is expanded, which keeps its rail. */
+  .agents { grid-template-columns: minmax(0, 1fr); }
+  .agents.has-worker > :first-child { display: none; }
+  .agents.expanded { grid-template-columns: 44px minmax(0, 1fr); }
+  .agents.expanded > :first-child { display: flex; }
+  .app > .left-list { display: none; }
+  .nav-drawer-opener-wrap {
+    display: inline-flex; align-items: center; position: absolute; top: 5px; left: 12px; z-index: 30;
+  }
+  /* Room for the opener, the way the terminal toggle reserves room at the right. */
+  .main-stage:has(> .nav-drawer-opener-wrap) > .header,
+  .main-stage:has(> .nav-drawer-opener-wrap) > .project-header,
+  .main-stage:has(> .nav-drawer-opener-wrap) > .library-all > .library-all-head { padding-left: 52px; }
+  .main-stage:has(> .nav-drawer-opener-wrap) .coord-head { padding-left: 52px; }
+  .nav-drawer-opener { position: relative; }
+  .nav-drawer-opener.on { color: var(--fg); background: var(--selection-strong); }
+  .nav-drawer-dot {
+    position: absolute; top: -4px; right: -6px; pointer-events: none;
+  }
+  .left-list-scrim { position: fixed; inset: 0; z-index: 49; background: var(--scrim); animation: backdrop-in var(--motion-panel-duration) var(--motion-ease-out) both; }
+  .left-list-drawer {
+    position: fixed; top: 0; left: 0; bottom: 0; z-index: 50; width: min(320px, 86vw);
+    display: flex; flex-direction: column; outline: none;
+    background: var(--surface-1); border-right: 1px solid var(--line-2);
+    box-shadow: var(--shadow-popover);
+    animation: left-list-in var(--motion-panel-duration) var(--motion-ease-out) both;
+  }
+  .left-list-drawer > .left-list { flex: 1; width: auto; min-height: 0; border-right: none; }
+}
+@keyframes left-list-in { from { opacity: 0; transform: translateX(-12px); } to { opacity: 1; transform: none; } }
+
+/* Project tabs: one row that scrolls sideways inside its own strip on narrow windows,
+   instead of wrapping to several rows. The current tab is scrolled into view. */
+@media (max-width: 599px) {
+  /* The worker's buttons go on the row under its title instead of squeezing it. */
+  .worker-panel > .header { height: auto; }
+  .worker-head { flex-wrap: wrap; }
+  .worker-head > .wh-text { flex: 1 1 100%; }
+}
+@media (max-width: 959px) {
+  .project-header { flex-wrap: wrap; }
+  /* Settings beside the name, as an icon; the tabs take their own row below it. */
+  .ph-settings { padding: 0 8px; }
+  .ph-settings-text { display: none; }
+  /* The tabs bleed to the left edge and fade where more follow. */
+  /* Margin and width are set by ProjectHeader from the header's real padding. */
+  .ph-tabs { order: 3; flex: none; max-width: none; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding: 0 12px; }
+  .ph-tabs::-webkit-scrollbar { display: none; }
+  .ph-tabs[data-overflow="1"] { mask-image: linear-gradient(to right, var(--fg) calc(100% - 28px), transparent); -webkit-mask-image: linear-gradient(to right, var(--fg) calc(100% - 28px), transparent); }
+  .ph-tab, .ph-settings { flex: none; }
+}

@@ -234,7 +234,7 @@ html.is-mac .drag-strip { display: block; flex: none; height: 28px; }
 .side-item .glyph { width: 14px; text-align: center; font-family: var(--mono); color: var(--fg-faint); }
 .side-foot { margin-top: auto; padding: 10px 14px; border-top: 1px solid var(--line); color: var(--fg-faint); font: 11px var(--mono); }
 
-.main { grid-row: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.main { grid-row: 1; grid-column: 2; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .header { height: 40px; flex: none; display: flex; align-items: center; gap: 12px; padding: 0 14px; border-bottom: 1px solid var(--line); background: var(--bg-1); }
 .header h1 { font: 600 13px var(--sans); margin: 0; }
 /* Long text in a header bar: controls, pills and crumbs keep their size on one line; only the title
@@ -833,3 +833,36 @@ details.why-record > summary.why-head { cursor: pointer; }
 @keyframes ql-sweep { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
 @keyframes ql-fade { from { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .quark-loader * { animation: none !important; } .ql-frame { stroke-dasharray: none; } }
+
+/* Narrow windows (below the left-list breakpoint, 960px): the header's crumb gives way
+   before the title, the dock keeps room to type, and the status bar drops its longest
+   item instead of running its last items into each other. */
+@media (max-width: 959px) {
+  /* Controls keep their size on a second row instead of pushing the title out. */
+  .header { flex-wrap: wrap; height: auto; min-height: 40px; row-gap: 4px; }
+  .header > .spacer { flex: 1 1 auto; }
+  .header > .crumb { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  /* One-column grid: 1 / 3 would create a second implicit column. Pin the
+     page to its column too, so a resize across the breakpoint does not leave
+     it in the 280px column until React has heard of the new width. */
+  .statusbar { grid-column: 1 / -1; }
+  .app > .main { grid-column: 1; }
+}
+@media (max-width: 599px) {
+  .header > .crumb { display: none; }
+  .dock { padding: 8px 10px 10px; }
+  .dock-box { gap: 6px; padding: 6px 6px 6px 10px; flex-wrap: wrap; }
+  /* The Project choice takes its own line above the field, so the field keeps room. */
+  .dock-box .dock-project { order: -1; flex: 1 1 100%; max-width: none; }
+  .dock-box .dock-input { flex: 1 1 180px; min-width: 180px; }
+  .dock .dock-about, .dock .ui-kbd { display: none; }
+  /* With text in the box, keep only Ask: the coordinator send still works with ⌘/Ctrl+Enter. */
+  .dock-box > button.dock-open:not(:last-of-type) { display: none; }
+  .composer-hint { display: none; }
+  /* Items keep their size and the bar scrolls inside itself; the version leaves first. */
+  .statusbar { gap: 10px; padding: 0 8px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+  .statusbar::-webkit-scrollbar { display: none; }
+  .statusbar .sb-item, .statusbar .sb-name { flex: none; }
+  .statusbar .sb-name { max-width: none; }
+  .statusbar [data-testid="daemon-url"], .statusbar [data-testid="statusbar-version"] { display: none; }
+}

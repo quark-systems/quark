@@ -142,12 +142,18 @@ test("coordinator chat: the conversation column follows the window's width, up t
   await expect(turn).toBeVisible();
   for (const width of [900, 1400, 2200]) {
     await page.setViewportSize({ width, height: 900 });
-    const log = (await chat.locator(".chat-log").boundingBox())!;
-    const expected = Math.min(760, log.width - 32);
-    await expect.poll(async () => Math.round((await turn.boundingBox())!.width)).toBeGreaterThanOrEqual(Math.floor(expected) - 16);
-    // Centered: as much room on each side.
-    const box = (await turn.boundingBox())!;
-    expect(Math.abs((box.x - log.x) - (log.x + log.width - box.x - box.width))).toBeLessThan(20);
+    // Measure the column and the log together inside the poll: crossing the
+    // 960px breakpoint switches the layout in CSS before React re-renders,
+    // so a log measured once can still be the old 280px column.
+    await expect.poll(async () => {
+      const log = (await chat.locator(".chat-log").boundingBox())!;
+      const box = (await turn.boundingBox())!;
+      const expected = Math.min(760, log.width - 32);
+      return {
+        wideEnough: Math.round(box.width) >= Math.floor(expected) - 16,
+        centered: Math.abs((box.x - log.x) - (log.x + log.width - box.x - box.width)) < 20,
+      };
+    }).toEqual({ wideEnough: true, centered: true });
   }
 });
 

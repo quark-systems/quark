@@ -199,7 +199,7 @@ function Message({ m, pid, chat, latest, onFollowUp, onDraft, onError }: {
 }) {
   const l = useLabels(pid);
   if (m.role === "user") {
-    return <div className="ml-8 self-end rounded-m bg-surface-2 px-3 py-2 text-m text-fg whitespace-pre-wrap" data-testid="side-chat-user">{m.text}</div>;
+    return <div className="ml-8 min-w-0 max-w-[85%] self-end rounded-m bg-surface-2 px-3 py-2 text-m text-fg whitespace-pre-wrap wrap-anywhere" data-testid="side-chat-user">{m.text}</div>;
   }
   if (m.role === "status") {
     return <ol className="m-0 list-none py-0 pr-0 pl-5"><StepRow state="done" title={m.text} when={ago(m.created_at)} /></ol>;
