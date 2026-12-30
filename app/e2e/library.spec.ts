@@ -212,6 +212,9 @@ test("library: a question waits for you, a reply answers it; pages take pins", a
 });
 
 test("library: every project's artifacts in one place, as a list, and pins on Overview", async ({ page }) => {
+  // The list view must not survive into the Overview load: drop it before any
+  // page code can read it, on every load, rather than after a page has run.
+  await page.addInitScript(() => localStorage.removeItem("quark.libraryView"));
   await open(page, "#/");
   await page.getByTestId("nav-libraries").click();
   await expect(page).toHaveURL(/#\/library$/);
@@ -228,7 +231,6 @@ test("library: every project's artifacts in one place, as a list, and pins on Ov
   await expect(lib.getByTestId("artifact-row")).toHaveCount(1);
   await lib.getByTestId("artifact-row").click();
   await expect(page).toHaveURL(/#\/p\/quark\/a\/shadow-latency-by-route$/);
-  await page.evaluate(() => localStorage.removeItem("quark.libraryView"));
 
   // The project's Overview shows what is pinned.
   await open(page, "#/p/quark/overview");
