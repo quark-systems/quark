@@ -29,10 +29,14 @@ final class CloudAccountTests: XCTestCase {
     }
 
     func testTakesOnlyItsOwnAnswer() throws {
-        let s = try CloudSignIn(address: "quark.example.com")
+        func fresh() throws -> CloudSignIn { try CloudSignIn(address: "quark.example.com") }
+        var s = try fresh()
         XCTAssertEqual(try s.code(from: URL(string: "quark://signed-in?state=\(s.state)&code=abc")!), "abc")
+        s = try fresh()
         XCTAssertThrowsError(try s.code(from: URL(string: "quark://signed-in?state=other&code=abc")!))
+        s = try fresh()
         XCTAssertThrowsError(try s.code(from: URL(string: "quark://signed-in?code=abc")!))
+        s = try fresh()
         XCTAssertThrowsError(try s.code(from: URL(string: "quark://signed-in?error=not_invited&state=\(s.state)")!)) {
             XCTAssertEqual($0 as? CloudError, .refused("not_invited"))
         }

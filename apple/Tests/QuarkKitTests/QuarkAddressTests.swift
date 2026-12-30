@@ -9,6 +9,7 @@ final class QuarkAddressTests: XCTestCase {
         XCTAssertEqual(try parse("https://quark.example.com/one/?x=1#/p"), ["https://quark.example.com/one"])
         XCTAssertEqual(try parse("http://localhost:7380"), ["http://localhost:7380"])
         XCTAssertEqual(try parse("HTTP://Box.Tail1234.TS.NET:7381/"), ["http://box.tail1234.ts.net:7381"])
+        XCTAssertEqual(URL(string: try parse("http://[::1]:7380").first!)?.port, 7380)
         // Neither was named: Tailscale serves both.
         XCTAssertEqual(try parse("box.tail1234.ts.net:7381"), ["https://box.tail1234.ts.net:7381", "http://box.tail1234.ts.net:7381"])
         for bad in ["http://quark.example.com", "http://ts.net", "http://tail1234.ts.net", "http://box.tail1234.ts.net.evil.com",
@@ -33,6 +34,18 @@ final class QuarkAddressTests: XCTestCase {
         XCTAssertEqual(found.address.absoluteString, "http://box.tail1234.ts.net:7381")
         XCTAssertEqual(found.health.version, "0.6.0")
         XCTAssertNil(web.requests.last?.headers["authorization"])
+    }
+
+    func testARedirectOnTheSecondTryWinsOverNoAnswer() async {
+        let web = FakeWeb { req in
+            req.url.hasPrefix("https:") ? .fail(.cannotFindHost) : .redirect(to: "https://other.example:7381/")
+        }
+        do {
+            _ = try await QuarkAddress.find("box.tail1234.ts.net:7381", signIns: signIns(web))
+            XCTFail("find")
+        } catch let problem as QuarkAddress.Problem {
+            XCTAssertEqual(problem, .noAnswer("This address forwards to another one, and Quark doesn't follow that. Enter the final address."))
+        } catch { XCTFail("unexpected \(error)") }
     }
 
     func testSaysWhatAnsweredInstead() async {

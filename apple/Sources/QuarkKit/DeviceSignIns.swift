@@ -59,7 +59,7 @@ public struct DeviceSignIns: Sendable {
         let body = try JSONSerialization.data(withJSONObject: ["code": code, "name": Self.name(name), "kind": kind])
         let answer: Answer
         do {
-            answer = try await QuarkClient(base: address, session: session).send("POST", "/v1/paired-devices/pair", body: body, timeout: 15)
+            answer = try await QuarkClient(base: address, session: session).send("POST", "/v1/paired-devices/pair", body: body, timeout: 15, limit: AnswerLimits.signIn)
         } catch let QuarkError.status(status, message) {
             switch status {
             case 400: throw Problem.wrongCode

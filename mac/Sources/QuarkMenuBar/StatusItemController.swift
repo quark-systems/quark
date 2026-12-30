@@ -105,6 +105,13 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     /// Each Quark Cluster and each Quark at another address added in the desktop app, with what
     /// waits on you there. Clicking one opens the app on it in a window of its own.
     private func addOtherConnections() {
+        if remotes.listProblem != nil {
+            let mi = NSMenuItem(title: remotes.listProblem ?? "", action: nil, keyEquivalent: "")
+            mi.isEnabled = false
+            menu.addItem(.separator())
+            menu.addItem(mi)
+            return
+        }
         addConnections("Quark Cloud", remotes.summaries.filter { !$0.isDirect })
         addConnections("Other addresses", remotes.summaries.filter(\.isDirect))
     }

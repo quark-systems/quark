@@ -25,6 +25,9 @@ final class RemoteConnections: ObservableObject {
     }
 
     @Published private(set) var summaries: [Summary] = []
+    /// Set when the connection list can't be read; cleared when it works
+    /// again. While set, no summaries are shown.
+    @Published private(set) var listProblem: String?
 
     private let store: ConnectionStore
     private let cloud: QuarkCloud
@@ -54,7 +57,16 @@ final class RemoteConnections: ObservableObject {
     /// The connections in the shared list, each asked what waits on you: at once, so one out
     /// of reach holds up no other.
     func load() async {
-        let others = ((try? store.list()) ?? []).filter { $0.isDirect || ($0.kind == .cloud && $0.control != nil && $0.cluster != nil) }
+        let listed: [Connection]
+        do {
+            listed = try store.list()
+        } catch {
+            listProblem = "The list of connections can't be read."
+            summaries = []
+            return
+        }
+        listProblem = nil
+        let others = listed.filter { $0.isDirect || ($0.kind == .cloud && $0.control != nil && $0.cluster != nil) }
         let reads = others.map { c in Task { await read(c) } }
         var next: [Summary] = []
         for (c, state) in zip(others, reads) { next.append(Summary(connection: c, state: await state.value)) }
@@ -67,8 +79,10 @@ final class RemoteConnections: ObservableObject {
         if c.state?.signedIn == false { return .signedOut }
         do {
             let token = try await cloud.clusterToken(control, cluster: cluster)
-            guard let base = URL(string: token.address ?? c.address), base.scheme != nil else {
-                return .unreachable("no address yet")
+            let named = token.address ?? c.address
+            guard !named.isEmpty else { return .unreachable("no address yet") }
+            guard let base = QuarkAddress.cloudAddress(named) else {
+                return .unreachable("Quark Cloud named an address that can't be used.")
             }
             let cloud = self.cloud
             let client = QuarkClient(base: base, bearer: { try await cloud.clusterToken(control, cluster: cluster).token })

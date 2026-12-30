@@ -32,7 +32,9 @@ CI (`.github/workflows/ios.yml`) runs them on an iPhone and an iPad and keeps th
   before the person agrees. The token is in the Keychain, on this device only (`DeviceSignIns`);
   removing the connection ends it there too. The address is `https`, or `http` with a Tailscale
   machine's full name (`QuarkAddress`); App Transport Security in `Quark-Info.plist` allows the
-  same. A connection is one or the other (`Home.isDirect`).
+  same. Plain http to a `.ts.net` name relies on Tailscale encrypting the traffic between
+  the devices, so it holds only while the name is resolved by Tailscale and the device is
+  in the tailnet. A connection is one or the other (`Home.isDirect`).
 - **Tokens** travel in headers, never in a URL. Requests use `URLSession.quark`, which keeps
   nothing on disk.
 - **Live updates.** One WebSocket on `/v1/events` while the app is on screen. `EventFollower`

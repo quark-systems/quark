@@ -6,12 +6,10 @@ import FoundationNetworking
 extension URLSession {
     /// The session every Quark request uses. `URLSession.shared` keeps replies in a file
     /// under `~/Library/Caches`, and Quark Cloud's hold sign-in tokens; this one writes
-    /// nothing to disk and caches nothing.
-    public static let quark: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = nil
-        return URLSession(configuration: config)
-    }()
+    /// nothing to disk and caches nothing. Made by `makeQuarkSession`, so the redirect
+    /// rule in `Redirects.swift` holds whichever default made it. One shared session:
+    /// connections are reused, and `URLSession` keeps its delegate.
+    public static let quark: URLSession = makeQuarkSession()
 }
 
 /// Deletes the reply cache versions of QuarkBar before `URLSession.quark` left in

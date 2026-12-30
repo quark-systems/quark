@@ -112,15 +112,15 @@ public struct QuarkClient: Sendable {
     }
 
     func send<T: Decodable>(_ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil,
-                            headers: [String: String] = [:], timeout: TimeInterval = 30) async throws -> T {
-        let data = try await data(method, path, query: query, body: body, headers: headers, timeout: timeout)
+                            headers: [String: String] = [:], timeout: TimeInterval = 30, limit: Int? = nil) async throws -> T {
+        let data = try await data(method, path, query: query, body: body, headers: headers, timeout: timeout, limit: limit)
         return try JSONDecoder.quark.decode(T.self, from: data)
     }
 
     /// The answer's body, or the refusal as a `QuarkError`.
     @discardableResult
     func data(_ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil,
-              headers: [String: String] = [:], timeout: TimeInterval = 30) async throws -> Data {
+              headers: [String: String] = [:], timeout: TimeInterval = 30, limit: Int? = nil) async throws -> Data {
         // `path` is already escaped where it holds an id (`segment`).
         var c = URLComponents(url: base, resolvingAgainstBaseURL: false)!
         while c.percentEncodedPath.hasSuffix("/") { c.percentEncodedPath.removeLast() }
@@ -136,7 +136,8 @@ public struct QuarkClient: Sendable {
         }
         for (name, value) in headers { req.setValue(value, forHTTPHeaderField: name) }
         if let bearer { req.setValue("Bearer \(try await bearer())", forHTTPHeaderField: "authorization") }
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await quarkFetch(session: session, request: req, limit: limit,
+            redirectError: { QuarkError.redirectRefused }, tooLargeError: { QuarkError.answerTooLarge })
         guard let http = resp as? HTTPURLResponse else { throw QuarkError.notHTTP }
         guard (200..<300).contains(http.statusCode) else { throw QuarkError(http, data) }
         return data
@@ -168,6 +169,11 @@ public enum QuarkError: Error, Equatable, LocalizedError {
     case saving
     /// It signs devices in with a code, and this one has not signed in there, or its sign-in ended.
     case needsCode
+    /// The answer sent the request to another address, and it was not
+    /// followed. The target address is never named.
+    case redirectRefused
+    /// The answer passed its size limit.
+    case answerTooLarge
 
     /// What the gateway in front of a Quark on Quark Cloud says with a 503
     /// (deploy/k8s/services/workspace-gateway/clusters.go).
@@ -176,10 +182,10 @@ public enum QuarkError: Error, Equatable, LocalizedError {
         if http.statusCode == 503 {
             if http.value(forHTTPHeaderField: "x-quark-workspace-asleep") == "1" { self = .asleep; return }
             if http.value(forHTTPHeaderField: "x-quark-saving") == "1" { self = .saving; return }
-            if detail?.code == "waking" { self = .waking(http.value(forHTTPHeaderField: "x-quark-wake-error")); return }
+            if detail?.code == "waking" { self = .waking(http.value(forHTTPHeaderField: "x-quark-wake-error").map { ServerText.cap($0) }); return }
         }
         if http.statusCode == 401, ["pairing_required", "device_signed_out"].contains(detail?.code) { self = .needsCode; return }
-        self = .status(http.statusCode, detail?.message ?? String(decoding: data.prefix(300), as: UTF8.self))
+        self = .status(http.statusCode, detail.map { ServerText.cap($0.message) } ?? ServerText.cap(data))
     }
 
     /// The HTTP status it answered with, when it answered.
@@ -193,7 +199,7 @@ public enum QuarkError: Error, Equatable, LocalizedError {
         switch self {
         case .asleep, .waking, .saving: return true
         case let .status(code, _): return code == 408 || code == 429 || code >= 502
-        case .notHTTP, .needsCode: return false
+        case .notHTTP, .needsCode, .redirectRefused, .answerTooLarge: return false
         }
     }
 
@@ -205,6 +211,8 @@ public enum QuarkError: Error, Equatable, LocalizedError {
         case let .waking(why): return why.map { "Quark is still waking: \($0)" } ?? "Quark is waking"
         case .saving: return "Quark is saving a snapshot"
         case .needsCode: return "This device is not signed in to that Quark"
+        case .redirectRefused: return "This address forwards to another one, and Quark doesn't follow that. Enter the final address."
+        case .answerTooLarge: return "The answer was too large to read."
         }
     }
 }

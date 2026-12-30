@@ -49,11 +49,20 @@ public enum QuarkAddress {
         return [try one(text)]
     }
 
-    private static func one(_ text: String) throws -> URL {
+    /// An address Quark Cloud named for a Cluster, checked as a typed one
+    /// is, but with no Tailscale exception: plain http only on this
+    /// machine, https elsewhere, and no name or password in it. Nil when
+    /// it fails; the caller shows it as unusable and sends nothing there.
+    public static func cloudAddress(_ text: String) -> URL? {
+        try? one(text, allowTailnet: false)
+    }
+
+    private static func one(_ text: String, allowTailnet: Bool = true) throws -> URL {
         guard var c = URLComponents(string: text), let scheme = c.scheme?.lowercased(), let host = c.host?.lowercased(), !host.isEmpty,
               c.user == nil, c.password == nil, scheme == "https" || scheme == "http" else { throw Problem.notAnAddress }
-        let isHere = host == "localhost" || host.hasSuffix(".localhost") || host == "127.0.0.1"
-        guard scheme == "https" || isHere || isOnTailnet(host) else { throw Problem.needsHTTPS }
+        // Foundation has returned both "::1" and "[::1]" for the host.
+        let isHere = host == "localhost" || host.hasSuffix(".localhost") || host == "127.0.0.1" || host == "::1" || host == "[::1]"
+        guard scheme == "https" || isHere || (allowTailnet && isOnTailnet(host)) else { throw Problem.needsHTTPS }
         c.scheme = scheme
         c.host = host
         c.query = nil
@@ -73,6 +82,10 @@ public enum QuarkAddress {
                 throw Problem.needsCode(url)
             } catch let QuarkError.status(code, _) {
                 problem = code == 401 || code == 403 ? .wantsSignIn : .notQuark
+            } catch QuarkError.redirectRefused {
+                // Always: a redirect on the last try says more than a
+                // plain "no answer" left by an earlier try.
+                problem = .noAnswer(QuarkError.redirectRefused.localizedDescription)
             } catch is DecodingError {
                 problem = .notQuark
             } catch {

@@ -21,6 +21,20 @@ final class LiveQuark {
         case empty
     }
 
+    /// What to show while there is no client: held waits, an unusable
+    /// address says so, and an offline text that came from an
+    /// `addressProblem` goes to `.empty` once no address is named any
+    /// more. Any other offline text stays. Returns the new phase and
+    /// what `addressProblem` text is now shown, if any.
+    nonisolated static func clientNilPhase(held: Bool, addressProblem: String?, current: Phase, shown: String?)
+        -> (phase: Phase, shown: String?) {
+        if held { return (.connecting, nil) }
+        if let problem = addressProblem { return (.offline(problem), problem) }
+        if let shown, case let .offline(why) = current, why == shown { return (.empty, nil) }
+        if case .offline = current { return (current, shown) }
+        return (.empty, nil)
+    }
+
     private struct Cache: Codable {
         var projects: [Project] = []
         var states: [CloudProject] = []
@@ -32,6 +46,9 @@ final class LiveQuark {
 
     private(set) var home: Home
     private(set) var phase: Phase = .connecting
+    /// The `addressProblem` last shown as `.offline`, so a later answer
+    /// without an address can drop it instead of keeping the sentence.
+    private var addressProblemShown: String?
     /// Why the last Wake did not work.
     private(set) var wakeError: String?
     private var cache: Cache
@@ -107,7 +124,7 @@ final class LiveQuark {
         var client: QuarkClient? {
             guard !held else { return nil }
             if home.isDirect { return home.directClient(signIns) }
-            guard let runtime = home.runtime, let address = runtime.address, let base = URL(string: address), base.scheme != nil else { return nil }
+            guard let runtime = home.runtime, let base = runtime.usableAddress else { return nil }
             let control = home.control, cloud = self.cloud, id = runtime.id
             let route = self
             return QuarkClient(base: base, bearer: {
@@ -355,8 +372,10 @@ final class LiveQuark {
             await readCloud()
             if phase == .signedOut { return }
             guard let client = await route.client else {
-                if isHeld { phase = .connecting }
-                else if case .offline = phase {} else { phase = .empty }
+                let next = Self.clientNilPhase(held: isHeld, addressProblem: home.runtime?.addressProblem,
+                                                current: phase, shown: addressProblemShown)
+                phase = next.phase
+                addressProblemShown = next.shown
                 await pause(30)
                 continue
             }
@@ -485,7 +504,7 @@ final class LiveQuark {
         guard let org = home.org, let user = home.user, !ended else { return }
         if await route.isHeld() { return }
         do {
-            if home.runtime?.address == nil || home.runtime?.status != "active" {
+            if home.runtime?.usableAddress == nil || home.runtime?.status != "active" {
                 let runtime = try await cloud.runtime(home.control, org: org.id, of: user.id)
                 let held = await route.isHeld()
                 guard !ended, !held else { return }

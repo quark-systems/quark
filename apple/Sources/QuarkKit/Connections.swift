@@ -113,11 +113,16 @@ public struct Connection: Codable, Equatable, Identifiable, Sendable {
     public var url: URL? { URL(string: address) }
 }
 
-public enum ConnectionStoreError: Error, LocalizedError {
+public enum ConnectionStoreError: Error, LocalizedError, Equatable {
     case io(String)
+    /// The file exists and was read, but its content is not a JSON object.
+    case invalidContent
 
     public var errorDescription: String? {
-        switch self { case let .io(m): return m }
+        switch self {
+        case let .io(m): return m
+        case .invalidContent: return "connections.json is not a JSON object"
+        }
     }
 }
 
@@ -232,10 +237,23 @@ public struct ConnectionStore: Sendable {
     // ---- raw read and write, keeping unknown fields ----
 
     func readRaw() throws -> [String: Any] {
-        guard let data = try? Data(contentsOf: path) else { return [:] }
+        // Only "no such file" and a blank file mean an empty list.
+        // `fileExists` is also false when the folder cannot be read, so
+        // read the file and treat only ENOENT as missing; everything
+        // else is an error, and `change` must not overwrite what it
+        // could not read.
+        let data: Data
+        do {
+            data = try Data(contentsOf: path)
+        } catch let e as NSError
+            where e.domain == NSCocoaErrorDomain && e.code == NSFileReadNoSuchFileError {
+            return [:]
+        } catch {
+            throw ConnectionStoreError.io("connections.json could not be read")
+        }
         if data.allSatisfy({ [0x20, 0x0a, 0x0d, 0x09].contains($0) }) { return [:] }
-        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw ConnectionStoreError.io("connections.json is not a JSON object")
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw ConnectionStoreError.invalidContent
         }
         return obj
     }
@@ -460,6 +478,11 @@ public enum CloudError: Error, Equatable, LocalizedError {
     case badAddress
     /// The sign-in page said no: `access_denied`, `not_invited` or another code.
     case refused(String)
+    /// The answer sent the request to another address, and it was not
+    /// followed. The target address is never named.
+    case redirectRefused
+    /// The answer passed its size limit.
+    case answerTooLarge
 
     public var errorDescription: String? {
         switch self {
@@ -469,6 +492,8 @@ public enum CloudError: Error, Equatable, LocalizedError {
         case .refused: return "The sign-in did not finish. Try again."
         case .notSignedIn: return "not signed in to this Quark Cloud"
         case .signedOut: return "signed out by Quark Cloud; sign in again"
+        case .redirectRefused: return "This Quark Cloud address forwards to another one, and Quark doesn't follow that. Sign in at the final address."
+        case .answerTooLarge: return "Quark Cloud's answer was too large to read."
         case let .status(code, m): return "Quark Cloud answered \(code): \(m)"
         }
     }
@@ -518,22 +543,27 @@ public actor QuarkCloud {
                         req.httpMethod = "POST"
                         req.setValue("application/json", forHTTPHeaderField: "content-type")
                         req.httpBody = try JSONSerialization.data(withJSONObject: ["refresh_token": refresh])
-                        session.dataTask(with: req) { data, resp, err in
+                        Task {
                             defer { sem.signal() }
-                            if let err { out = .failure(err); return }
-                            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                            if code == 401 {
-                                try? secrets.delete(account)
-                                out = .failure(CloudError.signedOut)
-                                return
+                            do {
+                                let (data, resp) = try await quarkFetch(session: session, request: req, limit: AnswerLimits.signIn,
+                                    redirectError: { CloudError.redirectRefused }, tooLargeError: { CloudError.answerTooLarge })
+                                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                                if code == 401 {
+                                    try? secrets.delete(account)
+                                    out = .failure(CloudError.signedOut)
+                                    return
+                                }
+                                guard (200..<300).contains(code),
+                                      let t = try? JSONDecoder().decode(Tokens.self, from: data) else {
+                                    out = .failure(CloudError.status(code, ServerText.cap(data)))
+                                    return
+                                }
+                                do { try secrets.set(account, t.refreshToken); out = .success(t) } catch { out = .failure(error) }
+                            } catch {
+                                out = .failure(error)
                             }
-                            guard (200..<300).contains(code), let data,
-                                  let t = try? JSONDecoder().decode(Tokens.self, from: data) else {
-                                out = .failure(CloudError.status(code, String(decoding: data ?? Data(), as: UTF8.self)))
-                                return
-                            }
-                            do { try secrets.set(account, t.refreshToken); out = .success(t) } catch { out = .failure(error) }
-                        }.resume()
+                        }
                         sem.wait()
                     }
                 } catch {
@@ -563,9 +593,10 @@ public actor QuarkCloud {
         req.setValue("Bearer \(s)", forHTTPHeaderField: "authorization")
         req.setValue("application/json", forHTTPHeaderField: "content-type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["data_plane": cluster])
-        let (data, resp) = try await session.data(for: req)
+        let (data, resp) = try await quarkFetch(session: session, request: req,
+            redirectError: { CloudError.redirectRefused }, tooLargeError: { CloudError.answerTooLarge })
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(code) else { throw CloudError.status(code, String(decoding: data, as: UTF8.self)) }
+        guard (200..<300).contains(code) else { throw CloudError.status(code, ServerText.cap(data)) }
         let t = try JSONDecoder().decode(ClusterToken.self, from: data)
         tokens[key] = (t, Self.until(t.expiresIn))
         return t
