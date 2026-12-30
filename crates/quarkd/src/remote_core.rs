@@ -171,6 +171,7 @@ const RULES: &[Rule] = &[
     rule(W, "/v1/projects/{id}/dispatch*", Action::Admin),
     rule(W, "/v1/dispatch/defaults", Action::Admin),
     rule(W, "/v1/harness-defaults", Action::Admin),
+    rule(W, "/v1/process-only", Action::Admin),
     // Checking a coordinator choice changes nothing; the New project screen asks before it creates.
     rule(POST, "/v1/harnesses:validate", Action::Steer),
     // A member turning an agent on accepts its one-time license there.

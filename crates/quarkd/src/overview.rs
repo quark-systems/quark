@@ -570,6 +570,7 @@ mod tests {
             agent_session: None,
             token_hash: None,
             start_id: None,
+            process_only: None,
         };
         let e = NewEvent::typed(
             HostId::from("local"),

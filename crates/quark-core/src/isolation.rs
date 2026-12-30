@@ -1,7 +1,7 @@
 //! Running a worker process natively or in a sandbox.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -54,4 +54,42 @@ pub trait Isolation: Send + Sync {
     /// [`crate::CoreError::Unsupported`] for a mode not in
     /// [`Isolation::modes`].
     async fn wrap(&self, spec: &ProcessSpec) -> Result<(Vec<String>, BTreeMap<String, String>)>;
+
+    /// Wrap `spec` in the process-only wrapper: its own PID namespace and
+    /// fresh `/proc`, nothing else changed (Linux only; see
+    /// `quark-isolation`). Hosts without it refuse.
+    async fn wrap_process_only(
+        &self,
+        _spec: &ProcessSpec,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        Err(crate::CoreError::Unsupported(
+            "process-only isolation is not available on this host".into(),
+        ))
+    }
+
+    /// Whether [`Self::wrap_process_only`] can be used here, honestly
+    /// checked. The error names the reason in plain words.
+    async fn check_process_only(&self) -> Result<(), String> {
+        Err("process-only isolation is not available on this host".into())
+    }
+
+    /// The `bwrap` path a fresh check just proved usable, detected
+    /// afresh on every call. [`Self::wrap_process_only_at`] wraps
+    /// with exactly this path, so a check and the wrap it green-lit
+    /// cannot disagree about which `bwrap` they used.
+    async fn process_only_exe(&self) -> Result<PathBuf, String> {
+        Err("process-only isolation is not available on this host".into())
+    }
+
+    /// Wrap `spec` with the `bwrap` at `exe`, proved usable by a
+    /// fresh [`Self::process_only_exe`] call.
+    async fn wrap_process_only_at(
+        &self,
+        _spec: &ProcessSpec,
+        _exe: &Path,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        Err(crate::CoreError::Unsupported(
+            "process-only isolation is not available on this host".into(),
+        ))
+    }
 }

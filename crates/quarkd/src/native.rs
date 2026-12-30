@@ -122,6 +122,7 @@ impl NativeSupervision {
             base: format!("http://{}{WORKER_PREFIX}", config.listen),
         });
         sup_config.harness_defaults = Some(quark_harness::defaults::path(&config.home));
+        sup_config.process_only_file = Some(quark_supervisor::process_only::path(&config.home));
         sup_config.consents = Some(quark_harness::consents::path(&config.home));
         sup_config.opencode_db = quark_transcript::opencode::db_from_env();
         let opencode_db = sup_config.opencode_db.clone();

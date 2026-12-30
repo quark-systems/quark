@@ -2101,6 +2101,7 @@ name = "quark-isolation"
 version = "0.5.0-beta.5"
 dependencies = [
  "async-trait",
+ "libc",
  "quark-core",
  "rustix",
  "tempfile",
@@ -2210,6 +2211,7 @@ dependencies = [
  "quark-core",
  "quark-eventlog",
  "quark-harness",
+ "quark-isolation",
  "quark-redact",
  "quark-sessions",
  "quark-settle",

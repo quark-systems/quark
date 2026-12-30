@@ -366,6 +366,7 @@ mod tests {
             effort: None,
             agent_session: None,
             token_hash: None,
+            process_only: None,
             start_id: None,
         };
         NewEvent::typed(
@@ -538,6 +539,7 @@ mod tests {
             effort: None,
             agent_session: None,
             token_hash: None,
+            process_only: None,
             start_id: Some(start_id.clone()),
         };
         let seq = log
@@ -599,6 +601,7 @@ mod tests {
             effort: None,
             agent_session: None,
             token_hash: None,
+            process_only: None,
             start_id: None,
         };
         log.append(
@@ -791,6 +794,7 @@ mod tests {
             effort: None,
             agent_session: None,
             token_hash: None,
+            process_only: None,
             start_id: None,
         };
         log.append(

@@ -13,7 +13,9 @@
 //! Beside those, [`HostIsolation::wrap_process_only`] runs a command in
 //! a bubblewrap process-only wrapper (Linux only): its own PID
 //! namespace and fresh `/proc`, nothing else changed. It is not an
-//! [`IsolationMode`] and no caller uses it yet; see
+//! [`IsolationMode`]; the supervisor calls it when the Quark-wide
+//! `process-only` setting is on (see
+//! `docs/engine/process-only-isolation.md`); see
 //! [`bwrap::process_only_argv`] and [`check_process_only`].
 //!
 //! Both sandboxes enforce the same [`Policy`] ([`policy`] has the rules):
@@ -113,6 +115,59 @@ impl std::error::Error for ProcessOnlyCheck {}
 /// The caller decides what a failure means; this only reports it.
 pub async fn check_process_only(exe: &Path) -> Result<(), ProcessOnlyCheck> {
     check_process_only_for(exe).await
+}
+
+/// Whether the process-only wrapper can be used here, detecting
+/// `bwrap` afresh on every call: a `bwrap` installed (or a
+/// namespace policy relaxed) after this process started is found
+/// without a restart. The supervisor and the API both go through
+/// this, so they cannot disagree about availability. A missing
+/// `bwrap` and a `bwrap` that cannot make a namespace are
+/// different reasons, with bwrap's own error text kept for the
+/// second.
+pub async fn check_process_only_fresh() -> Result<PathBuf, ProcessOnlyCheck> {
+    check_process_only_fresh_on(std::env::var_os("PATH").as_deref(), Duration::from_secs(10)).await
+}
+
+async fn check_process_only_fresh_on(
+    path_var: Option<&std::ffi::OsStr>,
+    limit: Duration,
+) -> Result<PathBuf, ProcessOnlyCheck> {
+    if !cfg!(target_os = "linux") {
+        return Err(ProcessOnlyCheck::NotLinux);
+    }
+    let Some(exe) = find_on_path_in("bwrap", path_var) else {
+        return Err(ProcessOnlyCheck::NoBubblewrap);
+    };
+    probe_error(&exe, limit).await?;
+    check_process_only(&exe).await?;
+    Ok(exe)
+}
+
+/// Run `bwrap`'s probe (a new namespace running `true`) with the
+/// same time limit as the other check steps; an error keeps
+/// bwrap's own first stderr line, which usually names what
+/// forbids the namespace (AppArmor, a kernel setting).
+#[cfg(target_os = "linux")]
+async fn probe_error(exe: &Path, limit: Duration) -> Result<(), ProcessOnlyCheck> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(bwrap::probe_args());
+    let out = run_step("bwrap probe", cmd, limit).await?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let first_owned = String::from_utf8_lossy(&out.stderr).into_owned();
+    let first = first_owned.lines().next().unwrap_or("").trim();
+    Err(ProcessOnlyCheck::BwrapFailed(if first.is_empty() {
+        "bwrap is there but could not make a namespace (usually AppArmor or a kernel setting forbids user namespaces)".to_string()
+    } else {
+        format!("bwrap is there but could not make a namespace (usually AppArmor or a kernel setting forbids user namespaces): {first}")
+    }))
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn probe_error(_exe: &Path, _limit: Duration) -> Result<(), ProcessOnlyCheck> {
+    Err(ProcessOnlyCheck::NotLinux)
 }
 
 /// One check step, at most `limit`, covering the whole step:
@@ -407,6 +462,22 @@ impl HostIsolation {
         spec: &ProcessSpec,
         opts: ProcessOnlyOptions,
     ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        let Sandbox::Bubblewrap(exe) = &self.sandbox else {
+            return Err(CoreError::Unsupported(
+                "this host has no bubblewrap for process-only isolation".into(),
+            ));
+        };
+        self.wrap_process_only_at(spec, exe, opts)
+    }
+
+    /// Wrap `spec` with the `bwrap` at `exe` (proved usable by a
+    /// fresh check), regardless of the sandbox found at start-up.
+    pub fn wrap_process_only_at(
+        &self,
+        spec: &ProcessSpec,
+        exe: &Path,
+        opts: ProcessOnlyOptions,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
         if spec.argv.is_empty() {
             return Err(CoreError::Invalid("empty argv".into()));
         }
@@ -415,11 +486,6 @@ impl HostIsolation {
                 "process-only isolation is Linux only".into(),
             ));
         }
-        let Sandbox::Bubblewrap(exe) = &self.sandbox else {
-            return Err(CoreError::Unsupported(
-                "this host has no bubblewrap for process-only isolation".into(),
-            ));
-        };
         // The command line is complete in itself: the outer `sh`
         // opens the ssh files and adds the bwrap arguments, because
         // workers start through tmux or quark-ptyd, which take a
@@ -456,6 +522,35 @@ impl HostIsolation {
 
 #[async_trait]
 impl Isolation for HostIsolation {
+    async fn wrap_process_only(
+        &self,
+        spec: &ProcessSpec,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        self.wrap_process_only(spec, ProcessOnlyOptions::default())
+    }
+
+    async fn check_process_only(&self) -> Result<(), String> {
+        // Detect afresh on every launch, not from the sandbox found
+        // once at start-up: a bwrap installed later must work
+        // without a restart. Same shared check as the API's read.
+        check_process_only_fresh()
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    async fn process_only_exe(&self) -> Result<PathBuf, String> {
+        check_process_only_fresh().await.map_err(|e| e.to_string())
+    }
+
+    async fn wrap_process_only_at(
+        &self,
+        spec: &ProcessSpec,
+        exe: &Path,
+    ) -> Result<(Vec<String>, BTreeMap<String, String>)> {
+        self.wrap_process_only_at(spec, exe, ProcessOnlyOptions::default())
+    }
+
     fn modes(&self) -> Vec<IsolationMode> {
         match self.sandbox {
             Sandbox::None => vec![IsolationMode::Native],
@@ -505,7 +600,11 @@ async fn probe_ok(exe: &Path, args: &[String]) -> bool {
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
+    find_on_path_in(name, std::env::var_os("PATH").as_deref())
+}
+
+fn find_on_path_in(name: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let path = path_var?;
     std::env::split_paths(&path)
         .map(|dir| dir.join(name))
         .find(|p| p.is_file())
@@ -514,6 +613,147 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn fresh_check_without_bwrap_on_path_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            check_process_only_fresh_on(Some(dir.path().as_os_str()), Duration::from_secs(10))
+                .await,
+            Err(ProcessOnlyCheck::NoBubblewrap)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn fresh_check_with_a_bwrap_that_cannot_make_a_namespace_names_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("bwrap");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho 'fake: operation not permitted' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            check_process_only_fresh_on(Some(dir.path().as_os_str()), Duration::from_secs(10)).await,
+            Err(ProcessOnlyCheck::BwrapFailed(
+                "bwrap is there but could not make a namespace (usually AppArmor or a kernel setting forbids user namespaces): fake: operation not permitted".into()
+            ))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_host_built_without_bwrap_wraps_with_one_that_appears_later() {
+        // A usable `bwrap` that makes a real PID namespace with a
+        // fresh /proc via unshare, as in
+        // `check_passes_with_a_real_new_namespace`.
+        let Some(unshare) = find_on_path("unshare") else {
+            eprintln!("SKIPPED fresh wrap: no unshare on PATH");
+            return;
+        };
+        if !std::process::Command::new(&unshare)
+            .args([
+                "--user",
+                "--map-root-user",
+                "--pid",
+                "--fork",
+                "--mount-proc",
+                "true",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            eprintln!("SKIPPED fresh wrap: user namespaces refused on this host");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("bwrap");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nwhile [ $# -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec {} --user --map-root-user --pid --fork --mount-proc \"$@\"\n",
+                unshare.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Built as if Quark had started before any usable bwrap.
+        let iso = HostIsolation::new(Sandbox::None);
+        // The namespace probe and PID-namespace check prove this
+        // path; the fake ignores the ssh binds, so the ssh step may
+        // fail for that reason only, as in
+        // `check_passes_with_a_real_new_namespace`.
+        probe_error(&fake, Duration::from_secs(10)).await.unwrap();
+        assert!(matches!(
+            check_process_only(&fake).await,
+            Ok(()) | Err(ProcessOnlyCheck::SshConfig(_))
+        ));
+        // The wrap runs with the proved path, not the start-up one.
+        let spec = ProcessSpec {
+            argv: vec!["true".into()],
+            cwd: dir.path().to_path_buf(),
+            env: std::collections::BTreeMap::new(),
+            mode: IsolationMode::Native,
+            policy: quark_core::isolation::Policy::default(),
+        };
+        let (argv, _) = iso
+            .wrap_process_only_at(&spec, &fake, ProcessOnlyOptions::default())
+            .unwrap();
+        assert!(argv.contains(&fake.display().to_string()), "{argv:?}");
+        assert!(!argv.contains(&"--die-with-parent".to_string()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn fresh_check_ignores_a_bwrap_found_at_startup_when_it_is_gone() {
+        // The reverse: a sandbox from start-up does not make the
+        // fresh check pass when bwrap is no longer on the PATH.
+        let dir = tempfile::tempdir().unwrap();
+        let iso = HostIsolation::new(Sandbox::Bubblewrap(PathBuf::from("/usr/bin/bwrap")));
+        let _ = &iso;
+        assert_eq!(
+            check_process_only_fresh_on(Some(dir.path().as_os_str()), Duration::from_secs(10))
+                .await,
+            Err(ProcessOnlyCheck::NoBubblewrap)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn probe_error_times_out_a_hanging_bwrap() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("bwrap");
+        std::fs::write(&fake, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(
+            probe_error(&fake, Duration::from_millis(200)).await,
+            Err(ProcessOnlyCheck::TimedOut("bwrap probe".into()))
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn fresh_check_passes_with_a_real_bwrap() {
+        if std::env::var_os("PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("bwrap").is_file()))
+        {
+            // May still fail on a host that forbids namespaces;
+            // then it must say so, not report success.
+            assert!(matches!(
+                check_process_only_fresh().await,
+                Ok(_) | Err(ProcessOnlyCheck::BwrapFailed(_))
+            ));
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

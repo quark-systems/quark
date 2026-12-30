@@ -771,3 +771,115 @@ async fn check_reports_missing_and_failing_bwrap() {
         Err(ProcessOnlyCheck::BwrapFailed(_))
     ));
 }
+
+#[tokio::test]
+async fn server_walk_finds_a_child_through_the_wrapper() {
+    let Some(iso) = host().await else { return };
+    let wt = scratch();
+    // A stand-in `opencode serve --stdio`: argv[0] ends in
+    // `opencode`, argv[1] is `serve`, and it stays alive.
+    let fake = wt.path().join("opencode");
+    // A real binary, so its cmdline[0] is the `opencode` path (a
+    // shebang script's cmdline[0] is the interpreter instead).
+    if !Command::new("cc")
+        .args(["-o", &fake.to_string_lossy(), "-x", "c", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok_and(|mut c| {
+            use std::io::Write;
+            let _ = c
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(b"#include <unistd.h>\nint main(void){ sleep(30); return 0; }\n");
+            c.wait().is_ok_and(|s| s.success())
+        })
+    {
+        eprintln!("SKIPPED server_walk: cc missing or failed");
+        return;
+    }
+    let ready = wt.path().join("ready");
+    let script = format!(
+        "{fake} serve --stdio & echo ready > {ready}; wait",
+        fake = fake.display(),
+        ready = ready.display()
+    );
+    let mut child = spawn_wrap(&iso, &spec(wt.path(), &script), true);
+    wait_for(&ready, "ready");
+    // Walk the host /proc from the outer pid, as the OpenCode
+    // server check does from the session's pid: the child inside
+    // the namespace must be reachable by ppid through bwrap.
+    // The host pid of the server child, when one is found.
+    let server_pid = |root: u32| -> Option<u32> {
+        let mut by_pid = std::collections::HashMap::new();
+        for e in std::fs::read_dir("/proc").unwrap() {
+            let Ok(e) = e else { continue };
+            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+                continue;
+            };
+            let Some(rest) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let Some(ppid) = rest
+                .1
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let argv = std::fs::read(e.path().join("cmdline"))
+                .map(|b| {
+                    b.split(|x| *x == 0)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| String::from_utf8_lossy(s).into_owned())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            by_pid.insert(pid, (ppid, argv));
+        }
+        let mut stack = vec![root];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(pid) = stack.pop() {
+            if !seen.insert(pid) {
+                continue;
+            }
+            for (child_pid, (ppid, argv)) in &by_pid {
+                if *ppid == pid {
+                    if argv.first().is_some_and(|a| a.ends_with("opencode"))
+                        && argv.get(1).is_some_and(|a| a == "serve")
+                        && argv.iter().any(|a| a == "--stdio")
+                    {
+                        return Some(*child_pid);
+                    }
+                    stack.push(*child_pid);
+                }
+            }
+        }
+        None
+    };
+    let Some(server) = server_pid(child.id()) else {
+        panic!("server child not found through the wrapper");
+    };
+    assert!(alive(server), "server child {server} not running");
+    child.signal_group(9);
+    assert_eq!(child.wait().unwrap().signal(), Some(9));
+    // The remembered host pid itself must be gone (a zombie counts
+    // as gone: a PID 1 that does not reap orphans leaves the entry).
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        let gone = std::fs::read_to_string(format!("/proc/{server}/status"))
+            .map(|s| s.lines().any(|l| l.starts_with("State:\tZ")))
+            .unwrap_or(true);
+        if gone {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("server child {server} survived the group kill");
+}

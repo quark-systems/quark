@@ -32,5 +32,6 @@ axum.workspace = true
 rusqlite.workspace = true
 quark-harness = { workspace = true, features = ["allow-question-test"] }
 quark-sessions.workspace = true
+quark-isolation.workspace = true
 quark-worktree.workspace = true
 tempfile = "3"

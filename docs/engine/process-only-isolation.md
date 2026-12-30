@@ -3,19 +3,43 @@
 A worker may run in a bubblewrap wrapper that gives it its own
 process list and nothing else. It is built in `crates/quark-isolation`
 (`HostIsolation::wrap_process_only`, checked by
-`check_process_only`) and is not used by any caller yet: no setting
-turns it on, and no worker starts this way until a caller decides to
-ask for it. The default, and `Sandbox`, are unchanged.
+`check_process_only`) and is turned on by a Quark-wide setting
+(`GET`/`PUT /v1/process-only`, kept in `process-only.json` under
+Quark's home), Linux only and off by default. The supervisor reads
+the setting at each launch, so a change takes effect with the next
+generation and a running worker is never affected. Workers on
+worker hosts and the coordinator are not wrapped, and a `Sandbox`
+assignment keeps its own wrapper. The launch records whether the
+generation was wrapped in the `supervisor.launched` event's
+optional `process_only` field, so one can see how a running worker
+was started. When the setting is on but `check_process_only` says
+the mode cannot be used here, the worker starts without the wrapper,
+exactly as today, and the reason is recorded as a launch warning —
+never silently. The same goes for a setting file that cannot be read
+or parsed: it counts as off, and the launch warning names the file,
+so a person who switched the mode on is not left with unwrapped
+workers and no sign why. The default, and `Sandbox`, are unchanged.
 
 It **stops accidents, not a worker that means harm**. A worker inside
 it can still reach the Docker socket, servers on loopback and the
 shared filesystem, and can write anywhere it could write before.
-What it cannot do is see, signal or read the environment of another
-worker's processes: they are in a different PID namespace, and
-`/proc` inside is fresh for that namespace. `sudo` and other setuid
+Directly, by process id or through `/proc`, it cannot see, signal or
+read the environment of another worker's processes: they are in a
+different PID namespace, and `/proc` inside is fresh for that
+namespace. That is the whole of the separation: a worker that means
+harm can still reach another worker through a shared socket or
+server — the Docker socket, tmux's socket, Quark's own local API —
+or through the shared filesystem. `sudo` and other setuid
 programs do not gain rights inside (bubblewrap sets
 `no_new_privs`). It is not available on macOS, which has no PID
 namespace equivalent.
+
+Who can change the setting: anyone who can run a process on this
+machine, workers included, through the API or by writing
+`process-only.json`. On a remote core that is an administrator; on
+a self-hosted listener, any signed-in device. No more than that:
+the setting is a convenience against accidents, not a control
+against a worker that means harm.
 
 ## What the wrapper does
 
@@ -110,6 +134,28 @@ works inside; `sudo` fails inside for the separate reason above
 check file owners. ssh's client configuration was the only one
 found. For the trial: every program that expects root as the owner
 of a file sees `nobody` instead.
+
+## What does not work inside
+
+- `sudo` and other setuid programs do not gain rights
+  (`no_new_privs`); a worker that needs them must run unwrapped.
+- Programs that read a process id from a file and expect it to
+  name a host process (a pid file, a lock file holding a pid) see
+  ids from the wrapper's own namespace, so the id names nothing
+  outside it.
+- Background commands that leave the agent's process group (for
+  example with `setsid` or a daemon) now end with the worker: a
+  stop signals the whole group, and the `SIGKILL` after the grace
+  time reaches them through the wrapper as well. A background
+  command meant to outlive the worker does not.
+- A signal sent only to the wrapper's pid does not reach the
+  agent; stops always go to the whole process group (see
+  [Signals](#signals)).
+
+`git push` over ssh works inside: the ssh client configuration
+included files are re-presented as described above, and the test
+in `crates/quark-isolation/tests/ssh_push.rs` pushes to a bare
+repository over an sshd the test starts itself.
 
 ## The check
 
