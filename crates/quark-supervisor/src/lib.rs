@@ -56,7 +56,7 @@ pub use secrets::{Lookup, Secrets};
 pub use stall::WAKE_GAP;
 pub use supervisor::{
     assert_isolated, BackgroundState, BeforeDeliveredHook, Config, Conversations, DummyRestore,
-    HostOpencodeSettle, HostWorktree, Launched, Nudge, OpencodeSettle, ProductionSettle, Quiet,
-    Relaunch, SpawnRequest, Supervisor, Tick, WorkerLimit, BACKGROUND_LIMIT, PARK_AFTER,
-    RESUME_RETRY_BASE_MS,
+    FleetWakeRecord, HostOpencodeSettle, HostWorktree, LastSignal, Launched, Nudge, OpencodeSettle,
+    ProductionSettle, Quiet, Relaunch, SpawnRequest, Supervisor, Tick, UnansweredMsg, WorkerLimit,
+    BACKGROUND_LIMIT, PARK_AFTER, RESUME_RETRY_BASE_MS,
 };

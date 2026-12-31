@@ -8,6 +8,10 @@ page lists every merged pull request.
 
 ## Unreleased
 
+### Added
+
+- A worker that stops answering is now told about once per standstill, whatever its state: the coordinator is woken with what the worker last reported and signalled, what it has not answered, and whether a command is provably running, and a long command no longer wakes it before two hours. Tasks say since when a worker shows no sign of life, while the fleet check is on.
+
 ### Fixed
 
 - A worker's header keeps room for its title and no longer draws the pull request link over the agent's name, in a narrow panel and in an expanded worker in a narrow window; there the work pane gives way so that the terminal stays usable.

@@ -1093,6 +1093,7 @@ impl Store {
                     .map(|p| p.to_string_lossy().into_owned());
                 let worktree_at = et.worktree.as_ref().and(et.worktree_at).map(epoch_ms);
                 let parked_at = et.parked_at.map(rfc3339_at);
+                let no_sign_of_life_since = et.no_sign_of_life_since.map(rfc3339_at);
                 match existing.get(&et.id) {
                     None => {
                         let mut task_pending_device: Option<String> = None;
@@ -1116,6 +1117,7 @@ impl Store {
                             host: None,
                             parked_at,
                             process_only: et.process_only.clone(),
+                            no_sign_of_life_since,
                             // A finished task has no worker to warn about.
                             warnings: if et.state.is_finished() {
                                 Vec::new()
@@ -1147,10 +1149,11 @@ impl Store {
                                  started_by_subject, started_by_name, started_by_proof,
                                  accountable_source, accountable_issuer, accountable_subject,
                                  accountable_name, accountable_proof, provenance_device_id,
-                                 started_by_id, accountable_id, process_only)
+                                 started_by_id, accountable_id, process_only,
+                                 no_sign_of_life_since)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
                                  ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26,
-                                 ?27, ?28, ?29, ?30, ?31)",
+                                 ?27, ?28, ?29, ?30, ?31, ?32)",
                             params![
                                 task.id,
                                 task.project_id,
@@ -1183,6 +1186,7 @@ impl Store {
                                 pending_started_by_columns.4.as_deref(),
                                 pending_accountable_columns.4.as_deref(),
                                 serde_json::to_string(&task.process_only).unwrap_or_default(),
+                                task.no_sign_of_life_since,
                             ],
                         )?;
                         record_task_pull_requests(tx, &task.id, et)?;
@@ -1224,7 +1228,8 @@ impl Store {
                         } else {
                             et.warnings.clone()
                         };
-                        let changed = old.title != et.title
+                        let nsol_changed = old.no_sign_of_life_since != no_sign_of_life_since;
+                        let other_changed = old.title != et.title
                             || old.kind != et.kind
                             || old.state != state
                             || old.state_note != state_note
@@ -1234,6 +1239,11 @@ impl Store {
                             || old.parked_at != parked_at
                             || old.warnings != warnings
                             || old.process_only != et.process_only;
+                        // A no-sign-of-life change alone still emits
+                        // the ordinary task event, so the app learns
+                        // the field appeared or went; only
+                        // `updated_at` stays put.
+                        let changed = other_changed || nsol_changed;
                         // The worktree is not part of the API's task, so a
                         // move alone updates the row without an event.
                         tx.execute(
@@ -1266,14 +1276,21 @@ impl Store {
                             parked_at,
                             warnings,
                             process_only: et.process_only.clone(),
-                            updated_at: now,
+                            no_sign_of_life_since,
+                            // A no-sign-of-life change alone is not
+                            // an update of the task itself.
+                            updated_at: if nsol_changed && !other_changed {
+                                old.updated_at.clone()
+                            } else {
+                                now
+                            },
                             ..old.clone()
                         };
                         tx.execute(
                             "UPDATE tasks SET title = ?2, kind = ?3, state = ?4, state_note = ?5,
                                  harness = ?6, pull_request_url = ?7, updated_at = ?8,
                                  cleared_at = ?9, parked_at = ?10, warnings = ?11,
-                                 process_only = ?12
+                                 process_only = ?12, no_sign_of_life_since = ?13
                              WHERE id = ?1",
                             params![
                                 task.id,
@@ -1288,6 +1305,7 @@ impl Store {
                                 task.parked_at,
                                 serde_json::to_string(&task.warnings).unwrap_or_default(),
                                 serde_json::to_string(&task.process_only).unwrap_or_default(),
+                                task.no_sign_of_life_since,
                             ],
                         )?;
                         append_event(
@@ -2901,7 +2919,7 @@ const TASK_COLUMNS: &str = "id, project_id, title, kind, state, state_note, harn
                             started_by_name, started_by_proof, accountable_source, \
                             accountable_issuer, accountable_subject, accountable_name, \
                             accountable_proof, provenance_device_id, started_by_id, accountable_id, \
-                            process_only";
+                            process_only, no_sign_of_life_since";
 const TASK_SELECT: &str = "SELECT id, project_id, title, kind, state, state_note, harness, \
                            pull_request_url, created_at, updated_at, account_id, failovers, \
                            COALESCE(model_seen, model), branch, cleared_at, host, parked_at, warnings, \
@@ -2909,7 +2927,7 @@ const TASK_SELECT: &str = "SELECT id, project_id, title, kind, state, state_note
                            started_by_name, started_by_proof, accountable_source, \
                            accountable_issuer, accountable_subject, accountable_name, \
                            accountable_proof, provenance_device_id, started_by_id, accountable_id, \
-                           process_only \
+                           process_only, no_sign_of_life_since \
                            FROM tasks";
 
 fn task_from_row(r: &Row) -> rusqlite::Result<Task> {
@@ -2949,6 +2967,7 @@ fn task_from_row_at(r: &Row, i: usize) -> rusqlite::Result<Task> {
             &r.get::<_, Option<String>>(i + 32)?.unwrap_or_default(),
         )
         .unwrap_or_default(),
+        no_sign_of_life_since: r.get(i + 33)?,
     })
 }
 
@@ -3273,6 +3292,7 @@ mod tests {
             parked_at: None,
             process_only: quark_systems::ProcessOnly::unknown(),
             started_at: None,
+            no_sign_of_life_since: None,
             warnings: Vec::new(),
             session_ended: false,
             terminal: None,
@@ -3353,6 +3373,52 @@ mod tests {
         assert_eq!(
             store.list_tasks(&p.id).unwrap()[0].process_only.state,
             quark_systems::ProcessOnlyState::Off
+        );
+    }
+
+    #[test]
+    fn a_snapshot_carries_no_sign_of_life_since_and_drops_it() {
+        let store = Store::open_in_memory().unwrap();
+        let p = project(&store);
+        let mut et = engine_task("a", TaskState::Running);
+        et.no_sign_of_life_since =
+            Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_768_800_000));
+        store
+            .apply_snapshot(&p.id, &FleetSnapshot { tasks: vec![et] })
+            .unwrap();
+        assert_eq!(
+            store.list_tasks(&p.id).unwrap()[0]
+                .no_sign_of_life_since
+                .as_deref(),
+            Some("2026-01-19T05:20:00Z")
+        );
+        let updated_before = store.list_tasks(&p.id).unwrap()[0].updated_at.clone();
+        let events_before = store.events_after(0, 100).unwrap().len();
+        // Absent from the next snapshot: the field goes away, with
+        // the ordinary task event carrying the new task, and
+        // `updated_at` unmoved.
+        store
+            .apply_snapshot(
+                &p.id,
+                &FleetSnapshot {
+                    tasks: vec![engine_task("a", TaskState::Running)],
+                },
+            )
+            .unwrap();
+        let after = store.list_tasks(&p.id).unwrap()[0].clone();
+        assert_eq!(after.no_sign_of_life_since, None);
+        assert_eq!(after.updated_at, updated_before);
+        let events = store.events_after(0, 100).unwrap();
+        assert_eq!(events.len(), events_before + 1);
+        let last = &events[events.len() - 1];
+        assert_eq!(last.event_type, EventType::TaskStateChanged);
+        assert_eq!(
+            last.payload["task"]["no_sign_of_life_since"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            last.payload["task"]["updated_at"].as_str(),
+            Some(updated_before.as_str())
         );
     }
 

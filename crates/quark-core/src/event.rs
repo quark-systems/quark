@@ -165,6 +165,30 @@ pub trait EventLog: Send + Sync {
     /// Up to `limit` events with `seq > after`, in order.
     async fn read(&self, after: Seq, limit: usize) -> Result<Vec<Event>>;
 
+    /// Up to `limit` events of one `kind` with `seq > after`, in
+    /// order. The default scans [`Self::read`]; stores with a kind
+    /// index override this to use it.
+    async fn read_kind(&self, kind: &str, after: Seq, limit: usize) -> Result<Vec<Event>> {
+        let mut out = Vec::new();
+        let mut after = after;
+        while out.len() < limit {
+            let batch = self.read(after, 512).await?;
+            if batch.is_empty() {
+                break;
+            }
+            for e in batch {
+                after = e.seq;
+                if e.kind.as_str() == kind {
+                    out.push(e);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The last assigned sequence number, `Seq::ZERO` when empty.
     async fn head(&self) -> Result<Seq>;
 

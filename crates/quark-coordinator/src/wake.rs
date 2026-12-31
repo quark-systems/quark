@@ -413,7 +413,7 @@ pub fn judgment(e: &Event, away: &AwayState) -> Option<WakeItem> {
     }
     if e.kind.prefix() == PREFIX {
         return match e.decode::<CoordinatorEvent>() {
-            Ok(CoordinatorEvent::Requested { note, by }) => Some(item(
+            Ok(CoordinatorEvent::Requested { note, by, .. }) => Some(item(
                 Need::Requested,
                 format!("{task_prefix}{by} asks: {note}"),
                 by_event(),
@@ -689,6 +689,8 @@ mod tests {
         let req = CoordinatorEvent::Requested {
             note: "check nightly".into(),
             by: "rule nightly".into(),
+            generation: None,
+            screen: None,
         };
         let r = judgment(
             &ev(

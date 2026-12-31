@@ -496,6 +496,18 @@ impl EventLog for SqliteEventLog {
             .await
     }
 
+    async fn read_kind(&self, kind: &str, after: Seq, limit: usize) -> Result<Vec<Event>> {
+        let kind = kind.to_string();
+        self.with_conn(move |conn| {
+            Self::select_blocking(
+                conn,
+                "kind = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+                params![kind, after.0 as i64, limit.min(i64::MAX as usize) as i64],
+            )
+        })
+        .await
+    }
+
     async fn head(&self) -> Result<Seq> {
         self.with_conn(|conn| {
             conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| {

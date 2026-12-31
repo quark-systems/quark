@@ -114,6 +114,7 @@ async fn harness() -> Harness {
                     parked_at: None,
                     process_only: quark_systems::ProcessOnly::unknown(),
                     started_at: None,
+                    no_sign_of_life_since: None,
                     warnings: Vec::new(),
                     session_ended: false,
                 }],
@@ -1595,6 +1596,7 @@ async fn host_unasked_leftovers_are_not_said_while_another_pull_request_is_open(
                     parked_at: None,
                     process_only: quark_systems::ProcessOnly::unknown(),
                     started_at: None,
+                    no_sign_of_life_since: None,
                     warnings: Vec::new(),
                     session_ended: false,
                 }],
@@ -1684,6 +1686,7 @@ async fn a_pre_feature_merge_with_leftovers_clears_without_a_report() {
                         parked_at: None,
                         process_only: quark_systems::ProcessOnly::unknown(),
                         started_at: None,
+                        no_sign_of_life_since: None,
                         warnings: Vec::new(),
                         session_ended: false,
                     }],
@@ -1842,6 +1845,7 @@ async fn a_cancelled_task_on_a_host_that_never_answers_is_told_once() {
                     parked_at: None,
                     process_only: quark_systems::ProcessOnly::unknown(),
                     started_at: None,
+                    no_sign_of_life_since: None,
                     warnings: Vec::new(),
                     session_ended: false,
                 }],
@@ -2132,6 +2136,7 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
                         parked_at: None,
                         process_only: quark_systems::ProcessOnly::unknown(),
                         started_at: None,
+                        no_sign_of_life_since: None,
                         warnings: Vec::new(),
                         session_ended: false,
                     }],
@@ -2187,6 +2192,8 @@ async fn an_upgrade_tells_a_running_task_once_it_lands_with_no_leftovers() {
         }
         // 0100 adds a column to tasks: drop it so the upgrade runs again too.
         drop_cols.push_str("ALTER TABLE tasks DROP COLUMN process_only;\n");
+        // 0101 adds another column to tasks: drop it too.
+        drop_cols.push_str("ALTER TABLE tasks DROP COLUMN no_sign_of_life_since;\n");
         drop_cols.push_str(
             "DROP TABLE IF EXISTS pending_task_attribution;\nDROP TABLE IF EXISTS declared_person;
 DROP TABLE IF EXISTS attribution_key;",
@@ -2291,6 +2298,7 @@ DROP TABLE IF EXISTS attribution_key;",
                     parked_at: None,
                     process_only: quark_systems::ProcessOnly::unknown(),
                     started_at: None,
+                    no_sign_of_life_since: None,
                     warnings: Vec::new(),
                     session_ended: false,
                 }],
@@ -2348,6 +2356,7 @@ async fn a_merged_pull_request_leaves_a_task_with_another_open_pull_request_alon
                     parked_at: None,
                     process_only: quark_systems::ProcessOnly::unknown(),
                     started_at: None,
+                    no_sign_of_life_since: None,
                     warnings: Vec::new(),
                     session_ended: false,
                 }],
@@ -2438,6 +2447,7 @@ async fn leftovers_clear_when_commits_land_through_a_follow_up_pull_request() {
                     parked_at: None,
                     process_only: quark_systems::ProcessOnly::unknown(),
                     started_at: None,
+                    no_sign_of_life_since: None,
                     session_ended: false,
                 }],
             },
@@ -3019,6 +3029,7 @@ async fn unknown_leftovers_are_still_looked_at_when_a_sibling_lands() {
                     parked_at: None,
                     process_only: quark_systems::ProcessOnly::unknown(),
                     started_at: None,
+                    no_sign_of_life_since: None,
                     warnings: Vec::new(),
                     session_ended: false,
                 }],
@@ -3441,6 +3452,7 @@ async fn a_merge_is_handed_to_every_task_that_reported_the_pull_request() {
         parked_at: None,
         process_only: quark_systems::ProcessOnly::unknown(),
         started_at: None,
+        no_sign_of_life_since: None,
         warnings: Vec::new(),
         session_ended: false,
     };
@@ -3686,6 +3698,7 @@ async fn stacked() -> Harness {
         parked_at: None,
         process_only: quark_systems::ProcessOnly::unknown(),
         started_at: None,
+        no_sign_of_life_since: None,
         warnings: Vec::new(),
         session_ended: false,
     };
@@ -4041,6 +4054,7 @@ async fn with_stray() -> (Harness, FleetSnapshot) {
             parked_at: None,
             process_only: quark_systems::ProcessOnly::unknown(),
             started_at: None,
+            no_sign_of_life_since: None,
             warnings: Vec::new(),
             session_ended: false,
         }],
@@ -4668,6 +4682,7 @@ async fn two_pull_requests_waiting_on_a_failing_base_merge_one_after_another() {
         parked_at: None,
         process_only: quark_systems::ProcessOnly::unknown(),
         started_at: None,
+        no_sign_of_life_since: None,
         warnings: Vec::new(),
         session_ended: false,
     };
@@ -5358,6 +5373,7 @@ async fn sync_picks_up_a_resolved_thread_without_updated_at_moving() {
                     parked_at: None,
                     process_only: quark_systems::ProcessOnly::unknown(),
                     started_at: None,
+                    no_sign_of_life_since: None,
                     warnings: Vec::new(),
                     session_ended: false,
                 }],
@@ -5949,6 +5965,7 @@ async fn a_store_error_holding_the_approved_head_holds_the_merge() {
                     parked_at: None,
                     process_only: quark_systems::ProcessOnly::unknown(),
                     started_at: None,
+                    no_sign_of_life_since: None,
                     warnings: Vec::new(),
                     session_ended: false,
                 }],

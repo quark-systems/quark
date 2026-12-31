@@ -133,6 +133,12 @@ pub struct EngineTask {
     /// When the current worker was started, when the engine says.
     #[serde(skip)]
     pub started_at: Option<std::time::SystemTime>,
+    /// When the worker last showed a sign of life, while it is
+    /// quiet past the fleet check's limit (decided by the fleet
+    /// check; absent otherwise, and for a parked, ended or
+    /// finished worker).
+    #[serde(skip)]
+    pub no_sign_of_life_since: Option<std::time::SystemTime>,
 }
 
 /// Which agent a task's current worker was started with.

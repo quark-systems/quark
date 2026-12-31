@@ -698,6 +698,34 @@ impl Worker {
         })
     }
 
+    /// The one condition for a waiting worker (in review or on a
+    /// decision) to count as quiet: it has a round open in the
+    /// senses `quiet_workers` lists — stopped in the middle of a
+    /// new round, stopped on a read message, in a turn with
+    /// `working` after a `done`, a delivered message never
+    /// reacted to, working on a steer, or any other open round.
+    /// The pass refreshes the watch's screen activity for exactly
+    /// these workers, so the two lists cannot drift apart. A
+    /// parked worker never reaches it (the pass takes the parked
+    /// branch first), and a waiting worker with nothing to do is
+    /// not quiet.
+    pub fn review_quiet(&self, state: quark_systems::TaskState) -> bool {
+        use quark_systems::TaskState::*;
+        match state {
+            InReview | NeedsDecision => {
+                self.stopped_mid()
+                    || self.stopped_read()
+                    || (state == InReview
+                        && self.current.as_ref().is_some_and(|g| g.in_turn)
+                        && self.working_after_done())
+                    || (state == InReview && self.unanswered_unread().is_some())
+                    || (state == InReview && self.working_steer().is_some())
+                    || (state == InReview && self.round_open())
+            }
+            _ => false,
+        }
+    }
+
     /// Whether the worker stopped in the middle of a new round: its
     /// turn has ended, its newest report is `working`, and a `done`
     /// came before that report. The round belongs to the task, so
@@ -1155,6 +1183,35 @@ impl Fleet {
             .workers
             .get(&(project.clone(), task.clone()))
             .cloned()
+    }
+
+    /// Test hook: shift a worker's turn signal and steer read
+    /// times back by `ago`, so a quiet worker's idle is not
+    /// capped at a just-now read (see
+    /// `Supervisor::backdate_watch_activity`).
+    #[doc(hidden)]
+    pub fn backdate_read_times(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        ago: std::time::Duration,
+    ) {
+        let mut inner = self.lock();
+        if let Some(w) = inner.workers.get_mut(&(project.clone(), task.clone())) {
+            if let Some(g) = &mut w.current {
+                if let Some(t) = g.last_turn_at {
+                    g.last_turn_at = t.checked_sub(ago);
+                }
+            }
+            for steer in &mut w.steers {
+                if let Some(t) = steer.read_at {
+                    steer.read_at = t.checked_sub(ago);
+                }
+                if let Some(t) = steer.delivered_at {
+                    steer.delivered_at = t.checked_sub(ago);
+                }
+            }
+        }
     }
 
     /// Every task, ordered by project then task.
@@ -3586,6 +3643,86 @@ mod tests {
             .get(&ProjectId::from("p"), &TaskId::from("t1"))
             .unwrap()
             .stopped_mid());
+    }
+
+    #[tokio::test]
+    async fn review_quiet_names_only_workers_with_an_open_round() {
+        use quark_systems::TaskState;
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let w = |fleet: &Fleet| {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+                .clone()
+        };
+        // Waiting after done, nothing to do: not quiet.
+        fleet
+            .apply(&worker_event(
+                3,
+                "t1",
+                "g1",
+                sys_ts(110),
+                WorkerMessage::Done {
+                    summary: "done".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!w(&fleet).review_quiet(TaskState::InReview));
+        assert!(!w(&fleet).review_quiet(TaskState::NeedsDecision));
+        // A working report after the done, then the turn ends:
+        // stopped in the middle of a new round, quiet in both.
+        fleet
+            .apply(&worker_event(
+                4,
+                "t1",
+                "g1",
+                sys_ts(120),
+                WorkerMessage::Report {
+                    pull_requests: Vec::new(),
+                    state: "working".into(),
+                    note: "fixing".into(),
+                    key: None,
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                5,
+                "t1",
+                "g1",
+                sys_ts(130),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(w(&fleet).review_quiet(TaskState::InReview));
+        assert!(w(&fleet).review_quiet(TaskState::NeedsDecision));
+        assert!(!w(&fleet).review_quiet(TaskState::Running));
+        // A closing done ends the round again.
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g1",
+                sys_ts(140),
+                WorkerMessage::Done {
+                    summary: "done again".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!w(&fleet).review_quiet(TaskState::InReview));
     }
 
     #[tokio::test]
