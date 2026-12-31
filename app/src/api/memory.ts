@@ -73,6 +73,12 @@ export type CurationAction = "supersede" | "merge" | "expire" | "verify" | "grad
 export interface CurationItem {
   id: string; action: CurationAction; keys: string[]; keep: string | null; text: string | null; why: string;
   state: "proposed" | "accepted" | "declined" | "lapsed"; created_at: string; decided_at: string | null; decided_by: string | null;
+  /** Who last changed the proposed text, or asked an agent to. */
+  edited_by?: string | null;
+  /** Whether an agent is revising the text now; absent from a quarkd that cannot change a proposal. */
+  revising?: boolean;
+  /** Why the last revision by an agent changed nothing. */
+  revise_error?: string | null;
 }
 export interface MemoryCurator {
   enabled: boolean; auto_archive: boolean; running: boolean; last_run: string | null; last_note: string | null;
@@ -107,6 +113,12 @@ export const memoryApi = {
   runMemoryCurator: (pid: string) => req<MemoryCurator>("POST", `/v1/projects/${enc(pid)}/memory/curator/run`),
   decideCuration: (pid: string, body: { accept?: string[]; decline?: string[] }) =>
     req<MemoryCurator>("POST", `/v1/projects/${enc(pid)}/memory/curator/decide`, body),
+  /** Changes a proposed charter's text. */
+  editCuration: (pid: string, id: string, text: string) =>
+    req<MemoryCurator>("PATCH", `/v1/projects/${enc(pid)}/memory/curator/proposals/${enc(id)}`, { text }),
+  /** Has an agent revise a proposed charter in the background; `beads.changed` follows when it is done. */
+  reviseCuration: (pid: string, id: string, note: string) =>
+    req<MemoryCurator>("POST", `/v1/projects/${enc(pid)}/memory/curator/proposals/${enc(id)}/revise`, { note }),
   /** At most 8 KB; empty removes it. */
   writeMemoryCharter: (pid: string, text: string) => req<MemoryCurator>("PUT", `/v1/projects/${enc(pid)}/memory/charter`, { text }),
   userMemory: () => req<UserMemoryEntry[]>("GET", "/v1/memory"),

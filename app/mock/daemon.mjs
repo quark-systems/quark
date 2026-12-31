@@ -3064,7 +3064,7 @@ const server = http.createServer(async (req, res) => {
     if (!projects.has(pid)) return notFound(res);
     return send(res, 200, memoryEntries.get(pid) ?? []);
   }
-  if ((r = m(/^\/v1\/projects\/([^/]+)\/memory\/(archive|map|curator|charter|curator\/run|curator\/decide|archive\/[^/]+\/restore)$/))) {
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/memory\/(archive|map|curator|charter|curator\/run|curator\/decide|curator\/proposals\/[^/]+(?:\/revise)?|archive\/[^/]+\/restore)$/))) {
     const pid = decodeURIComponent(r[1]), what = r[2], list = beadsMemories.get(pid) ?? [], c = curatorOf(pid);
     if (what === "archive") return send(res, 200, memoryArchive.get(pid) ?? []);
     if (what.startsWith("archive/")) {
@@ -3090,6 +3090,22 @@ const server = http.createServer(async (req, res) => {
     if (what === "curator" && req.method === "PATCH") Object.assign(c, b);
     if (what === "charter") c.charter = b.text?.trim() ? { text: b.text.trim(), updated_at: now(), updated_by: "matt" } : null;
     if (what === "curator/run") { c.last_run = now(); c.last_note = `I read ${list.length} memories. Nothing new needs you.`; }
+    if (what.startsWith("curator/proposals/")) {
+      const item = c.items.find((i) => i.id === decodeURIComponent(what.split("/")[2]));
+      if (item?.state !== "proposed") return send(res, 409, { error: { code: "conflict", message: "this was already decided" } });
+      if (item.revising) return send(res, 409, { error: { code: "revising", message: "an agent is still revising it" } });
+      Object.assign(item, { edited_by: "matt", revise_error: null });
+      if (what.endsWith("/revise")) {
+        // The mock agent adds the note as a line of its own; asked to "fail", it does.
+        item.revising = true;
+        setTimeout(() => {
+          item.revising = false;
+          if (b.note === "fail") item.revise_error = "The agent changed nothing.";
+          else item.text += `\n\n${b.note}`;
+          beadsChanged(pid, "memory");
+        }, 1200);
+      } else item.text = b.text.trim();
+    }
     if (what === "curator/decide") {
       for (const id of [...(b.accept ?? []), ...(b.decline ?? [])]) {
         const item = c.items.find((i) => i.id === id);
@@ -3112,7 +3128,7 @@ const server = http.createServer(async (req, res) => {
     const pid = decodeURIComponent(r[1]), b = await readJson(req);
     beadsMemories.set(pid, [...(beadsMemories.get(pid) ?? []), ...(b.memories ?? []).map((x) => ({ key: x.key, value: x.value, evidence: null, source: "worker", accepted_at: minutesAgo((x.days ?? 0) * 1440), accepted_by: "matt",
       details: memoryDetails(x.kind ?? "fact", x.topic ?? null, x.days ?? 0, x.reads ?? 0, x.strength ?? 0.6) }))]);
-    curatorOf(pid).items = (b.items ?? []).map((i, n) => ({ id: `cur-${n + 1}`, keys: [], keep: null, text: null, state: "proposed", created_at: now(), decided_at: null, decided_by: null, ...i }));
+    curatorOf(pid).items = (b.items ?? []).map((i, n) => ({ id: `cur-${n + 1}`, keys: [], keep: null, text: null, state: "proposed", created_at: now(), decided_at: null, decided_by: null, edited_by: null, revising: false, revise_error: null, ...i }));
     Object.assign(curatorOf(pid), { last_run: minutesAgo(400), last_note: b.note ?? null });
     beadsChanged(pid, "memory");
     return send(res, 200, curatorOf(pid));

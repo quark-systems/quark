@@ -71,13 +71,16 @@ export function Curator({ pid, curator, memories, onChange }: {
             <div className="mem-change" key={i.id} data-testid="curation-item">
               {i.keys.map((k) => <Said key={k} k={k} text={text.get(k)} gone={g.action === "supersede" || g.action === "merge" || g.action === "expire"} />)}
               {i.keep && <><div className="faint small-text">{g.action === "merge" ? "becomes" : "replaced by"}</div><Said k={i.keep} text={i.text ?? text.get(i.keep)} /></>}
-              {g.action === "charter" && i.text && <BeadMarkdown className="mem-charter" text={i.text} project={pid} />}
-              <div className="mem-change-foot">
-                <span className="small-text violet">{i.why}</span>
-                <span className="spacer" />
-                <Button kind="quiet" disabled={busy} onClick={() => decide(false, [i])}>Decline</Button>
-                <Button disabled={busy} onClick={() => decide(true, [i])}>Accept</Button>
-              </div>
+              {g.action === "charter" ? (
+                <ProposedCharter pid={pid} item={i} busy={busy} act={act} decide={(accept) => decide(accept, [i])} />
+              ) : (
+                <div className="mem-change-foot">
+                  <span className="small-text violet">{i.why}</span>
+                  <span className="spacer" />
+                  <Button kind="quiet" disabled={busy} onClick={() => decide(false, [i])}>Decline</Button>
+                  <Button disabled={busy} onClick={() => decide(true, [i])}>Accept</Button>
+                </div>
+              )}
             </div>
           ))}
         </section>
@@ -110,12 +113,74 @@ function Said({ k, text, gone }: { k: string; text?: string; gone?: boolean }) {
   );
 }
 
+/** A charter the curator proposes: accept it as it is, edit it first, or say what an agent should change. */
+function ProposedCharter({ pid, item, busy, act, decide }: {
+  pid: string; item: CurationItem; busy: boolean;
+  act: (call: () => Promise<MemoryCurator>) => Promise<boolean>; decide: (accept: boolean) => void;
+}) {
+  const [mode, setMode] = useState<"read" | "edit" | "ask">("read");
+  const [text, setText] = useState("");
+  const [note, setNote] = useState("");
+  const was = item.text ?? "", changed = text.trim() !== was;
+  const close = (ok: boolean) => { if (ok) setMode("read"); return ok; };
+  const save = () => changed ? act(() => api.editCuration(pid, item.id, text)) : Promise.resolve(true);
+  const bad = busy || !text.trim() || bytes(text) > MAX_CHARTER;
+  if (mode === "edit") return (
+    <form onSubmit={(e) => { e.preventDefault(); if (!bad) void save().then(close).then((ok) => { if (ok) decide(true); }); }}>
+      <TextArea aria-label="Proposed charter" autoFocus rows={10} value={text} onChange={(e) => setText(e.target.value)} />
+      <div className="mem-change-foot">
+        <CharterSize text={text} />
+        <span className="spacer" />
+        <Button kind="quiet" onClick={() => setMode("read")}>Cancel</Button>
+        <Button disabled={bad} onClick={() => void save().then(close)}>Save</Button>
+        <Button kind="primary" type="submit" disabled={bad}>Save and accept</Button>
+      </div>
+    </form>
+  );
+  return (
+    <>
+      <BeadMarkdown className="mem-charter" text={was} project={pid} />
+      {item.revise_error && !item.revising && <FormError>{item.revise_error}</FormError>}
+      {mode === "ask" && !item.revising ? (
+        <form onSubmit={(e) => {
+          e.preventDefault();
+          if (!busy && note.trim()) void act(() => api.reviseCuration(pid, item.id, note)).then(close);
+        }}>
+          <TextArea aria-label="What to change" autoFocus rows={3} value={note} placeholder="What should the agent change?" onChange={(e) => setNote(e.target.value)} />
+          <div className="mem-change-foot">
+            <span className="small-text faint">It writes a new version for you to decide on.</span>
+            <span className="spacer" />
+            <Button kind="quiet" onClick={() => setMode("read")}>Cancel</Button>
+            <Button kind="primary" type="submit" disabled={busy || !note.trim()}>Ask agent</Button>
+          </div>
+        </form>
+      ) : (
+        <div className="mem-change-foot">
+          <span className="small-text violet">{item.revising ? <><Spinner /> An agent is revising it…</> : <>{item.why}{item.edited_by && !item.revise_error && <span className="faint"> · changed since it was proposed</span>}</>}</span>
+          <span className="spacer" />
+          <Button kind="quiet" disabled={busy} onClick={() => decide(false)}>Decline</Button>
+          {item.revising !== undefined && <>
+            <Button kind="quiet" disabled={busy || item.revising} onClick={() => { if (!item.revise_error) setNote(""); setMode("ask"); }}>Ask for changes</Button>
+            <Button kind="quiet" disabled={busy || item.revising} onClick={() => { setText(was); setMode("edit"); }}>Edit</Button>
+          </>}
+          <Button disabled={busy || item.revising} onClick={() => decide(true)}>Accept</Button>
+        </div>
+      )}
+    </>
+  );
+}
+
+function CharterSize({ text }: { text: string }) {
+  const size = bytes(text), over = size > MAX_CHARTER;
+  return <span className={"small-text " + (over ? "bad" : "faint")}>{(size / 1024).toFixed(1)} of 8 KB{over && ". Every agent reads all of it, so shorten it."}</span>;
+}
+
 function Charter({ pid, charter, busy, save }: {
   pid: string; charter: MemoryCurator["charter"]; busy: boolean; save: (text: string) => Promise<boolean>;
 }) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(charter?.text ?? "");
-  const size = bytes(text), over = size > MAX_CHARTER;
+  const over = bytes(text) > MAX_CHARTER;
   return (
     <section className="mem-card" data-testid="memory-charter">
       <div className="mem-card-head">
@@ -128,7 +193,7 @@ function Charter({ pid, charter, busy, save }: {
         <form onSubmit={(e) => { e.preventDefault(); if (!over) void save(text).then((ok) => { if (ok) setEditing(false); }); }}>
           <TextArea aria-label="Charter" rows={10} value={text} onChange={(e) => setText(e.target.value)} />
           <div className="mem-change-foot">
-            <span className={"small-text " + (over ? "bad" : "faint")}>{(size / 1024).toFixed(1)} of 8 KB{over && ". Every agent reads all of it, so shorten it."}</span>
+            <CharterSize text={text} />
             <span className="spacer" />
             <Button kind="quiet" onClick={() => { setText(charter?.text ?? ""); setEditing(false); }}>Cancel</Button>
             <Button kind="primary" type="submit" disabled={busy || over}>{text.trim() || !charter ? "Save charter" : "Remove charter"}</Button>

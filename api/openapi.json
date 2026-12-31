@@ -8422,7 +8422,165 @@
             }
           },
           "409": {
-            "description": "`conflict`: already decided; `memory_changed`: a memory it names, or the charter, is gone or changed since",
+            "description": "`conflict`: already decided; `revising`: an agent is changing one to accept; `memory_changed`: a memory it names, or the charter, is gone or changed since",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/memory/curator/proposals/{item_id}": {
+      "patch": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "Change the text of a charter the curator proposes, before accepting it.",
+        "operationId": "edit_proposal",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "item_id",
+            "in": "path",
+            "description": "Proposal id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EditCuration"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryCurator"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Empty, longer than 8 KB, or not a charter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`conflict`: already decided; `revising`: an agent is changing it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/memory/curator/proposals/{item_id}/revise": {
+      "post": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "Ask an agent to revise a charter the curator proposes. It answers at once\nwith the proposal `revising`; a `beads.changed` event follows when the\nproposal has the new text, or says in `revise_error` why not.",
+        "operationId": "revise_proposal",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "item_id",
+            "in": "path",
+            "description": "Proposal id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviseCuration"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryCurator"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "An empty or overlong note, or not a charter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`conflict`: already decided; `revising` already",
             "content": {
               "application/json": {
                 "schema": {
@@ -18235,6 +18393,13 @@
             ],
             "description": "`curator` when automatic archiving applied it."
           },
+          "edited_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who last changed the proposed text, or asked an agent to. A run of\nthe curator leaves such a proposal waiting."
+          },
           "id": {
             "type": "string"
           },
@@ -18251,6 +18416,17 @@
               "type": "string"
             },
             "description": "The memories it is about, by key."
+          },
+          "revise_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the last revision by an agent changed nothing."
+          },
+          "revising": {
+            "type": "boolean",
+            "description": "Whether an agent is revising the text now."
           },
           "state": {
             "$ref": "#/components/schemas/CurationState"
@@ -19685,6 +19861,19 @@
           "touched",
           "all"
         ]
+      },
+      "EditCuration": {
+        "type": "object",
+        "description": "Change the text of a charter the curator proposes.",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "Markdown, at most 8 KB."
+          }
+        }
       },
       "EditOutboxMessage": {
         "type": "object",
@@ -26848,6 +27037,19 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "ReviseCuration": {
+        "type": "object",
+        "description": "Ask an agent to revise a charter the curator proposes.",
+        "required": [
+          "note"
+        ],
+        "properties": {
+          "note": {
+            "type": "string",
+            "description": "What to change, in the user's words."
           }
         }
       },

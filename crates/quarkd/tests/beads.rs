@@ -828,6 +828,78 @@ async fn the_curator_proposes_and_only_the_user_changes_memory() {
     assert_eq!(key, "port-b-2");
 }
 
+#[tokio::test]
+async fn a_proposed_charter_is_edited_or_revised_before_it_is_accepted() {
+    if !installed() {
+        eprintln!("skipped: bd and dolt are not both installed");
+        return;
+    }
+    let mut h = harness();
+    // It answers a run and a revision alike.
+    let answer = json!({
+        "charter": {"text": "Run the gates.", "why": "There is none yet."},
+        "text": "Run the gates before every push."
+    });
+    let judge = Arc::new(Judge(Default::default(), answer.to_string()));
+    h.state.side_chats = Some(Arc::new(quarkd::side_chats::SideChats::new(
+        h.store.clone(),
+        h.home.path().into(),
+        judge.clone(),
+    )));
+    h.app = api::router(h.state.clone()).layer(axum::Extension(Arc::new(
+        quarkd::runtime::DaemonRuntime::default(),
+    )));
+    let pid = ready_project(&h).await;
+    set_up(&h, &pid).await;
+    h.state
+        .beads
+        .put_memory(&h.store, h.home.path(), &pid, "gates", "Gates run in CI.")
+        .await
+        .unwrap();
+    let s = curate(&h.app, &pid).await;
+    let id = s["items"][0]["id"].as_str().unwrap().to_string();
+    let curator = format!("/v1/projects/{pid}/memory/curator");
+    let item = format!("{curator}/proposals/{id}");
+
+    let edit = |text: String| call(&h.app, "PATCH", &item, Some(json!({ "text": text })));
+    assert_eq!(edit(" ".into()).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(edit("x".repeat(8193)).await.0, StatusCode::BAD_REQUEST);
+    let (status, s) = edit("Run the gates twice.".into()).await;
+    assert_eq!(status, StatusCode::OK, "{s}");
+    assert_eq!(s["items"][0]["text"], "Run the gates twice.");
+    assert!(s["items"][0]["edited_by"].is_string());
+    assert_eq!(s["charter"], Value::Null, "nothing is in force yet: {s}");
+
+    let revise = format!("{item}/revise");
+    let note = |n: &str| Some(json!({ "note": n }));
+    let (status, _) = call(&h.app, "POST", &revise, note(" ")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let mut done = Value::Null;
+    // The second time the agent answers with what is already there.
+    for _ in 0..2 {
+        let (status, s) = call(&h.app, "POST", &revise, note("Say when.")).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{s}");
+        for _ in 0..200 {
+            done = call(&h.app, "GET", &curator, None).await.1["items"][0].clone();
+            if done["revising"] == false {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(done["text"], "Run the gates before every push.", "{done}");
+    }
+    assert_eq!(done["revise_error"], "The agent changed nothing.");
+    let asked = judge.0.lock().unwrap()[1].clone();
+    assert!(asked.contains("Run the gates twice."), "{asked}");
+    assert!(asked.contains("Say when."), "{asked}");
+
+    let decide = format!("{curator}/decide");
+    let (status, s) = call(&h.app, "POST", &decide, Some(json!({"accept": [id]}))).await;
+    assert_eq!(status, StatusCode::OK, "{s}");
+    assert_eq!(s["charter"]["text"], "Run the gates before every push.");
+    assert_eq!(edit("Too late.".into()).await.0, StatusCode::CONFLICT);
+}
+
 /// `bd --json` in the Project's database.
 fn bd_json(h: &Harness, pid: &str, args: &[&str]) -> Value {
     let out = std::process::Command::new(bd())

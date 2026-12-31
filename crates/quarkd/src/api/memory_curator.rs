@@ -11,8 +11,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
-    CurationAction, CurationItem, CurationState, DecideCuration, ErrorBody, MemoryArchiveReason,
-    MemoryCurator, MemoryProposalState, UpdateMemoryCurator, WriteMemoryCharter,
+    CurationAction, CurationItem, CurationState, DecideCuration, EditCuration, ErrorBody,
+    MemoryArchiveReason, MemoryCurator, MemoryProposalState, ReviseCuration, UpdateMemoryCurator,
+    WriteMemoryCharter,
 };
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
@@ -40,23 +41,30 @@ const JUDGE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Projects a run is under way for.
 static RUNNING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+/// Proposals an agent is revising. Taken under [`DECIDING`].
+static REVISING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+/// Held while proposals are decided or changed.
+static DECIDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Holds a Project's place in [`RUNNING`].
-struct Running(String);
+/// Holds a place in [`RUNNING`] or [`REVISING`].
+struct Running(&'static Mutex<HashSet<String>>, String);
 
 impl Running {
     fn start(project_id: &str) -> Option<Self> {
-        RUNNING
-            .lock()
+        Self::take(&RUNNING, project_id)
+    }
+
+    fn take(of: &'static Mutex<HashSet<String>>, id: &str) -> Option<Self> {
+        of.lock()
             .unwrap()
-            .insert(project_id.to_string())
-            .then(|| Running(project_id.to_string()))
+            .insert(id.to_string())
+            .then(|| Running(of, id.to_string()))
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        RUNNING.lock().unwrap().remove(&self.0);
+        self.0.lock().unwrap().remove(&self.1);
     }
 }
 
@@ -205,7 +213,7 @@ async fn look(state: &AppState, project_id: &str) -> Result<(), ApiError> {
     } else {
         let found = curator::candidates(&book, now);
         let prompt = curator::prompt(&book, &found, charter, now);
-        match ask(state, project_id, prompt).await {
+        match ask(state, project_id, prompt, curator::SYSTEM).await {
             Ok(answer) => match curator::parse(&answer, &book, charter) {
                 Ok(j) => (j.items, j.topics, true),
                 Err(e) => {
@@ -253,12 +261,17 @@ async fn look(state: &AppState, project_id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-async fn ask(state: &AppState, project_id: &str, prompt: String) -> Result<String, String> {
+async fn ask(
+    state: &AppState,
+    project_id: &str,
+    prompt: String,
+    system: &str,
+) -> Result<String, String> {
     let chats = state
         .side_chats
         .as_ref()
         .ok_or("side sessions are not available in this daemon")?;
-    let judged = chats.judge(project_id, prompt, curator::SYSTEM);
+    let judged = chats.judge(project_id, prompt, system);
     match tokio::time::timeout(JUDGE_TIMEOUT, judged).await {
         Ok(r) => r.map_err(|e| e.to_string()),
         Err(_) => Err("no answer in time".into()),
@@ -400,7 +413,13 @@ async fn graduate(
 
 async fn status(state: &AppState, project_id: String) -> Result<Json<MemoryCurator>, ApiError> {
     let running = RUNNING.lock().unwrap().contains(&project_id);
-    let status = db(state, move |s| s.memory_curator(&project_id)).await?;
+    let mut status = db(state, move |s| s.memory_curator(&project_id)).await?;
+    {
+        let revising = REVISING.lock().unwrap();
+        for i in &mut status.items {
+            i.revising = i.state == CurationState::Proposed && revising.contains(&i.id);
+        }
+    }
     Ok(Json(MemoryCurator { running, ..status }))
 }
 
@@ -497,7 +516,7 @@ pub async fn run_curator(
     responses(
         (status = 200, body = MemoryCurator),
         (status = 404, body = ErrorBody),
-        (status = 409, body = ErrorBody, description = "`conflict`: already decided; `memory_changed`: a memory it names, or the charter, is gone or changed since")
+        (status = 409, body = ErrorBody, description = "`conflict`: already decided; `revising`: an agent is changing one to accept; `memory_changed`: a memory it names, or the charter, is gone or changed since")
     )
 )]
 pub async fn decide(
@@ -505,7 +524,6 @@ pub async fn decide(
     Path(id): Path<String>,
     Json(input): Json<DecideCuration>,
 ) -> Result<Json<MemoryCurator>, ApiError> {
-    static DECIDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = DECIDING.lock().await;
     let who = daemon_user();
     let done = async {
@@ -518,6 +536,7 @@ pub async fn decide(
             .await?;
         }
         for i in &input.accept {
+            not_revising(i)?;
             let (pid, i) = (id.clone(), i.clone());
             let item = db(&state, move |s| s.open_curation(&pid, &i)).await?;
             accept(&state, &id, &item, &who).await?;
@@ -529,6 +548,191 @@ pub async fn decide(
     crate::beads::memories_changed(&state.store, &id);
     done?;
     status(&state, id).await
+}
+
+/// Fails while an agent is changing the proposal's text.
+fn not_revising(item_id: &str) -> Result<(), ApiError> {
+    if REVISING.lock().unwrap().contains(item_id) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "revising",
+            "an agent is still revising it",
+        ));
+    }
+    Ok(())
+}
+
+/// Fails when a run of the curator, which does not take [`DECIDING`], let
+/// the proposal lapse before it was changed.
+fn still_waits(saved: bool) -> Result<(), ApiError> {
+    if !saved {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "conflict",
+            "the curator has just run and no longer proposes this",
+        ));
+    }
+    Ok(())
+}
+
+/// The waiting proposal, when it is a charter nobody is revising.
+async fn open_charter(
+    state: &AppState,
+    project_id: &str,
+    item_id: &str,
+) -> Result<CurationItem, ApiError> {
+    let (pid, i) = (project_id.to_string(), item_id.to_string());
+    let item = db(state, move |s| s.open_curation(&pid, &i)).await?;
+    if item.action != CurationAction::Charter {
+        return Err(ApiError::invalid("only a proposed charter can be changed"));
+    }
+    not_revising(item_id)?;
+    Ok(item)
+}
+
+/// Change the text of a charter the curator proposes, before accepting it.
+#[utoipa::path(
+    patch,
+    path = "/v1/projects/{id}/memory/curator/proposals/{item_id}",
+    tag = "memory",
+    params(
+        ("id" = String, Path, description = "Project id"),
+        ("item_id" = String, Path, description = "Proposal id")
+    ),
+    request_body = EditCuration,
+    responses(
+        (status = 200, body = MemoryCurator),
+        (status = 400, body = ErrorBody, description = "Empty, longer than 8 KB, or not a charter"),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody, description = "`conflict`: already decided; `revising`: an agent is changing it")
+    )
+)]
+pub async fn edit_proposal(
+    State(state): State<AppState>,
+    Path((id, item_id)): Path<(String, String)>,
+    Json(input): Json<EditCuration>,
+) -> Result<Json<MemoryCurator>, ApiError> {
+    let text = input.text.trim().to_string();
+    if text.is_empty() {
+        return Err(ApiError::invalid(
+            "a proposed charter cannot be empty; decline it instead",
+        ));
+    }
+    charter_fits(&text)?;
+    {
+        let _one = DECIDING.lock().await;
+        open_charter(&state, &id, &item_id).await?;
+        let (pid, by) = (id.clone(), daemon_user());
+        let saved = db(&state, move |s| {
+            s.edit_curation(&pid, &item_id, Some(&text), &by, None)
+        })
+        .await?;
+        still_waits(saved)?;
+    }
+    crate::beads::memories_changed(&state.store, &id);
+    status(&state, id).await
+}
+
+/// Ask an agent to revise a charter the curator proposes. It answers at once
+/// with the proposal `revising`; a `beads.changed` event follows when the
+/// proposal has the new text, or says in `revise_error` why not.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{id}/memory/curator/proposals/{item_id}/revise",
+    tag = "memory",
+    params(
+        ("id" = String, Path, description = "Project id"),
+        ("item_id" = String, Path, description = "Proposal id")
+    ),
+    request_body = ReviseCuration,
+    responses(
+        (status = 202, body = MemoryCurator),
+        (status = 400, body = ErrorBody, description = "An empty or overlong note, or not a charter"),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody, description = "`conflict`: already decided; `revising` already")
+    )
+)]
+pub async fn revise_proposal(
+    State(state): State<AppState>,
+    Path((id, item_id)): Path<(String, String)>,
+    Json(input): Json<ReviseCuration>,
+) -> Result<(StatusCode, Json<MemoryCurator>), ApiError> {
+    let note = input.note.trim().to_string();
+    if note.is_empty() || note.len() > MAX_CHARTER_BYTES {
+        return Err(ApiError::invalid(format!(
+            "say what to change, in at most {MAX_CHARTER_BYTES} bytes"
+        )));
+    }
+    let by = daemon_user();
+    let (item, revising) = {
+        let _one = DECIDING.lock().await;
+        let item = open_charter(&state, &id, &item_id).await?;
+        // Stands only if the daemon stops before the agent is done.
+        let (pid, i, by) = (id.clone(), item_id.clone(), by.clone());
+        let saved = db(&state, move |s| {
+            let stopped = "Quark stopped before the agent was done.";
+            s.edit_curation(&pid, &i, None, &by, Some(stopped))
+        })
+        .await?;
+        still_waits(saved)?;
+        let revising = Running::take(&REVISING, &item_id).ok_or_else(|| {
+            ApiError::new(StatusCode::CONFLICT, "revising", "an agent is revising it")
+        })?;
+        (item, revising)
+    };
+    crate::beads::memories_changed(&state.store, &id);
+    let (s, pid) = (state.clone(), id.clone());
+    tokio::spawn(async move {
+        let was = item.text.unwrap_or_default();
+        let made = revise(&s, &pid, &was, &note).await;
+        if let Err(e) = &made {
+            tracing::info!(project = %pid, item = %item_id, error = %e, "the proposed charter was not revised");
+        }
+        let _one = DECIDING.lock().await;
+        let p = pid.clone();
+        let saved = db(&s, move |s| {
+            let (text, error) = (made.as_deref().ok(), made.as_ref().err());
+            s.edit_curation(&p, &item_id, text, &by, error.map(String::as_str))
+        })
+        .await;
+        if let Err(e) = saved {
+            tracing::warn!(project = %pid, error = %e.code(), "a revised charter was not kept");
+        }
+        drop(revising);
+        crate::beads::memories_changed(&s.store, &pid);
+    });
+    Ok((StatusCode::ACCEPTED, status(&state, id).await?))
+}
+
+/// The charter `was` as an agent revised it, or why there is none.
+async fn revise(
+    state: &AppState,
+    project_id: &str,
+    was: &str,
+    note: &str,
+) -> Result<String, String> {
+    let failed = |e: ApiError| format!("The project's memory could not be read: {}", e.message());
+    let book = book(state, project_id).await.map_err(failed)?;
+    let pid = project_id.to_string();
+    let charter = db(state, move |s| s.memory_curator(&pid))
+        .await
+        .map_err(failed)?
+        .charter
+        .map(|c| c.text);
+    let prompt = curator::revise_prompt(&book, was, charter.as_deref(), note);
+    let answer = ask(state, project_id, prompt, curator::REVISE_SYSTEM)
+        .await
+        .map_err(|e| format!("No agent could revise it: {e}"))?;
+    curator::parse_revision(&answer, was)
+}
+
+fn charter_fits(text: &str) -> Result<(), ApiError> {
+    if text.trim().len() > MAX_CHARTER_BYTES {
+        return Err(ApiError::invalid(format!(
+            "a charter is at most {MAX_CHARTER_BYTES} bytes: every session reads it"
+        )));
+    }
+    Ok(())
 }
 
 /// Write the Project's charter: what every session is told first.
@@ -549,11 +753,7 @@ pub async fn write_charter(
     Path(id): Path<String>,
     Json(input): Json<WriteMemoryCharter>,
 ) -> Result<Json<MemoryCurator>, ApiError> {
-    if input.text.trim().len() > MAX_CHARTER_BYTES {
-        return Err(ApiError::invalid(format!(
-            "a charter is at most {MAX_CHARTER_BYTES} bytes: every session reads it"
-        )));
-    }
+    charter_fits(&input.text)?;
     let (pid, who) = (id.clone(), daemon_user());
     db(&state, move |s| {
         s.set_memory_charter(&pid, &input.text, &who)
@@ -564,11 +764,19 @@ pub async fn write_charter(
 }
 
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(get_curator, update_curator, run_curator, decide, write_charter))]
+#[openapi(paths(
+    get_curator,
+    update_curator,
+    run_curator,
+    decide,
+    edit_proposal,
+    revise_proposal,
+    write_charter
+))]
 pub(super) struct Api;
 
 pub(super) fn router() -> axum::Router<AppState> {
-    use axum::routing::{get, post, put};
+    use axum::routing::{get, patch, post, put};
     axum::Router::new()
         .route(
             "/v1/projects/{id}/memory/curator",
@@ -576,6 +784,14 @@ pub(super) fn router() -> axum::Router<AppState> {
         )
         .route("/v1/projects/{id}/memory/curator/run", post(run_curator))
         .route("/v1/projects/{id}/memory/curator/decide", post(decide))
+        .route(
+            "/v1/projects/{id}/memory/curator/proposals/{item_id}",
+            patch(edit_proposal),
+        )
+        .route(
+            "/v1/projects/{id}/memory/curator/proposals/{item_id}/revise",
+            post(revise_proposal),
+        )
         .route("/v1/projects/{id}/memory/charter", put(write_charter))
 }
 

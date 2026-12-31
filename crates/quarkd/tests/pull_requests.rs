@@ -2228,6 +2228,9 @@ DROP TABLE IF EXISTS attribution_key;",
                  user_id     TEXT NOT NULL,
                  name        TEXT NOT NULL
              );
+             -- 0101 adds columns to memory_curation: undo them too.
+             ALTER TABLE memory_curation DROP COLUMN edited_by;
+             ALTER TABLE memory_curation DROP COLUMN revise_error;
              PRAGMA user_version = 83;",
         )
         .unwrap();

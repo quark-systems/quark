@@ -8,6 +8,10 @@ page lists every merged pull request.
 
 ## Unreleased
 
+### Added
+
+- A charter the memory curator proposes can now be changed before you accept it: edit its text yourself, or say what to change and have an agent revise it. A charter you have worked on stays waiting when the curator runs again.
+
 ### Fixed
 
 - A worker's header keeps room for its title and no longer draws the pull request link over the agent's name, in a narrow panel and in an expanded worker in a narrow window; there the work pane gives way so that the terminal stays usable.
