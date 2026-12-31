@@ -3149,9 +3149,21 @@ done
 
 #[tokio::test]
 async fn start_up_dialogs_are_answered_before_the_brief() {
+    the_dialog_is_answered_before_the_brief(DIALOG_AGENT, std::time::Duration::from_secs(20)).await;
+}
+
+/// On a worker host that just woke, the dialog can come after
+/// `ready_timeout`: the brief's Enter would pick "No, exit".
+#[tokio::test]
+async fn a_brief_waits_for_an_agent_that_starts_slowly() {
+    let agent = format!("sleep 2\n{DIALOG_AGENT}");
+    the_dialog_is_answered_before_the_brief(&agent, std::time::Duration::from_secs(1)).await;
+}
+
+async fn the_dialog_is_answered_before_the_brief(script: &str, ready_timeout: std::time::Duration) {
     let mut env = Env::new();
     let agent = env.dir.path().join("dialog.sh");
-    std::fs::write(&agent, DIALOG_AGENT).unwrap();
+    std::fs::write(&agent, script).unwrap();
     let manifest = quark_harness::parse(&format!(
         r#"
 schema = 1
@@ -3181,7 +3193,9 @@ exit = "/exit"
     .unwrap();
     env.manifests = Arc::new(quark_harness::ManifestRegistry::with([manifest]));
     let pty = Arc::new(PtySupervisor::new());
-    let sup = env.supervisor(pty.clone()).await;
+    let mut config = env.config();
+    config.ready_timeout = ready_timeout;
+    let sup = env.supervisor_with(pty.clone(), config).await;
     let w = sup.spawn(env.request("t1")).await.unwrap();
     let g = w.current.unwrap();
     eventually("the brief after the dialog", async || {
@@ -10554,6 +10568,45 @@ async fn a_worker_lost_in_review_with_no_open_round_is_parked_not_started() {
     let w = sup.task(&p, &t).unwrap().1;
     assert_eq!(w.current.as_ref().unwrap().id, first.id);
     assert!(!w.parked.as_ref().unwrap().stopped_mid);
+}
+
+/// A worker that exits by itself in review, with nothing left to answer, is
+/// started again by the next message.
+#[tokio::test]
+async fn a_worker_that_exited_in_review_is_woken_by_a_message() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let first = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ship it", None).await.unwrap();
+    eventually("in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    assert!(!sup.task(&p, &t).unwrap().1.round_open());
+    pty.input(&first.session, b"/exit\r").await.unwrap();
+    eventually("its exit", async || {
+        sup.tick().await.unwrap();
+        let w = sup.task(&p, &t).unwrap().1;
+        w.current.unwrap().exited == Some(Some(0)) && w.parked.is_some()
+    })
+    .await;
+    sup.steer(&p, &t, "fix the last comment", None)
+        .await
+        .unwrap();
+    new_generation(&sup, &p, &t, &first.id).await;
+    let (record, w) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::InReview);
+    let new = w.current.unwrap();
+    assert_eq!(new.cause, Cause::Wake);
+    eventually("the message", async || {
+        received(&env, "t1", &new.id)
+            .iter()
+            .any(|l| l == "- fix the last comment")
+    })
+    .await;
 }
 
 #[tokio::test]

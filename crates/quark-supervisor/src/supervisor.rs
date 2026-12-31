@@ -39,6 +39,9 @@ const BATCH: usize = 512;
 /// Most keys sent answering start-up questions in one launch, so a dialog
 /// that never clears cannot be driven forever.
 const MAX_DIALOG_KEYS: usize = 12;
+/// How many times longer than `ready_timeout` an agent that is visibly still
+/// starting is waited for.
+const SLOW_START: u32 = 4;
 
 /// Longest [`Supervisor::steer_now`] waits for an interrupted worker's
 /// composer before typing the message anyway.
@@ -4544,18 +4547,29 @@ impl Supervisor {
     /// harness with idle patterns waits for one: a still splash screen
     /// is not a live composer, and a brief pasted into it is lost.
     /// Start-up questions the manifest lists (`launch.dialogs`) are answered
-    /// first, and the screen never counts as ready while one shows.
+    /// first, and the screen never counts as ready while one shows. While
+    /// one shows or the screen is still blank (a worker host that just woke
+    /// starts agents slowly), it waits up to [`SLOW_START`] times as long:
+    /// the Enter after a brief would pick the question's default, which for
+    /// Kiro is to exit.
     async fn wait_ready(&self, session: &SessionId, manifest: &HarnessManifest, wait: Duration) {
-        let deadline = Instant::now() + wait;
+        let started = Instant::now();
         let mut last: Option<(u64, Instant)> = None;
         let mut idle_since: Option<Instant> = None;
         let mut keys = 0;
-        while Instant::now() < deadline {
+        let mut starting = false;
+        while started.elapsed() < if starting { wait * SLOW_START } else { wait } {
             let Ok(snap) = self.sessions.snapshot(session).await else {
                 return;
             };
             let text = String::from_utf8_lossy(&snap.bytes);
             let screen = ready::judge(manifest, &snap, &text);
+            starting = match screen {
+                ready::Screen::Idle => false,
+                ready::Screen::Answer(_) => keys < MAX_DIALOG_KEYS,
+                ready::Screen::Busy => true,
+                ready::Screen::Unknown => !visible(&text),
+            };
             if screen != ready::Screen::Idle {
                 idle_since = None;
             }
@@ -9056,8 +9070,8 @@ impl Supervisor {
                         },
                     )
                     .await;
-                } else if !state.is_finished() && lost(&w, code) {
-                    self.park_lost(project, task, &g).await?;
+                } else if !state.is_finished() {
+                    self.park_ended(project, task, &g).await?;
                 }
                 return Ok(());
             }
@@ -9142,8 +9156,8 @@ impl Supervisor {
                 },
             )
             .await;
-        } else if !w.is_released() && !state.is_finished() && lost(&w, g.exited.flatten()) {
-            self.park_lost(project, task, &g).await?;
+        } else if !w.is_released() && !state.is_finished() {
+            self.park_ended(project, task, &g).await?;
         }
         Ok(())
     }
@@ -9489,12 +9503,12 @@ impl Supervisor {
         Ok(true)
     }
 
-    /// The worker of a task in review was lost with what it ran on (its host
-    /// crashed or restarted, or its worktree was gone from it): park it, so
-    /// it is woken (and its worktree taken again) when it is needed, rather
-    /// than left ended with nothing to bring it back.
-    async fn park_lost(&self, project: &ProjectId, task: &TaskId, g: &Generation) -> Result<()> {
-        tracing::info!(%project, %task, generation = %g.id, "worker lost with its host while it waited; parking it to be woken when it is needed");
+    /// The worker of a task in review ended (its host crashed or restarted,
+    /// or it exited by itself): park it, so it is woken (and its worktree
+    /// taken again) when it is needed, rather than left ended with nothing
+    /// to bring it back for the next message.
+    async fn park_ended(&self, project: &ProjectId, task: &TaskId, g: &Generation) -> Result<()> {
+        tracing::info!(%project, %task, generation = %g.id, "worker ended while it waited; parking it to be woken when it is needed");
         self.record(
             project,
             task,
@@ -9526,6 +9540,7 @@ impl Supervisor {
             return Ok(());
         };
         if w.round_limit_told.as_deref() != Some(g.id.as_str()) {
+            tracing::warn!(%project, %task, generation = %g.id, "a worker in review could not be started again; telling the coordinator and parking it until its next message");
             self.record(
                 project,
                 task,

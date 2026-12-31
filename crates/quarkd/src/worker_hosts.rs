@@ -2636,8 +2636,9 @@ rm -f "$HOME/.quark/github-token""#;
 /// [`crate::conversations::BEHIND`]. The host counts too, in a file that goes back with everything else on it, so a
 /// count behind quarkd's means the host is as it was earlier. Then its
 /// sessions, which may be older still than their files, are ended, and its
-/// clones marked for their checkpoint and conversation. Prints the new count and `back` or
-/// `same`.
+/// clones marked for their checkpoint and conversation. A host without
+/// the file or any clone is a new one, with nothing to go back. Prints the new count and
+/// `back`, `new` or `same`.
 const CROSS: &str = r#"set -e
 f="$HOME/.quark/.connections"
 mkdir -p "$HOME/.quark"
@@ -2646,6 +2647,7 @@ case "$have" in ''|*[!0-9]*) have=0 ;; esac
 said=same
 if [ "$have" -lt "$1" ]; then
   said=back
+  if [ ! -e "$f" ] && ! ls -d "$HOME"/.quark/work/*/*/.git >/dev/null 2>&1; then said=new; fi
   tmux -L "$2" kill-server 2>/dev/null || true
   for g in "$HOME"/.quark/work/*/*/.git; do
     if [ -d "$g" ]; then : > "$g/$3"; : > "$g/$4"; fi
@@ -3135,9 +3137,15 @@ pub(crate) mod tests {
         assert!(git.join(crate::conversations::BEHIND).exists());
         assert!(!crossed(&rt, &core, &id).await.unwrap(), "only once");
 
-        // A fresh machine under the same name.
+        // Back as it was before it was ever counted.
         std::fs::remove_file(&count).unwrap();
         assert!(crossed(&rt, &core, &id).await.unwrap());
+        // A new machine under the same name: nothing on it went back.
+        std::fs::remove_dir_all(there.join(".quark")).unwrap();
+        assert!(!crossed(&rt, &core, &id).await.unwrap(), "a new host");
+        let on_it = std::fs::read_to_string(&count).unwrap();
+        let known = std::fs::read_to_string(core.join("worker-hosts/m1.connections")).unwrap();
+        assert_eq!(on_it.trim(), known, "counted on from what was known");
         // The core itself went back: the host is fine.
         std::fs::write(core.join("worker-hosts/m1.connections"), "1").unwrap();
         assert!(!crossed(&rt, &core, &id).await.unwrap());

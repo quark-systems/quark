@@ -12,6 +12,9 @@ page lists every merged pull request.
 
 - A worker's header keeps room for its title and no longer draws the pull request link over the agent's name, in a narrow panel and in an expanded worker in a narrow window; there the work pane gives way so that the terminal stays usable.
 - A worker's terminal that printed a large burst of output now keeps starting from a full screen instead of about 2 MB of raw output, so reopening it replays from the screen and opens more quickly, even when the burst ends while the terminal is quiet.
+- A worker that exits by itself while its task waits in review is now started again by the next message. Before, the message was kept but nothing started the worker.
+- A worker whose agent starts slowly, as on a worker host that just woke, no longer exits because its brief was typed over the agent's start-up question. Quark waits up to two minutes while the screen is blank or shows such a question.
+- The log no longer says that a new worker host crashed when it replaces one of the same name, and now says when a worker in review could not be started again.
 
 ## 0.5.0-beta.6
 
