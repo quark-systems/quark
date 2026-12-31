@@ -1913,6 +1913,9 @@ DROP TABLE IF EXISTS pr_approved_heads;",
              -- 0101 adds columns to memory_curation: undo them too.
              ALTER TABLE memory_curation DROP COLUMN edited_by;
              ALTER TABLE memory_curation DROP COLUMN revise_error;
+             -- 0102 adds these tables.
+             DROP TABLE pr_merge_requests;
+             DROP TABLE pr_conflict_tells;
              PRAGMA user_version = 92;",
         )
         .unwrap();
