@@ -127,6 +127,9 @@ impl NativeSupervision {
         sup_config.opencode_db = quark_transcript::opencode::db_from_env();
         let opencode_db = sup_config.opencode_db.clone();
         sup_config.park_after = park_after_from_env();
+        // What the deployment gives every agent, kept current on a Quark
+        // Cluster's core ([`crate::agent_sidecar`]); empty elsewhere.
+        sup_config.deployment_env = crate::agent_sidecar::deployment_env();
         let supervisor = Arc::new(
             Supervisor::open(
                 log,
@@ -420,6 +423,7 @@ mod tests {
             config_unknown: false,
             on_host: false,
             agent_session: None,
+            deployment_env: &none,
             urls: Some(&urls),
             token: Some("test-token"),
             resume: false,

@@ -732,6 +732,8 @@ pub struct Config {
     /// that would start a finished task's worker again is refused while
     /// this many already run. `None` leaves the count to dispatch.
     pub max_workers: Option<usize>,
+    /// Variables the deployment gives every worker, read at each launch.
+    pub deployment_env: crate::launch::DeploymentEnv,
     /// OpenCode's database (`$XDG_DATA_HOME/opencode/opencode.db`, else
     /// `~/.local/share/opencode/opencode.db`), where a worker's
     /// suspended mark is read and its session settled. `None` leaves
@@ -778,6 +780,7 @@ impl Config {
             session_check_interval: Duration::from_secs(10),
             restart_retry_base: Duration::from_secs(30),
             max_workers: None,
+            deployment_env: Default::default(),
             opencode_db: None,
             server_check_every: crate::opencode_watch::CHECK_EVERY,
             unknown_hold: crate::opencode_watch::UNKNOWN_HOLD,
@@ -3912,6 +3915,7 @@ impl Supervisor {
             config_unknown,
             on_host: place.is_some(),
             agent_session: agent_session.as_deref(),
+            deployment_env: &self.config.deployment_env.get(),
             urls: urls.as_ref().or(self.config.worker_urls.as_ref()),
             token: Some(&token),
             resume,

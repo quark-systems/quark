@@ -126,6 +126,16 @@ This version is mostly about workers: messages and workers that hung now carry o
 - A Project can wait out a cooldown in minutes after a pull request leaves draft, with its head unchanged, before Quark merges it by itself, so a review that starts when the pull request turns green can come back before the merge. 0 (the default) turns it off. A named reviewer’s answer on the current head ends the wait early, and a review comment still unanswered holds it. Your own merge is never held by it.
 - On a Quark Cluster, worker hosts can keep their files on disks of their own (`worker_host_disk_gib`), so clones, builds and
   conversations outlive a crash. A host from before is replaced once it is idle with nothing on it that is only there.
+- Agent sidecar on Quark Clusters: a deployment can run a daemon of its own beside the agents in every Cluster actor.
+  Quark Cloud deployed with `QUARK_CONTROL_AGENT_SIDECAR_CONFIG` (its settings) and optionally
+  `QUARK_CONTROL_AGENT_SIDECAR_AGENT_ENV` (every agent's variables) serves them to Clusters' cores at
+  `GET /v1/data-planes/{dp}/agent-sidecar` with the runtime owner's ids. The core writes
+  `/tmp/quark-agent-sidecar/config.env` on itself and on every worker host, with each actor's own
+  `AGENT_SIDECAR_RUNTIME_ID` (the same across cold boots), keeps it current, writes it again after a cold boot, and
+  gives every worker and coordinator it starts the variables. On EKS, `scripts/eks.py` reads the
+  instance's `agent-sidecar.env` (beside the binary's install keys) and secrets in Secrets Manager
+  (`agent-sidecar-secrets`). Unset, nothing changes.
+  See [Agent sidecar](docs/configuration/agent-sidecar.md).
 
 ### Changed
 

@@ -69,6 +69,7 @@ while IFS= read -r line; do
     finish*) echo "done: finished" >> "$QUARK_STATUS_FILE" ;;
     none*) echo "done: no pull request is meant; report only" >> "$QUARK_STATUS_FILE" ;;
     commit*) echo x > file.txt && git add file.txt && git commit -qm x ;;
+    printenv*) printf 'SIDECAR_URL=%s\n' "${SIDECAR_URL:-}" >> "$dir/received" ;;
   esac
 done
 "#;

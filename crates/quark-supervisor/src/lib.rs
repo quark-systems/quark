@@ -49,7 +49,7 @@ pub use fleet::{
     FLEET_CHECK_NUDGE_PREFIX,
 };
 pub use hosts::{HostPlace, SettleCancel, Unpushed, WorkerHosts};
-pub use launch::WorkerUrls;
+pub use launch::{DeploymentEnv, WorkerUrls};
 pub use pull_requests::{Claimed, PullRequestLookup, TaskWork};
 pub use ready::dialog_key;
 pub use secrets::{Lookup, Secrets};
