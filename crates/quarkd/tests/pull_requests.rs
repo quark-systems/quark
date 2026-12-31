@@ -6353,6 +6353,64 @@ async fn only_a_resolved_conflict_lets_the_coordinator_finish_the_merge() {
     assert_eq!(merge_count(&h), 0);
 }
 
+#[tokio::test]
+async fn an_ask_lifts_no_hold_on_a_head_it_was_not_judged_for() {
+    let h = approved().await;
+    h.forge.set_diff(URL, APPROVED_DIFF);
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Pending));
+    h.center.refresh().await;
+    user_writes(&h, "merge it");
+    ask_merge(&h, "merge it").await.unwrap();
+    h.center.refresh().await;
+    // A different change arrives, the coordinator cannot be told, and the
+    // worker still has a message to answer: standing approval waits for it.
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer("m1", "fix the edge case", TaskMessageStatus::Read)],
+    );
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.engine.set_fail_next_merge_held(true);
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 0);
+}
+
+#[tokio::test]
+async fn an_asked_merge_without_checks_waits_only_while_they_may_start() {
+    let h = unapproved().await;
+    let id = pr_id(&h).await;
+    user_writes(&h, "merge it");
+    ask_merge(&h, "merge it").await.unwrap();
+    h.store.record_pr_rebase(URL, "abc123", "def456").unwrap();
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.head_sha = Some("def456".into());
+    pr.checks = vec![];
+    h.forge.set(URL, pr);
+    let wait = |since: &str| {
+        h.store
+            .set_merge_wait(
+                &id,
+                Some("def456"),
+                Some("abc123"),
+                quark_systems::MergeWaitKind::BroughtUpToDate,
+                "checking",
+                None,
+            )
+            .unwrap();
+        let mut row = h.store.merge_wait_row(&id).unwrap().unwrap();
+        row.since = Some(since.into());
+        h.store.clear_merge_wait(&id).unwrap();
+        h.store.restore_merge_wait(&id, &row).unwrap();
+    };
+    wait("2999-01-01T00:00:00Z");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 0);
+    wait("2026-01-01T00:00:00Z");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 1);
+}
+
 fn conflict_messages(h: &Harness) -> usize {
     h.engine
         .writes()

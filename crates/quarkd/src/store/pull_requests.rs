@@ -306,6 +306,9 @@ const PR_COLUMNS: &str = "id, project_id, task_id, url, provider, repo, number, 
     deletions, changed_files, opened_at, updated_at, merged_at, closed_at, synced_at, sync_error, \
     evidence, body, missing";
 
+/// How long checks may take to show up on a head Quark brought up to date.
+const CHECKS_START: time::Duration = time::Duration::minutes(10);
+
 impl Store {
     /// Records a pull request row for every task that reports one, links it
     /// to its task, and returns the pull requests worth reading from the
@@ -1717,7 +1720,8 @@ impl Store {
     /// ([`Self::request_merge`]) on the head they asked for: like a person's
     /// own merge click, those need no standing approval and no review. A
     /// repository without checks has none to pass; but none yet on a head
-    /// Quark just brought up to date means they have not started. A cancelled task's pull request waits for a person:
+    /// Quark brought up to date less than [`CHECKS_START`] ago may only mean
+    /// they have not started. A cancelled task's pull request waits for a person:
     /// the cancel said stop, so only someone choosing to merge lands it.
     pub fn standing_approval_ready(&self) -> Result<Vec<PrOwner>> {
         self.standing_approval_list(false)
@@ -1737,6 +1741,9 @@ impl Store {
         } else {
             "AND pr.sync_error IS NULL "
         };
+        let started = (time::OffsetDateTime::now_utc() - CHECKS_START)
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("RFC 3339 formatting never fails for UTC");
         let ids: Vec<String> = self.read(|c| {
             let mut stmt = c.prepare(&format!(
                 "SELECT pr.id FROM pull_requests pr JOIN projects p ON p.id = pr.project_id
@@ -1748,7 +1755,8 @@ impl Store {
                               OR (pr.checks_state = 'none' AND NOT EXISTS (
                                   SELECT 1 FROM pr_merge_waits w
                                   WHERE w.pull_request_id = pr.id
-                                    AND w.kind = 'brought_up_to_date'))))
+                                    AND w.kind = 'brought_up_to_date'
+                                    AND w.since > ?1))))
                      OR (p.standing_approval = 1 AND pr.checks_state = 'passing'
                          AND pr.review_decision IN ('approved', 'none')
                          AND pr.task_id IS NOT NULL
@@ -1758,7 +1766,7 @@ impl Store {
                  ORDER BY pr.created_at, pr.id",
                 is_target!("pr")
             ))?;
-            let rows = stmt.query_map([], |r| r.get(0))?;
+            let rows = stmt.query_map([started], |r| r.get(0))?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         })?;
         ids.iter().map(|id| self.pull_request_owner(id)).collect()

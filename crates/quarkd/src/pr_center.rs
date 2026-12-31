@@ -1109,12 +1109,12 @@ impl PrCenter {
         // base branch in this pass: ten heads waiting on one red base
         // cost one question, not ten.
         let mut base_clear: HashMap<(String, String, String), bool> = HashMap::new();
-        let requested: HashMap<String, String> = {
+        let requested: HashMap<(String, String), String> = {
             let store = self.store.clone();
             match tokio::task::spawn_blocking(move || store.active_merge_requests()).await {
                 Ok(Ok(list)) => list
                     .into_iter()
-                    .map(|r| (r.pull_request_id, r.requested_at))
+                    .map(|r| ((r.pull_request_id, r.head_sha), r.requested_at))
                     .collect(),
                 Ok(Err(e)) => {
                     tracing::error!(error = %e, "reading merge requests failed");
@@ -1129,8 +1129,12 @@ impl PrCenter {
         for owner in ready {
             let pr = &owner.pull_request;
             // The user asked for this merge: like their own merge click,
-            // none of the holds below apply.
-            let asked = requested.get(&pr.id);
+            // none of the holds below apply. Only on the head it covers: an
+            // ask whose new head is not judged yet covers nothing.
+            let asked = pr
+                .head_sha
+                .as_ref()
+                .and_then(|head| requested.get(&(pr.id.clone(), head.clone())));
             if asked.is_none() && crate::review_loop::holds(&self.store, pr).await {
                 self.clear_wait(&pr.id).await;
                 continue;
