@@ -250,13 +250,13 @@ memory, loses its machine) Substrate brings it back as its last snapshot, agents
 - **Never backwards.** A checkpoint is pushed only over the one its worktree knows (`--force-with-lease`). Any other one
   on origin is first kept as `refs/quark/wip-kept/<task>/<commit>`.
 - **Noticing.** quarkd and the host both count its connections. The host's count goes back with its files, so a count
-  behind quarkd's means the host is back as it was earlier (`crossed` in `quarkd/src/worker_hosts.rs`). quarkd then ends
+  behind quarkd's means the host is back as it was earlier (`crossed` in `quarkd/src/worker_hosts.rs`). A host with no count and no clones is a new one. quarkd then ends
   the host's agent sessions and marks its clones (`.git/quark-went-back`).
 - **Restoring.** Each worker is started again in its worktree, taken again first (`CloneWorktrees::get`): a missing clone
   is made from the checkpoint; a marked one is brought up to it when origin's is another than the clone knows, after what
   the clone held is kept on origin too. Two workers start between two memory samples, and none while the host is over
   75% of its memory. Ten losses in a row, with no run of 30 minutes between them, fail the task.
-- **A worker in review** is parked instead, and woken by the next message. An OpenCode worker there is parked and woken on its session id too, when `quark-relay opencode-session` proves its id is still in the host's OpenCode database. A "no" or an older relay that does not know the question is not proof: the worker starts a new conversation at once and is not parked. A "cannot tell" (a locked or unreadable database, or a link lost mid-check) is asked again on later ticks for about a minute before a new conversation is started, and the task's log says so.
+- **A worker in review** is parked instead, and woken by the next message. So is one that exits by itself in review with nothing left to answer. An OpenCode worker there is parked and woken on its session id too, when `quark-relay opencode-session` proves its id is still in the host's OpenCode database. A "no" or an older relay that does not know the question is not proof: the worker starts a new conversation at once and is not parked. A "cannot tell" (a locked or unreadable database, or a link lost mid-check) is asked again on later ticks for about a minute before a new conversation is started, and the task's log says so.
 - **Resuming an OpenCode session by id** is read-only and time-bounded (a two-second busy timeout), in the host's own OpenCode data only, by a well-formed `ses_…` id: the relay never takes a path from the caller. A relay older than the question answers with its usage text, which quarkd reads as "too old" and starts fresh, so either side can be updated first.
 - **Conversations** (`quarkd/src/conversations.rs`). With each checkpoint, what the harness logged of the worker's session
   is copied to `<home>/worker-hosts/conversations/<host>/` on quarkd's machine. This needs only the host's link, not the
