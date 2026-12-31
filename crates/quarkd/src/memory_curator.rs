@@ -692,8 +692,12 @@ mod tests {
             assert_eq!(items.len(), 1);
             items[0].clone()
         };
-        run("one", "");
+        let one = run("one", "");
         let two = run("two", "");
+        // An edit of one that a run replaced says it was not kept.
+        assert!(!store
+            .edit_curation(&pid, &one.id, Some("mine"), "matt", None)
+            .unwrap());
         assert_eq!(two.text.as_deref(), Some("two"));
         assert!(store
             .edit_curation(&pid, &two.id, Some("mine"), "matt", None)

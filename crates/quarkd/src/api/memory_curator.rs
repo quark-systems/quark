@@ -562,6 +562,19 @@ fn not_revising(item_id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Fails when a run of the curator, which does not take [`DECIDING`], let
+/// the proposal lapse before it was changed.
+fn still_waits(saved: bool) -> Result<(), ApiError> {
+    if !saved {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "conflict",
+            "the curator has just run and no longer proposes this",
+        ));
+    }
+    Ok(())
+}
+
 /// The waiting proposal, when it is a charter nobody is revising.
 async fn open_charter(
     state: &AppState,
@@ -610,10 +623,11 @@ pub async fn edit_proposal(
         let _one = DECIDING.lock().await;
         open_charter(&state, &id, &item_id).await?;
         let (pid, by) = (id.clone(), daemon_user());
-        db(&state, move |s| {
+        let saved = db(&state, move |s| {
             s.edit_curation(&pid, &item_id, Some(&text), &by, None)
         })
         .await?;
+        still_waits(saved)?;
     }
     crate::beads::memories_changed(&state.store, &id);
     status(&state, id).await
@@ -655,11 +669,12 @@ pub async fn revise_proposal(
         let item = open_charter(&state, &id, &item_id).await?;
         // Stands only if the daemon stops before the agent is done.
         let (pid, i, by) = (id.clone(), item_id.clone(), by.clone());
-        db(&state, move |s| {
+        let saved = db(&state, move |s| {
             let stopped = "Quark stopped before the agent was done.";
             s.edit_curation(&pid, &i, None, &by, Some(stopped))
         })
         .await?;
+        still_waits(saved)?;
         let revising = Running::take(&REVISING, &item_id).ok_or_else(|| {
             ApiError::new(StatusCode::CONFLICT, "revising", "an agent is revising it")
         })?;
