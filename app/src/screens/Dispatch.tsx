@@ -30,6 +30,10 @@ import {
 import { HarnessLogo } from "../components/WorkerCard/HarnessLogo";
 import { cx } from "../ui/cx";
 import { HarnessDefaults } from "./HarnessDefaults";
+import { WebSearchSection } from "./WebSearch";
+import { probeWebSearchOffered, useWebSearchOffered } from "../webSearchOffer";
+import { connectionId, onConnectionChange } from "../api/client";
+import { useSyncExternalStore } from "react";
 import { WaitingForQuark } from "../ui/QuarkLoader";
 import { onCluster } from "../cloud";
 
@@ -71,7 +75,7 @@ function ClassifierKey({ service, provider, url }: { service: string | null; pro
   );
 }
 
-type Tab = "rules" | "test" | "harnesses" | "queue";
+type Tab = "rules" | "test" | "harnesses" | "queue" | "websearch";
 const VALID: HarnessValidation = { valid: true, errors: [], warnings: [] };
 const CHECKS: Record<string, string> = {
   harness_installed: "Harness installed", model_accepted: "Model accepted", account_health: "Account health", quota_headroom: "Quota headroom",
@@ -80,8 +84,9 @@ const CHECKS: Record<string, string> = {
 /** What the editor loaded: a Project's rules, or the default rules. */
 type Saved = (DispatchRules & { shipped?: undefined; projects?: undefined }) | (DispatchDefaults & { project_id?: undefined; source?: undefined; commit?: undefined; classifier?: undefined });
 
-/** `project` absent edits the default rules (a page of its own); a Project's rules sit in its Settings. */
-export function Dispatch({ project: pid }: { project?: string }) {
+/** `project` absent edits the default rules (a page of its own); a Project's rules sit in its Settings.
+ *  `tab` opens the app-wide page on that tab (e.g. "websearch" from `#/dispatch/websearch`). */
+export function Dispatch({ project: pid, tab: initialTab }: { project?: string; tab?: string }) {
   const project = useStore((s) => (pid ? s.projects[pid] : undefined));
   const projects = useStore((s) => s.projects);
   const connected = useStore((s) => s.connected);
@@ -133,7 +138,13 @@ export function Dispatch({ project: pid }: { project?: string }) {
     return () => clearTimeout(t);
   }, [draft]);
 
-  const [tab, setTab] = useState<Tab>("rules");
+  const [tab, setTab] = useState<Tab>(initialTab === "websearch" ? "websearch" : "rules");
+  const offered = useWebSearchOffered();
+  const conn = useSyncExternalStore(onConnectionChange, connectionId, () => "local");
+  const authEpoch = useStore((s) => s.authEpoch);
+  // The Web search tab is offered only when the section is; asked once per opening.
+  useEffect(() => { if (!pid) void probeWebSearchOffered(); }, [pid]);
+  useEffect(() => { if (tab === "websearch" && offered === false) setTab("rules"); }, [tab, offered]);
   // The selected row: a rule's index, or the number of rules for the default.
   const [sel, setSel] = useState(0);
   const count = draft?.rules.length ?? 0;
@@ -298,7 +309,8 @@ export function Dispatch({ project: pid }: { project?: string }) {
   const blocked = issues.length > 0 || refused;
   const tabs = pid
     ? [{ value: "rules" as Tab, label: draft ? `Rules ${count}` : "Rules" }, { value: "test" as Tab, label: "Test" }, { value: "queue" as Tab, label: "Queue" }]
-    : [{ value: "rules" as Tab, label: draft ? `Rules ${count}` : "Rules" }, { value: "harnesses" as Tab, label: "Harness defaults" }, { value: "queue" as Tab, label: "Queue" }];
+    : [{ value: "rules" as Tab, label: draft ? `Rules ${count}` : "Rules" }, { value: "harnesses" as Tab, label: "Harness defaults" },
+        ...(offered === true ? [{ value: "websearch" as Tab, label: "Web search" }] : []), { value: "queue" as Tab, label: "Queue" }];
 
   const toolbar = (
     <div className="flex flex-wrap items-center gap-2.5" data-testid="dispatch-toolbar">
@@ -323,7 +335,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
     </div>
   );
 
-  const body = tab === "queue" ? <DispatchQueue project={pid} /> : tab === "harnesses" ? <HarnessDefaults harnesses={harnesses} />
+  const body = tab === "queue" ? <DispatchQueue project={pid} /> : tab === "websearch" ? <WebSearchSection key={`${conn}#${authEpoch}`} onHide={() => setTab("rules")} /> : tab === "harnesses" ? <HarnessDefaults harnesses={harnesses} />
     : unavailable ? <Unavailable what={isDefaults ? "Dispatch" : "The dispatch rule editor"} endpoint={pid ? `GET /v1/projects/${pid}/dispatch` : "GET /v1/dispatch/defaults"} />
     : !draft ? (
       <div className="flex flex-col items-start gap-2 py-6 font-sans text-control text-dim">

@@ -23,10 +23,11 @@ type TargetFilter = { kind: string; id: string; label: string };
 const PAGE_SIZE = 50;
 const RESULTS = ["", "done", "failed", "refused", "requested"];
 const RESULT_LABELS: Record<string, string> = { "": "Any result", done: "Done", failed: "Failed", refused: "Refused", requested: "Requested" };
-const ACTIONS = ["", "secret.", "credential.", "account_key.", "account_host_token.", "classifier_key.", "auth.", "agent.", "decision.", "approval.", "pr.", "owner.change", "project.delete", "audit_log.change_retention"];
+const ACTIONS = ["", "secret.", "credential.", "account_key.", "account_host_token.", "classifier_key.", "web_search.", "auth.", "agent.", "decision.", "approval.", "pr.", "owner.change", "project.delete", "audit_log.change_retention"];
 const ACTION_LABELS: Record<string, string> = {
   "secret.": "Secret actions", "credential.": "Credential actions", "account_key.": "Account key actions",
   "account_host_token.": "Account host token actions", "classifier_key.": "Classifier key actions",
+  "web_search.": "Web search actions",
   "auth.": "Sign-in actions", "agent.": "Agent actions", "decision.": "Decision actions",
   "approval.": "Approval actions", "pr.": "Pull request actions",
   "owner.change": "Changed the Project's owner", "project.delete": "Deleted a Project",

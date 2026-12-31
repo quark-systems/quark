@@ -103,6 +103,24 @@ describe("retention", () => {
     expect(entryWhatWords({ action: "audit_log.change_retention", target_id: "retention:90->keep_all" } as any))
       .toBe("Changed how long entries are kept: 90 days to keep everything");
     expect(entryWhatWords({ action: "secret.delete", target_id: "x" } as any)).toBe("Deleted a secret");
+  });
+  it("web_search actions name the provider and from/to", () => {
+    const what = (action: string, target_id: string) => entryWhatWords({ action, target_id } as any);
+    expect(what("web_search.key_saved", "tavily")).toBe("Saved a key for Tavily");
+    expect(what("web_search.key_replaced", "exa")).toBe("Replaced the key for Exa");
+    expect(what("web_search.key_removed", "tavily")).toBe("Removed the key for Tavily");
+    expect(what("web_search.enabled", "")).toBe("Turned on web search for OpenCode workers");
+    expect(what("web_search.disabled", "")).toBe("Turned off web search for OpenCode workers");
+    expect(what("web_search.retried", "exa")).toBe("Tried Exa again");
+    expect(what("web_search.provider_changed", "tavily->exa")).toBe("Changed the web search provider from Tavily to Exa");
+    expect(what("web_search.provider_changed", "none->tavily")).toBe("Selected Tavily for web search");
+    expect(what("web_search.provider_changed", "tavily->other")).toBe("Changed the web search provider from Tavily to other");
+    expect(what("web_search.key_saved", "tavily")).toBe("Saved a key for Tavily");
+    expect(what("web_search.key_saved", "other")).toBe("Saved a key for other");
+    expect(what("web_search.daily_limit_changed", "500->1000")).toBe("Changed the web search daily limit from 500 to 1000");
+    expect(what("web_search.daily_limit_changed", "junk")).toBe("Changed the web search daily limit");
+  });
+  it("target words and retention helpers", () => {
     expect(targetWords({ target_kind: "oidc", target_id: "user-ada" } as any)).toBe("sign-in");
     expect(targetWords({ target_kind: "project_secret", target_id: "sec_1" } as any)).toBe("Project secret sec_1");
     expect(listPersonDisplay(person({ proof: "declared", proven: false }))).toBe("This computer");

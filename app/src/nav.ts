@@ -31,7 +31,7 @@ export const ROUTES = {
   libraries: "library", // the All projects library: every Project's artifacts, searchable
   pr: "pr/:id", // one pull request: checks, reviews, diff
   accounts: "accounts", // harness accounts, pools and quota
-  defaults: "dispatch", // Dispatch in the app menu: the app-wide dispatch rules every project follows until it has its own
+  defaults: "dispatch/:tab?", // Dispatch in the app menu: the app-wide dispatch rules every project follows until it has its own; :tab opens it on a tab, e.g. websearch
   connections: "connections/:id?", // Connections: every Quark this app can show, optionally with one's details open
   hosts: "hosts", // every host: health, telemetry, what runs there, worktree pools
   updates: "updates/:action?", // Quark updates: what's available, install, roll back, settings; `check` checks on open

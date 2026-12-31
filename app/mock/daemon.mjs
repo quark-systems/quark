@@ -2099,6 +2099,31 @@ let telemetryLevel = "off";
 let telemetryHost = null; // POST /mock/telemetry-host {host, key} makes the mock report a keyed host.
 let telemetryKey = null;
 // Audit log mock data: invented people only, newest seq last.
+// Web search stand-in (quark-el2): the engine's part is not built yet, so
+// this demo server answers /v1/web-search in the agreed shape. Keys are
+// never stored or returned, only whether one is saved. Modes via
+// POST /mock/web-search-mode; POST /mock/web-search-reset restores defaults.
+let webSearchMode = "ok"; // ok | missing (404, older Quark) | fail (500) | readonly | admin (403 on writes)
+function webSearchDefaults() {
+  const next = new Date(); next.setUTCHours(24, 0, 0, 0);
+  const mk = (id, name, policy_url, data_use) => ({
+    id, name, policy_url, searches_today: 0,
+    notice: `Search words go to ${name} and can contain details of your Project.`,
+    data_use,
+    key: { saved: false, kept_in: null, problem: null }, stopped: null, last_problem: null, waiting_until: null,
+  });
+  return { available: true, unavailable_reason: null, can_change: true, enabled: false, provider: null,
+    daily_limit: 500, searches_today: 0, resets_at: next.toISOString(), worker_hosts: "works",
+    providers: [
+      mk("tavily", "Tavily", "https://www.tavily.com/privacy",
+        "Tavily may keep search words, use them to improve its service and share them with other search providers, unless your contract with Tavily says otherwise. Its terms do not say clearly whether plain searches are also used to train AI models."),
+      mk("exa", "Exa", "https://exa.ai/privacy-policy",
+        "Exa may use search words to improve and train its models unless your Exa plan has zero data retention. Its policy does not say how long it keeps them."),
+    ] };
+}
+let webSearch = webSearchDefaults();
+const webSearchBody = () => ({ ...webSearch, available: !webSearch.unavailable_reason,
+  can_change: !webSearch.unavailable_reason && webSearchMode !== "readonly" });
 let auditMode = "ok";
 let auditRetention = 365;
 let auditLimitCap = null;
@@ -2565,6 +2590,70 @@ const server = http.createServer(async (req, res) => {
     return send(res, 200, { mode: auditMode });
   }
   if (p === "/mock/audit-reset" && req.method === "POST") { auditMode = "ok"; auditRetention = 365; auditLimitCap = null; auditDelayMs = 0; auditMissing = []; auditPrunedMaxDeletedSeq = null; auditPrunedMode = "default"; telemetryHost = null; telemetryKey = null; telemetryLevel = "off"; return send(res, 200, { mode: auditMode, retention_days: auditRetention }); }
+  // Web search stand-in controls (tests only).
+  if (p === "/mock/web-search-reset" && req.method === "POST") { webSearchMode = "ok"; webSearch = webSearchDefaults(); return send(res, 200, webSearchBody()); }
+  if (p === "/mock/web-search-mode" && req.method === "POST") {
+    const b = await readJson(req) ?? {};
+    if (["ok", "missing", "fail", "readonly", "admin"].includes(b.mode)) webSearchMode = b.mode;
+    for (const k of ["unavailable_reason", "enabled", "provider", "daily_limit", "searches_today", "worker_hosts", "resets_at"])
+      if (k in b) webSearch[k] = b[k];
+    if (b.key) { const pr = webSearch.providers.find((x) => x.id === b.key.provider); if (pr) pr.key = { ...pr.key, ...b.key }; }
+    if (b.stopped) { const pr = webSearch.providers.find((x) => x.id === b.stopped.provider); if (pr) pr.stopped = b.stopped.value ?? null; }
+    if ("last_problem" in b) { const pr = webSearch.providers.find((x) => x.id === b.last_problem?.provider); if (pr) pr.last_problem = b.last_problem.value ?? null; }
+    if (b.waiting_until) { const pr = webSearch.providers.find((x) => x.id === b.waiting_until.provider); if (pr) pr.waiting_until = b.waiting_until.value ?? null; }
+    return send(res, 200, webSearchBody());
+  }
+  if (p === "/v1/web-search" || p.startsWith("/v1/web-search/")) {
+    if (webSearchMode === "missing") { res.writeHead(404, cors); return res.end(); }
+    if (webSearchMode === "fail") return send(res, 500, { error: { code: "internal", message: "web search could not be read" } });
+    const writeRefusal = () => {
+      if (webSearch.unavailable_reason) return send(res, 409, { error: { code: "unavailable", reason: webSearch.unavailable_reason, message: "web search is not available" } });
+      if (webSearchMode === "admin") return send(res, 403, { error: { code: "forbidden", message: "only an administrator can change web search" } });
+      if (webSearchMode === "readonly") return send(res, 409, { error: { code: "unavailable", message: "web search cannot be changed here" } });
+      return null;
+    };
+    if (p === "/v1/web-search" && req.method === "GET") return send(res, 200, webSearchBody());
+    if (p === "/v1/web-search" && req.method === "PATCH") {
+      if (writeRefusal()) return;
+      const b = await readJson(req) ?? {};
+      for (const k of Object.keys(b)) if (!["enabled", "provider", "daily_limit"].includes(k))
+        return send(res, 422, { error: { code: "invalid", field: k, message: "that field is not part of web search" } });
+      if ("daily_limit" in b && !(Number.isInteger(b.daily_limit) && b.daily_limit >= 1 && b.daily_limit <= 10000))
+        return send(res, 422, { error: { code: "invalid", field: "daily_limit", message: "daily_limit must be a whole number from 1 to 10000" } });
+      if ("provider" in b && b.provider !== null && !webSearch.providers.some((x) => x.id === b.provider))
+        return send(res, 422, { error: { code: "invalid", field: "provider", message: "unknown provider" } });
+      const next = { ...webSearch, ...b };
+      const sel = next.providers.find((x) => x.id === next.provider);
+      if (next.enabled && (!sel || !sel.key.saved))
+        return send(res, 409, { error: { code: "key_missing", message: "web search needs a selected provider with a saved key" } });
+      webSearch = next;
+      return send(res, 200, webSearchBody());
+    }
+    if ((r = m(/^\/v1\/web-search\/keys\/([^/]+)$/)) && (req.method === "PUT" || req.method === "DELETE")) {
+      if (writeRefusal()) return;
+      const pr = webSearch.providers.find((x) => x.id === decodeURIComponent(r[1]));
+      if (!pr) return send(res, 422, { error: { code: "invalid", field: "provider", message: "unknown provider" } });
+      if (req.method === "PUT") {
+        const b = await readJson(req) ?? {};
+        const v = b.value;
+        if (typeof v !== "string" || !v || v.length > 512 || /[^\x21-\x7e]/.test(v))
+          return send(res, 422, { error: { code: "invalid", field: "value", message: "the key must be one line of visible characters, at most 512" } });
+        pr.key = { saved: true, kept_in: "keychain", problem: null };
+      } else {
+        pr.key = { saved: false, kept_in: null, problem: null };
+      }
+      pr.stopped = null; pr.last_problem = null; pr.waiting_until = null;
+      return send(res, 200, webSearchBody());
+    }
+    if ((r = m(/^\/v1\/web-search\/providers\/([^/]+)\/retry$/)) && req.method === "POST") {
+      if (writeRefusal()) return;
+      const pr = webSearch.providers.find((x) => x.id === decodeURIComponent(r[1]));
+      if (!pr) return send(res, 422, { error: { code: "invalid", field: "provider", message: "unknown provider" } });
+      pr.stopped = null; pr.last_problem = null; pr.waiting_until = null;
+      return send(res, 200, webSearchBody());
+    }
+    return send(res, 404, { error: { code: "route_not_found", message: "no such web search route" } });
+  }
   if (p === "/v1/audit-log/settings" && (req.method === "GET" || req.method === "PUT")) {
     if (auditDelayMs) await new Promise((r) => setTimeout(r, auditDelayMs));
     if (auditMode === "unauthorized") return send(res, 401, { error: { code: "not_signed_in", message: "sign in again" } });

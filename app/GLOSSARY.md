@@ -129,6 +129,12 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
 
 - **Dispatch** (app menu, under Projects): the app-wide dispatch rules every project follows until you save rules for it; then they are the project's own until **Reset to defaults**. Until you save app-wide rules, Quark's recommended tiers apply: Trivial, Standard, Complex, Scout, and the default for any other task. **Copy from…** fills the editor with another project's rules or the app-wide ones.
   _Avoid_: default rules, global rules, template, inherited rules.
+- **Web search**: OpenCode workers searching the web through a **search provider**, one switch for all Projects in the app-wide Dispatch. Off by default; turning it on reaches workers started, woken or relaunched afterwards, and off counts at once. Search words and results stand in the worker's transcript.
+  _Avoid_: websearch, internet search, browsing.
+- **Search provider**: the outside service web search goes through (Tavily or Exa), one selected at a time, each with its own key kept in the place Quark keeps keys. Its notice and data use come from the provider, never from the app.
+  _Avoid_: search engine, search backend.
+- **Daily limit** (of web search): the most searches in one UTC day, across all Projects. When it is used up, no more searches happen until the count starts anew. It is not a provider's plan or credits.
+  _Avoid_: quota, rate limit.
 - **Queue** (a tab of Dispatch): the tasks waiting for a worker and why, who is running on which account, and how many waited over the last hours. **Pause** starts no new worker, for one project or all; running workers carry on. **Workers at once** is the most a project runs at the same time.
   _Avoid_: backlog (that is issues), pipeline, scheduler, concurrency.
 - **Cost** (a worker's tab): what each message to the worker cost, step by step to the total, split into Output, New input, Cache writes and Cache reads. A model without a known price says so and is left out of the sum.

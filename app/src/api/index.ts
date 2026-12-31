@@ -38,6 +38,7 @@ export * from "./sideChats";
 export * from "./systemHealth";
 export * from "./pairing";
 export * from "./audit";
+export * from "./webSearch";
 
 import { agentsApi } from "./agents";
 import { projectsApi } from "./projects";
@@ -71,6 +72,7 @@ import { sideChatsApi } from "./sideChats";
 import { systemHealthApi } from "./systemHealth";
 import { pairingApi } from "./pairing";
 import { auditApi } from "./audit";
+import { webSearchApi } from "./webSearch";
 
 export const api = {
   ...agentsApi,
@@ -105,4 +107,5 @@ export const api = {
   ...systemHealthApi,
   ...pairingApi,
   ...auditApi,
+  ...webSearchApi,
 };
