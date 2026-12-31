@@ -54,7 +54,7 @@ fn state_str(s: CurationState) -> &'static str {
 }
 
 const SELECT: &str = "SELECT id, action, keys, keep, text, why, state, created_at, decided_at, \
-                      decided_by FROM memory_curation";
+                      decided_by, edited_by, revise_error FROM memory_curation";
 
 fn item_from_row(r: &Row) -> rusqlite::Result<CurationItem> {
     Ok(CurationItem {
@@ -73,6 +73,9 @@ fn item_from_row(r: &Row) -> rusqlite::Result<CurationItem> {
         created_at: r.get(7)?,
         decided_at: r.get(8)?,
         decided_by: r.get(9)?,
+        edited_by: r.get(10)?,
+        revising: false,
+        revise_error: r.get(11)?,
     })
 }
 
@@ -208,7 +211,9 @@ impl Store {
     }
 
     /// Records a run: its proposals take the place of the ones still
-    /// waiting. `texts` is what the memories said when it read them, by key,
+    /// waiting, except a charter the user has worked on: that one stays, and
+    /// the run's own is left out, unless the charter in force changed since.
+    /// `texts` is what the memories said when it read them, by key,
     /// with the charter under an empty one. Returns the proposals with their
     /// ids.
     pub fn record_curation(
@@ -222,13 +227,29 @@ impl Store {
         self.write(|tx, _| {
             row(tx, project_id)?;
             let now = now_rfc3339();
+            let edited: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT id, read_texts FROM memory_curation
+                     WHERE project_id = ?1 AND state = 'proposed' AND action = 'charter'
+                         AND edited_by IS NOT NULL",
+                    [project_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let kept = edited.and_then(|(id, read)| {
+                let read: BTreeMap<String, String> = serde_json::from_str(&read?).ok()?;
+                (read.get("") == texts.get("")).then_some(id)
+            });
             tx.execute(
                 "UPDATE memory_curation SET state = 'lapsed', decided_at = ?2
-                 WHERE project_id = ?1 AND state = 'proposed'",
-                params![project_id, now],
+                 WHERE project_id = ?1 AND state = 'proposed' AND id IS NOT ?3",
+                params![project_id, now, kept],
             )?;
             let mut out = Vec::new();
             for i in items {
+                if kept.is_some() && i.action == CurationAction::Charter {
+                    continue;
+                }
                 let item = CurationItem {
                     id: new_id("mcu"),
                     action: i.action,
@@ -240,6 +261,9 @@ impl Store {
                     created_at: now.clone(),
                     decided_at: None,
                     decided_by: None,
+                    edited_by: None,
+                    revising: false,
+                    revise_error: None,
                 };
                 let charter = (item.action == CurationAction::Charter).then(String::new);
                 let read: BTreeMap<&String, &String> = item
@@ -311,6 +335,27 @@ impl Store {
             )));
         }
         Ok(item)
+    }
+
+    /// Changes a waiting proposal's text, unless `text` is none, and records
+    /// who did and what went wrong. Whether it still waited.
+    pub fn edit_curation(
+        &self,
+        project_id: &str,
+        id: &str,
+        text: Option<&str>,
+        by: &str,
+        error: Option<&str>,
+    ) -> Result<bool> {
+        self.write(|tx, _| {
+            let n = tx.execute(
+                "UPDATE memory_curation
+                 SET text = COALESCE(?3, text), edited_by = ?4, revise_error = ?5
+                 WHERE project_id = ?1 AND id = ?2 AND state = 'proposed'",
+                params![project_id, id, text, by, error],
+            )?;
+            Ok(n > 0)
+        })
     }
 
     pub fn decide_curation(

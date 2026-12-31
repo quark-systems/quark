@@ -374,6 +374,16 @@ pub struct CurationItem {
     pub decided_at: Option<String>,
     /// `curator` when automatic archiving applied it.
     pub decided_by: Option<String>,
+    /// Who last changed the proposed text, or asked an agent to. A run of
+    /// the curator leaves such a proposal waiting.
+    #[serde(default)]
+    pub edited_by: Option<String>,
+    /// Whether an agent is revising the text now.
+    #[serde(default)]
+    pub revising: bool,
+    /// Why the last revision by an agent changed nothing.
+    #[serde(default)]
+    pub revise_error: Option<String>,
 }
 
 /// What every session of a Project is told first.
@@ -423,6 +433,20 @@ pub struct DecideCuration {
     pub accept: Vec<String>,
     #[serde(default)]
     pub decline: Vec<String>,
+}
+
+/// Change the text of a charter the curator proposes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct EditCuration {
+    /// Markdown, at most 8 KB.
+    pub text: String,
+}
+
+/// Ask an agent to revise a charter the curator proposes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ReviseCuration {
+    /// What to change, in the user's words.
+    pub note: String,
 }
 
 /// Where the memories in force stand on a map of what they say. Both ways

@@ -1298,8 +1298,31 @@ test("memory: the atlas, the river, a memory's lineage, the curator's proposals 
   await curator.getByTestId("curation-supersede").getByRole("button", { name: "Accept" }).click();
   await expect(curator.getByTestId("curation-supersede")).toHaveCount(0);
   await curator.getByTestId("curation-expire").getByRole("button", { name: "Decline" }).click();
-  await curator.getByTestId("curation-charter").getByRole("button", { name: "Accept" }).click();
+  // The charter is revised by an agent, then by hand, before it is accepted.
+  const proposed = curator.getByTestId("curation-charter");
+  const ask = async (note: string) => {
+    await proposed.getByRole("button", { name: "Ask for changes" }).click();
+    await proposed.getByLabel("What to change").fill(note);
+    await proposed.getByRole("button", { name: "Ask agent" }).click();
+    await expect(proposed).toContainText("An agent is revising it");
+    await expect(proposed.getByRole("button", { name: "Accept" })).toBeDisabled();
+  };
+  await ask("fail");
+  await expect(proposed).toContainText("The agent changed nothing.");
+  await ask("Name the port.");
+  await expect(proposed.locator("p", { hasText: "Name the port." })).toBeVisible();
+  await expect(proposed).not.toContainText("The agent changed nothing.");
+  await proposed.getByRole("button", { name: "Edit" }).click();
+  await proposed.getByLabel("Proposed charter").fill("Run the **gates** on port 4111.");
+  await proposed.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(proposed).toContainText("Run the gates on port 4111.");
+  await expect(page.getByTestId("memory-view-curator")).toHaveText("Curator 1");
+  await proposed.getByRole("button", { name: "Edit" }).click();
+  await proposed.getByLabel("Proposed charter").fill("Run the **gates** first.");
+  await proposed.getByRole("button", { name: "Save and accept" }).click();
+  await expect(proposed).toHaveCount(0);
   const charter = curator.getByTestId("memory-charter");
+  await expect(charter).toContainText("Run the gates first.");
   await expect(charter.locator("strong")).toHaveText("gates");
   await charter.getByRole("button", { name: "Edit" }).click();
   await charter.getByLabel("Charter").fill("Run the gates twice.");

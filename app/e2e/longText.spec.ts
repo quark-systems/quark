@@ -63,7 +63,8 @@ for (const width of [1400, 1024]) test(`long text stays inside its box at ${widt
   const topic = "iris-gateway-agentic-presign-route-release-and-rollout-to-development";
   await page.request.post(`${DAEMON}/mock/projects/longtext/memory/curated`, { data: {
     memories: [0, 3, 9].map((days) => ({ key: `the-iris-gateway-presign-route-needs-a-bearer-token-${width}-${days}`, value: `${topic} `.repeat(4), topic: `${topic}-${days}`, days })),
-    items: [{ action: "expire", keys: [`the-iris-gateway-presign-route-needs-a-bearer-token-${width}-9`], why: `${topic} `.repeat(4) }],
+    items: [{ action: "expire", keys: [`the-iris-gateway-presign-route-needs-a-bearer-token-${width}-9`], why: `${topic} `.repeat(4) },
+      { action: "charter", text: `${topic} `.repeat(4), why: `${topic} `.repeat(4), edited_by: "matt", revise_error: `No agent could revise it: ${topic}` }],
   } });
   await open(page, "#/p/longtext/memory");
   for (const [view, ready] of [["atlas", "atlas-topic"], ["river", "memory-river"], ["curator", "memory-curator"]]) {

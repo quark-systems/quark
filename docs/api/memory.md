@@ -63,6 +63,8 @@ It gathers the memories that read alike and the ones that faded, and asks the ha
 | `graduate` | asks the coordinator for a pull request to the repo's docs; the memory stays until that merged and `forget_memory` says where it went |
 | `charter` | writes the charter |
 
+A proposed charter can be changed before it is accepted: the user edits its text, or says what to change and the same harness, in a session that can only read, writes a new version. The proposal then waits for the user again. While an agent is revising it (`revising`) it can only be declined; `revise_error` says why a revision came to nothing. The next run leaves a charter the user has worked on (`edited_by`) waiting instead of replacing it, unless the charter in force changed since.
+
 It also fills in the topic of memories that have none. Nothing else changes until the user decides, a change they declined is not proposed again, and standing rules (`quark-rule-…`) are left alone. With `auto_archive` on, `supersede` and `expire` are carried out at once; both can be undone from the archive. When no agent answers, it proposes only near-copies and long-past snapshots.
 
 ## Routes
@@ -83,6 +85,8 @@ It also fills in the topic of memories that have none. Nothing else changes unti
 | `PATCH .../memory/curator` | sets `enabled` or `auto_archive` | |
 | `POST .../memory/curator/run` | runs it now, in the background | `beads.changed` when done |
 | `POST .../memory/curator/decide` | accepts and declines proposals by id; one whose memories, or charter, changed since the curator read them lapses with `memory_changed` | `beads.changed` |
+| `PATCH .../memory/curator/proposals/{item_id}` | changes the `text` of a proposed charter | `beads.changed` |
+| `POST .../memory/curator/proposals/{item_id}/revise` | asks an agent to revise a proposed charter as `note` says, in the background | `beads.changed` when done |
 | `PUT .../memory/charter` | writes the charter; empty removes it | `beads.changed` |
 | `GET /v1/projects/{id}/memory` | the entries in the Project repo's `memory/`, each with the commit that added it | |
 | `GET .../memory/commits/{commit}` | shows that commit | |
