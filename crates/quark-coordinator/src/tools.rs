@@ -182,6 +182,20 @@ pub enum ToolCall {
     /// one that does not exist, or that a worker only mentioned. Nothing
     /// changes on the forge.
     RemovePullRequest { url: String, reason: String },
+    /// Merge a pull request the user asked to merge. `said` quotes the
+    /// user's own words, which Quark looks for in what they wrote. `head`
+    /// goes on with that ask on a head reworked to resolve a conflict, once
+    /// the coordinator has looked at it. `cancel`
+    /// calls off a merge asked for earlier.
+    MergePullRequest {
+        url: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        said: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cancel: bool,
+    },
     /// Release a new head of a pull request Quark saw as a draft, so
     /// standing approval may merge it by itself again. `head` names
     /// the head that was looked at; a further push is held again.
@@ -445,6 +459,7 @@ impl ToolCall {
             ToolCall::Cancel { .. } => "cancel",
             ToolCall::Clear { .. } => "clear",
             ToolCall::RemovePullRequest { .. } => "remove_pull_request",
+            ToolCall::MergePullRequest { .. } => "merge_pull_request",
             ToolCall::ReleaseMerge { .. } => "release_merge",
             ToolCall::AskUser { .. } => "ask_user",
             ToolCall::WithdrawDecision { .. } => "withdraw_decision",
@@ -693,6 +708,21 @@ impl ToolCall {
             ToolCall::RemovePullRequest { url, reason } => {
                 blank("url", url)?;
                 blank("reason", reason)
+            }
+            ToolCall::MergePullRequest {
+                url,
+                said,
+                head,
+                cancel,
+            } => {
+                blank("url", url)?;
+                if *cancel {
+                    return Ok(());
+                }
+                match head {
+                    Some(head) => blank("head", head),
+                    None => blank("said", said),
+                }
             }
             ToolCall::ReleaseMerge { url, head } => {
                 blank("url", url)?;
@@ -1150,6 +1180,19 @@ pub fn catalog() -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
+            name: "merge_pull_request",
+            description: "Merge a pull request because the user asked for it, in a message to you or by answering a decision that names it. This is how you merge: never `gh pr merge`, never a push. `said` quotes the user's own words, word for word, and Quark checks that they wrote them in the last day; you never decide a merge yourself. Quark brings the branch up to date, waits for its checks and merges it, or wakes you with what stands in the way; a conflict goes to its worker to resolve. The ask covers the change as it is now: if a different change is pushed before it merges, Quark stops and wakes you. When that change was made to resolve a conflict, look at it yourself, and if it is still what the user asked for, call this again with `head` to finish the merge. Set `cancel` when the user takes the ask back.",
+            input_schema: object(
+                json!({
+                    "url": text("The pull request's full URL, as the Project lists it."),
+                    "said": text("The user's words asking for the merge, quoted exactly. Leave out only with `head` or `cancel`."),
+                    "head": text("Only to go on after a conflict was resolved: the head commit you looked at, as the wake names it."),
+                    "cancel": {"type": "boolean", "description": "Call off a merge the user asked for earlier."}
+                }),
+                &["url"],
+            ),
+        },
+        ToolSpec {
             name: "release_merge",
             description: "Release a new head of a pull request Quark saw as a draft, so standing approval may merge it by itself again. Use it only after looking at that head yourself: give the pull request's full URL and the head (commit) it is on now, exactly as the hold names it. It releases only that head; a further push is held again. A pull request the user merges by hand needs no release.",
             input_schema: object(
@@ -1579,6 +1622,9 @@ mod tests {
             "clear" => json!({"task": "t1", "reason": "r", "discard": true}),
             "remove_pull_request" => {
                 json!({"url": "https://github.com/o/r/pull/226", "reason": "another repo's"})
+            }
+            "merge_pull_request" => {
+                json!({"url": "https://github.com/o/r/pull/226", "said": "merge it"})
             }
             "release_merge" => {
                 json!({"url": "https://github.com/o/r/pull/226", "head": "abc123"})

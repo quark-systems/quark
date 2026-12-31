@@ -37,6 +37,16 @@
 //! [`RETRY_AFTER`], doubling up to [`RETRY_MAX`], and from the
 //! [`QUIET_TRIES`]th try that ends this way it is logged as a warning.
 //!
+//! The user can also ask the coordinator to merge one pull request
+//! ([`request_merge`]). It is then merged here like one under standing
+//! approval, but as the user's own merge: no cooldown, review or worker
+//! message holds it. The ask covers the head it was made for and the same
+//! change brought up to date; a different change, or a lasting refusal, ends
+//! it and wakes the coordinator.
+//!
+//! A merge refused because the change conflicts with its base asks the pull
+//! request's worker to resolve it, once per head.
+//!
 //! An open pull request that conflicts with its base or has a failed check
 //! cannot merge until someone acts, so its worker is told, once per head.
 
@@ -285,6 +295,7 @@ impl PrCenter {
         self.tell_workers().await;
         self.retargets().await;
         self.bases_closed().await;
+        self.merge_requests().await;
         self.standing_approval().await;
     }
 
@@ -998,6 +1009,17 @@ impl PrCenter {
                 {
                     Ok(()) => {
                         tracing::info!(pr = %pr.url, problem, "told the worker");
+                        if problem == "conflict" {
+                            let (store, id) = (self.store.clone(), pr.id.clone());
+                            let head = pr.head_sha.clone().unwrap_or_default();
+                            let marked = tokio::task::spawn_blocking(move || {
+                                store.mark_conflict_told(&id, &head)
+                            })
+                            .await;
+                            if !matches!(marked, Ok(Ok(()))) {
+                                tracing::warn!(pr = %pr.url, "conflict not marked told");
+                            }
+                        }
                         self.flagged.lock().unwrap().insert(key);
                     }
                     Err(e) => tracing::warn!(pr = %pr.url, error = %e, "worker not told"),
@@ -1087,9 +1109,29 @@ impl PrCenter {
         // base branch in this pass: ten heads waiting on one red base
         // cost one question, not ten.
         let mut base_clear: HashMap<(String, String, String), bool> = HashMap::new();
+        let requested: HashMap<String, String> = {
+            let store = self.store.clone();
+            match tokio::task::spawn_blocking(move || store.active_merge_requests()).await {
+                Ok(Ok(list)) => list
+                    .into_iter()
+                    .map(|r| (r.pull_request_id, r.requested_at))
+                    .collect(),
+                Ok(Err(e)) => {
+                    tracing::error!(error = %e, "reading merge requests failed");
+                    return;
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "merge request read panicked");
+                    return;
+                }
+            }
+        };
         for owner in ready {
             let pr = &owner.pull_request;
-            if crate::review_loop::holds(&self.store, pr).await {
+            // The user asked for this merge: like their own merge click,
+            // none of the holds below apply.
+            let asked = requested.get(&pr.id);
+            if asked.is_none() && crate::review_loop::holds(&self.store, pr).await {
                 self.clear_wait(&pr.id).await;
                 continue;
             }
@@ -1097,7 +1139,7 @@ impl PrCenter {
             // head for the Project's minutes, or an early answer from
             // its named reviewer. A person's own merge click never
             // goes through here, so it is not held.
-            if !self.cooldown_open(&owner).await {
+            if asked.is_none() && !self.cooldown_open(&owner).await {
                 continue;
             }
             // A pull request Quark saw as a draft merges by itself
@@ -1105,14 +1147,14 @@ impl PrCenter {
             // the same change (a rebase), or at a head the
             // coordinator released. A person's own merge click never
             // goes through here, so it is not held.
-            if !self.approved_head_open(&owner).await {
+            if asked.is_none() && !self.approved_head_open(&owner).await {
                 continue;
             }
             // An automatic merge waits while the worker still has a message
             // from the coordinator or a person unanswered, or local commits
             // past the head. A person's own Merge click never goes through
             // here, so it is not held.
-            if !self.holds_merge(&owner).await {
+            if asked.is_none() && !self.holds_merge(&owner).await {
                 // A hold records itself over a rate-limit wait, keeping
                 // the hold's start; clearing first would restart it.
                 continue;
@@ -1123,7 +1165,14 @@ impl PrCenter {
             if self.current_wait_kind(&pr.id).await == Some(MergeWaitKind::RateLimited) {
                 self.clear_wait(&pr.id).await;
             }
-            let key = (pr.id.clone(), pr.head_sha.clone().unwrap_or_default());
+            // Each ask gets its own first try, also of a head that standing
+            // approval or an earlier ask was refused on.
+            let mut tried = pr.head_sha.clone().unwrap_or_default();
+            if let Some(at) = asked {
+                tried.push_str(" asked ");
+                tried.push_str(at);
+            }
+            let key = (pr.id.clone(), tried);
             let (tries, was_main_failing) = {
                 let mut attempted = self.attempted.lock().unwrap();
                 let (tries, main_failing) = match attempted.get(&key) {
@@ -1212,14 +1261,14 @@ impl PrCenter {
                     }
                 }
             }
-            tracing::info!(pr = %pr.url, "merging under standing approval");
+            tracing::info!(pr = %pr.url, asked = asked.is_some(), "merging without a click");
             let e = match merge(
                 &self.store,
                 self.engine.as_ref(),
                 self.forge.as_ref(),
                 &owner,
                 None,
-                false,
+                asked.is_some(),
             )
             .await
             {
@@ -1283,6 +1332,28 @@ impl PrCenter {
             }
             if !ends_on_its_own(&e) {
                 tracing::warn!(pr = %pr.url, error = %e, "standing approval merge refused");
+                if asked.is_some() && e.to_string().contains(RESOLVING) {
+                    // Its worker is on it: the ask stands, and the next head
+                    // is merged or judged a different change.
+                    self.tell_request(
+                        &owner,
+                        &format!(
+                            "the merge the user asked for waits: {e}. Leave it to the worker: \
+                             once it pushes, Quark merges the same change, or wakes you if the \
+                             change is different"
+                        ),
+                    )
+                    .await;
+                } else if asked.is_some() {
+                    self.end_request(
+                        &owner,
+                        &format!(
+                            "the merge the user asked for did not go through: {e}. Quark will not \
+                             try it again by itself: get what it names fixed, or tell the user"
+                        ),
+                    )
+                    .await;
+                }
                 continue;
             }
             let tries = tries + 1;
@@ -1295,6 +1366,16 @@ impl PrCenter {
                     main_failing: false,
                 },
             );
+            if tries == QUIET_TRIES && asked.is_some() {
+                self.tell_request(
+                    &owner,
+                    &format!(
+                        "the merge the user asked for has not gone through after {tries} tries: \
+                         {e}. Quark keeps trying; tell the user what stands in its way"
+                    ),
+                )
+                .await;
+            }
             if tries < QUIET_TRIES {
                 tracing::info!(
                     pr = %pr.url,
@@ -1310,6 +1391,158 @@ impl PrCenter {
                     retry_in_s = wait.as_secs(),
                     "standing approval merge keeps ending without a merge"
                 );
+            }
+        }
+    }
+
+    /// Checks each merge the user asked for against the pull request as it is
+    /// now. A head that is the same change (one Quark brought up to date, or
+    /// a clean rebase by its worker) takes the ask over; a different change
+    /// ends it, because the user has not seen that change.
+    async fn merge_requests(&self) {
+        let store = self.store.clone();
+        let list = match tokio::task::spawn_blocking(move || {
+            store
+                .active_merge_requests()?
+                .into_iter()
+                .map(|r| Ok((store.pull_request_owner(&r.pull_request_id)?, r)))
+                .collect::<Result<Vec<_>, StoreError>>()
+        })
+        .await
+        {
+            Ok(Ok(l)) => l,
+            Ok(Err(e)) => {
+                tracing::error!(error = %e, "listing merge requests failed");
+                return;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "merge request listing panicked");
+                return;
+            }
+        };
+        for (owner, req) in list {
+            let pr = &owner.pull_request;
+            if pr.state == PullRequestState::Merged {
+                self.drop_request(&pr.id).await;
+                continue;
+            }
+            if pr.state == PullRequestState::Closed {
+                self.end_request(
+                    &owner,
+                    "the user asked to merge it, but it was closed without merging",
+                )
+                .await;
+                continue;
+            }
+            let Some(head) = pr.head_sha.as_deref() else {
+                continue;
+            };
+            if head == req.head_sha {
+                if req.patch_id.is_none() {
+                    if let Some(patch) = self.patch_id_for(&pr.url, head).await {
+                        self.move_request(&pr.id, head, Some(patch)).await;
+                    }
+                }
+                continue;
+            }
+            let store = self.store.clone();
+            let (url, now) = (pr.url.clone(), head.to_string());
+            let chain = tokio::task::spawn_blocking(move || store.rebased_from(&url, &now)).await;
+            let Ok(Ok(chain)) = chain else {
+                tracing::warn!(pr = %pr.url, "rebase chain not read; the merge waits");
+                continue;
+            };
+            if chain.contains(&req.head_sha) {
+                // Brought up to date by Quark; its content id is read anew.
+                let patch = self.patch_id_for(&pr.url, head).await;
+                self.move_request(&pr.id, head, patch).await;
+                continue;
+            }
+            if req.patch_id.is_some() {
+                let (diff, cut) = match self.forge.diff(&pr.url).await {
+                    Ok(d) => d,
+                    // Not a different change, only unread: ask next pass.
+                    Err(e) => {
+                        tracing::warn!(pr = %pr.url, error = %e, "diff not read; the merge waits");
+                        continue;
+                    }
+                };
+                let patch = (!cut).then(|| crate::review_loop::patch::id(&diff));
+                if patch.is_some() && patch == req.patch_id {
+                    self.move_request(&pr.id, head, patch).await;
+                    continue;
+                }
+            }
+            let (store, id, was) = (self.store.clone(), pr.id.clone(), req.head_sha.clone());
+            let told = tokio::task::spawn_blocking(move || store.conflict_told(&id, &was)).await;
+            let next = match told {
+                Ok(Ok(true)) => changed_by_a_conflict(head),
+                Ok(Ok(false)) => ASK_AGAIN.to_string(),
+                // Unread, not unasked: say it right next pass.
+                _ => continue,
+            };
+            self.end_request(
+                &owner,
+                &format!(
+                    "the user asked to merge it at {}, and a different change was pushed since, \
+                     so Quark has not merged it: it is on {head} now. {next}",
+                    req.head_sha
+                ),
+            )
+            .await;
+        }
+    }
+
+    async fn move_request(&self, id: &str, head: &str, patch: Option<String>) {
+        let store = self.store.clone();
+        let (id, head) = (id.to_string(), head.to_string());
+        let moved = tokio::task::spawn_blocking(move || {
+            store.move_merge_request(&id, &head, patch.as_deref())
+        })
+        .await;
+        if !matches!(moved, Ok(Ok(()))) {
+            tracing::warn!("merge request not updated");
+        }
+    }
+
+    async fn drop_request(&self, id: &str) {
+        let store = self.store.clone();
+        let id = id.to_string();
+        let ended = tokio::task::spawn_blocking(move || store.end_merge_request(&id)).await;
+        if !matches!(ended, Ok(Ok(_))) {
+            tracing::warn!("merge request not ended");
+        }
+    }
+
+    /// Ends the merge the user asked for and wakes the coordinator with why.
+    /// A telling that fails leaves the request, so the next pass tells it.
+    async fn end_request(&self, owner: &PrOwner, reason: &str) {
+        if self.tell_request(owner, reason).await {
+            self.drop_request(&owner.pull_request.id).await;
+        }
+    }
+
+    /// Wakes the coordinator about a merge the user asked for.
+    async fn tell_request(&self, owner: &PrOwner, reason: &str) -> bool {
+        let pr = &owner.pull_request;
+        let store = self.store.clone();
+        let project_id = pr.project_id.clone();
+        let root = tokio::task::spawn_blocking(move || store.get_project(&project_id))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|p| p.workspace_path);
+        let Some(root) = root else { return false };
+        let ws = WorkspaceRef {
+            project_id: pr.project_id.clone(),
+            root: root.into(),
+        };
+        let task = owner.task.as_ref().map(|t| t.engine_id.as_str());
+        match self.engine.merge_held(&ws, task, &pr.url, reason).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(pr = %pr.url, error = %e, "coordinator not told of an asked merge");
+                false
             }
         }
     }
@@ -1820,7 +2053,11 @@ impl PrCenter {
             return false;
         };
         if tell {
-            match self.engine.merge_held(&ws, &task, &pr.url, &reason).await {
+            match self
+                .engine
+                .merge_held(&ws, Some(&task), &pr.url, &reason)
+                .await
+            {
                 Ok(()) => {
                     let store = self.store.clone();
                     let id = pr.id.clone();
@@ -2075,7 +2312,11 @@ impl PrCenter {
                      worktree by hand if it matters.",
                     pr.url
                 );
-                match self.engine.merge_held(&ws, &task, &pr.url, &reason).await {
+                match self
+                    .engine
+                    .merge_held(&ws, Some(&task), &pr.url, &reason)
+                    .await
+                {
                     Ok(()) => {
                         let store = self.store.clone();
                         let id = pr.id.clone();
@@ -2113,7 +2354,11 @@ impl PrCenter {
             found.reasons().join("; ")
         );
         if report {
-            match self.engine.merge_held(&ws, &task, &pr.url, &reason).await {
+            match self
+                .engine
+                .merge_held(&ws, Some(&task), &pr.url, &reason)
+                .await
+            {
                 Ok(()) => {
                     let store = self.store.clone();
                     let id = pr.id.clone();
@@ -2157,7 +2402,7 @@ impl PrCenter {
         );
         if self
             .engine
-            .merge_held(ws, task, &pr.url, &reason)
+            .merge_held(ws, Some(task), &pr.url, &reason)
             .await
             .is_ok()
         {
@@ -2179,7 +2424,11 @@ impl PrCenter {
              The merge is not held for them, but they do not land with it.",
             pr.url
         );
-        match self.engine.merge_held(ws, task, &pr.url, &reason).await {
+        match self
+            .engine
+            .merge_held(ws, Some(task), &pr.url, &reason)
+            .await
+        {
             Ok(()) => {
                 self.mentioned_uncommitted.lock().unwrap().insert(key);
                 true
@@ -2300,7 +2549,7 @@ impl PrCenter {
                                 );
                                 match self
                                     .engine
-                                    .merge_held(&ws, &task, &owner.pull_request.url, &reason)
+                                    .merge_held(&ws, Some(&task), &owner.pull_request.url, &reason)
                                     .await
                                 {
                                     Ok(()) => {
@@ -2351,7 +2600,7 @@ impl PrCenter {
                             );
                             let _ = self
                                 .engine
-                                .merge_held(&ws, &task, &owner.pull_request.url, &reason)
+                                .merge_held(&ws, Some(&task), &owner.pull_request.url, &reason)
                                 .await;
                             // Even if the telling failed, do not keep
                             // the task open for good.
@@ -3261,20 +3510,70 @@ pub fn review_message(pr: &PullRequest, r: &Review) -> String {
     )
 }
 
+/// What a refused merge says when its worker is resolving the conflict.
+const RESOLVING: &str = "Its worker was asked to resolve the conflicts and push";
+
+/// What a worker is told to do about its pull request's conflicts. It merges
+/// the base in rather than rebasing: many workers may not force-push (on Quark
+/// Cloud, Kiro's rules deny it), and a branch that merged its base in is
+/// brought up to date by a merge from then on.
+fn conflict_message(url: &str, base: &str) -> String {
+    format!(
+        "Your pull request {url} has merge conflicts with {base}. Fetch the latest \
+         {base} from the remote that hosts the pull request, merge it into your branch, \
+         resolve the conflicts, commit and push the same branch. Do not rebase or force-push."
+    )
+}
+
+/// Asks the pull request's worker to resolve the conflict a merge of its
+/// current head was refused for, once per head, and says what happens next.
+/// The forge may call that head mergeable, so nothing else would ask.
+async fn ask_to_resolve(
+    store: &Arc<Store>,
+    engine: &dyn EngineAdapter,
+    pr: &PullRequest,
+    target: Option<(WorkspaceRef, String)>,
+) -> &'static str {
+    const NOBODY: &str = "No worker could be asked to resolve it: ask the coordinator to start \
+                          a task that rebases it and resolves the conflicts";
+    let (Some((ws, task)), Some(head)) = (target, pr.head_sha.clone()) else {
+        return NOBODY;
+    };
+    let told = {
+        let (store, id, head) = (store.clone(), pr.id.clone(), head.clone());
+        tokio::task::spawn_blocking(move || store.conflict_told(&id, &head)).await
+    };
+    if matches!(told, Ok(Ok(true))) {
+        return RESOLVING;
+    }
+    let message = conflict_message(&pr.url, pr.base_ref.as_deref().unwrap_or("its base branch"));
+    let start_id = crate::generation_recorder::note_quark_start(
+        store.clone(),
+        ws.project_id.clone(),
+        task.clone(),
+        "pr_center",
+        quark_systems::GenerationCause::Wake,
+    )
+    .await;
+    if let Err(e) = engine.send_message(&ws, &task, &message, start_id).await {
+        tracing::warn!(pr = %pr.url, error = %e, "worker not asked to resolve a conflict");
+        return NOBODY;
+    }
+    let (store, id) = (store.clone(), pr.id.clone());
+    let marked = tokio::task::spawn_blocking(move || store.mark_conflict_told(&id, &head)).await;
+    if !matches!(marked, Ok(Ok(()))) {
+        tracing::warn!(pr = %pr.url, "conflict not marked told");
+    }
+    RESOLVING
+}
+
 /// What stands in `pr`'s way, and the steering message that says so. A
 /// conflict comes first: checks do not run on a conflicted head.
 fn worker_problem(pr: &PullRequest) -> Option<(&'static str, String)> {
     let url = &pr.url;
     let base = pr.base_ref.as_deref().unwrap_or("its base branch");
     if pr.mergeable == Mergeability::Conflicting {
-        return Some((
-            "conflict",
-            format!(
-                "Your pull request {url} has merge conflicts with {base}. Fetch the latest \
-                 {base} from the remote that hosts the pull request, rebase onto it, resolve \
-                 the conflicts, and force-push the same branch with a lease."
-            ),
-        ));
+        return Some(("conflict", conflict_message(url, base)));
     }
     if pr.checks_state == ChecksState::Failing {
         return Some((
@@ -3332,7 +3631,8 @@ pub fn retarget_message(url: &str, base: &str, default_branch: &str) -> String {
     format!(
         "Your pull request {url} targets {base}, whose own pull request has already merged. \
          Merged as it is, its change lands on {base} and never reaches {default_branch}. \
-         Rebase it onto the latest {default_branch}, force-push the same branch with a lease, \
+         Merge the latest {default_branch} into it, resolve any conflicts, push the same branch \
+         (no force-push is needed), \
          and change its base to {default_branch} (gh pr edit {url} --base {default_branch})."
     )
 }
@@ -3628,6 +3928,114 @@ enum Target {
     Untasked(WorkspaceRef),
 }
 
+/// What the coordinator does about a change the user has not seen.
+const ASK_AGAIN: &str = "Look at what changed, then ask the user with `ask_user`, naming the \
+                         pull request, whether to merge the new version, and quote their answer \
+                         to `merge_pull_request`";
+
+/// What the coordinator does about a change made to resolve a conflict: it
+/// checks the change and finishes the merge the user asked for.
+fn changed_by_a_conflict(head: &str) -> String {
+    format!(
+        "It had a conflict to resolve, so look at what changed: if it only resolves that and is \
+         still the change the user asked for, call `merge_pull_request` with `head` {head} to \
+         go on. If it does more, ask the user with `ask_user`, naming the pull request, first"
+    )
+}
+
+/// Takes the user's ask, passed on by the coordinator, to merge `pr`. `said`
+/// is the user's own words; without a message or answer of theirs that holds
+/// them, nothing is merged. An ask covers one change, with one exception: when
+/// the change had to be reworked to resolve a conflict, the coordinator looks
+/// at the result and goes on with the same ask by naming the head it looked at
+/// (`reviewed`). What to tell the coordinator, or why not.
+pub fn request_merge(
+    store: &Store,
+    pr: &PullRequest,
+    said: &str,
+    reviewed: Option<&str>,
+) -> Result<Result<String, String>, StoreError> {
+    let url = &pr.url;
+    match pr.state {
+        PullRequestState::Open => {}
+        PullRequestState::Draft => {
+            return Ok(Err(format!(
+                "{url} is still a draft: have its worker mark it ready for review first"
+            )))
+        }
+        s => return Ok(Err(format!("{url} is already {}", s.as_str()))),
+    }
+    let Some(head) = pr.head_sha.as_deref() else {
+        return Ok(Err(format!(
+            "Quark has not read {url} yet: try again in a minute"
+        )));
+    };
+    let before = store.merge_request(&pr.id)?;
+    let (ask, said) = if let Some(reviewed) = reviewed {
+        if reviewed != head {
+            return Ok(Err(format!(
+                "{url} is on {head}, not {reviewed}: look at the head it is on now"
+            )));
+        }
+        let Some(before) = before.filter(|b| !b.cancelled) else {
+            return Ok(Err(format!(
+                "the user has no ask to merge {url} to go on with: quote theirs in `said`"
+            )));
+        };
+        if before.head_sha != head && !store.conflict_told(&pr.id, &before.head_sha)? {
+            return Ok(Err(format!(
+                "the user asked to merge {url} at {}, and it did not change to resolve a \
+                 conflict: ask them with `ask_user`, naming the pull request, whether to merge \
+                 the new version",
+                before.head_sha
+            )));
+        }
+        (before.ask_id, before.said)
+    } else {
+        let Some(ask) = store.user_asked(&pr.project_id, said, url, pr.number)? else {
+            return Ok(Err(format!(
+                "the user has not asked for this in the last day in those words: `said` must \
+                 quote, word for word, their message to you, or their answer to a decision that \
+                 names the pull request. If they did not ask, or wrote it somewhere Quark cannot \
+                 see (the terminal), ask them with `ask_user`, naming {url}"
+            )));
+        };
+        if let Some(before) = before.filter(|b| b.ask_id == ask && b.head_sha != head) {
+            if !store.rebased_from(url, head)?.contains(&before.head_sha) {
+                let next = if !before.cancelled && store.conflict_told(&pr.id, &before.head_sha)? {
+                    changed_by_a_conflict(head)
+                } else {
+                    ASK_AGAIN.to_string()
+                };
+                return Ok(Err(format!(
+                    "that ask was for {url} at {}, and a different change is there now ({head}). \
+                     {next}",
+                    before.head_sha
+                )));
+            }
+        }
+        (ask, said.to_string())
+    };
+    store.request_merge(&pr.id, head, &ask, &said)?;
+    let now = if pr.mergeable == Mergeability::Conflicting {
+        "It conflicts with its base branch now, so its worker is asked to resolve that first."
+    } else {
+        match pr.checks_state {
+            ChecksState::Failing => {
+                "Its checks are failing now, so its worker has to fix them first."
+            }
+            ChecksState::Pending => "Its checks are still running, so it waits for them.",
+            ChecksState::Cancelled => "A check was cancelled, so it waits until that runs again.",
+            ChecksState::Passing | ChecksState::None => "It starts within a minute or so.",
+        }
+    };
+    Ok(Ok(format!(
+        "Quark will merge {url} at {head}, bringing it up to date first if needed. {now} You are \
+         woken when it has merged, or if it cannot merge or its change is replaced; do not check \
+         on it."
+    )))
+}
+
 /// Merges through the engine, making a draft the review loop holds ready first, then reads the result back from the forge.
 /// A person's own merge (`by_hand`) records the decided head as
 /// approved before the guarded merge starts, so a head the merge
@@ -3764,6 +4172,10 @@ pub async fn merge(
         }
     }
     let untasked = matches!(target, Target::Untasked(..));
+    let resolver = match &target {
+        Target::Task(ws, task) => Some((ws.clone(), task.clone())),
+        Target::Untasked(_) => None,
+    };
     let merged = match target {
         Target::Task(ws, task) => {
             engine
@@ -3806,6 +4218,23 @@ pub async fn merge(
             cause: quark_verify::RefusalCause::HeadMoved,
         }
         .into());
+    }
+    if let Err(EngineError::MergeRefused {
+        reason,
+        retry,
+        cause: quark_verify::RefusalCause::Conflict,
+    }) = &merged
+    {
+        // Not when the clone lacks the base's tip: no worker can fix that.
+        if reason.contains(quark_verify::REPLAY_CONFLICT) {
+            let next = ask_to_resolve(store, engine, pr, resolver).await;
+            return Err(EngineError::MergeRefused {
+                reason: format!("{reason}. {next}"),
+                retry: *retry,
+                cause: quark_verify::RefusalCause::Conflict,
+            }
+            .into());
+        }
     }
     merged?;
     if untasked {

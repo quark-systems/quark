@@ -123,6 +123,21 @@ pub struct HoldoutGate {
     pub timeout_s: Option<u64>,
 }
 
+/// How a branch whose commits do not replay onto its base, but whose content
+/// merges cleanly, is brought up to date.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReplayConflict {
+    /// Not at all: report the conflict.
+    #[default]
+    Report,
+    /// Merge the base into the branch.
+    Merge,
+    /// Put the merged content on the base as one commit, for a pull request
+    /// that lands by a rebase merge: the forge replays its commits itself, so
+    /// a merge commit would not help.
+    Squash,
+}
+
 /// Where a Project's changes are verified.
 #[derive(Clone)]
 pub struct PipelineTarget {
@@ -142,6 +157,9 @@ pub struct PipelineTarget {
     /// Push a rebased head to its branch (with a lease on the old head)
     /// before verifying it. Off in shadow mode, where native never writes.
     pub push_rebased: bool,
+    /// What to do when the branch's commits do not replay onto the base one
+    /// by one, but its content merges cleanly.
+    pub on_replay_conflict: ReplayConflict,
     /// Records a rebase Quark is about to push, before the push, so a
     /// crash in between cannot lose that Quark did it. A failure here
     /// stops the push: an unrecorded rebase would read as unpushed work.
@@ -157,6 +175,7 @@ impl std::fmt::Debug for PipelineTarget {
             .field("base", &self.base)
             .field("tip", &self.tip)
             .field("push_rebased", &self.push_rebased)
+            .field("on_replay_conflict", &self.on_replay_conflict)
             .field("on_rebased", &self.on_rebased.is_some())
             .finish()
     }
@@ -327,6 +346,85 @@ impl VerifyPipeline for NativePipeline {
     }
 }
 
+/// How a [`Verdict::conflict`] starts when the change itself conflicts with
+/// its base, rather than the clone lacking the base's tip.
+pub const REPLAY_CONFLICT: &str = "could not rebase onto";
+
+/// Merges `onto` into the change's head in `dir`. Whether it merged cleanly;
+/// when not, `dir` is back on the change's head.
+async fn merge_base_in(t: &PipelineTarget, change: &Change, dir: &Path, onto: &str) -> bool {
+    let message = format!("Merge branch '{}' into {}", t.base, change.branch);
+    let merged = git(
+        dir,
+        &[
+            "-c",
+            "user.name=quark",
+            "-c",
+            "user.email=quark@localhost",
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "--signoff",
+            "-m",
+            &message,
+            onto,
+        ],
+    )
+    .await;
+    if let Err(e) = merged {
+        tracing::debug!(branch = %change.branch, error = %e, "merging the base in conflicts too");
+        let _ = git(dir, &["merge", "--abort"]).await;
+        return false;
+    }
+    tracing::info!(branch = %change.branch, "commits do not replay onto {onto}; merged it in instead");
+    true
+}
+
+/// Brings the change up to date the way [`ReplayConflict`] says. Whether it
+/// did; when not, `dir`'s content is not to be used.
+async fn settle(t: &PipelineTarget, change: &Change, dir: &Path, onto: &str) -> bool {
+    match t.on_replay_conflict {
+        ReplayConflict::Report => false,
+        ReplayConflict::Merge => merge_base_in(t, change, dir, onto).await,
+        ReplayConflict::Squash => {
+            if !merge_base_in(t, change, dir, onto).await {
+                return false;
+            }
+            match squash_onto(change, dir, onto).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(branch = %change.branch, error = %e, "not made one commit");
+                    false
+                }
+            }
+        }
+    }
+}
+
+/// Makes the merged content in `dir` one commit on `onto`, with the messages
+/// of the branch's own commits and the newest one's author.
+async fn squash_onto(change: &Change, dir: &Path, onto: &str) -> Result<()> {
+    let own = format!("{onto}..{}", change.head);
+    let log = |format: &'static str, order: &'static str| {
+        let own = own.clone();
+        async move { git(dir, &["log", "--no-merges", order, format, &own]).await }
+    };
+    let message = log("--format=%B", "--reverse").await?;
+    let authors = log("--format=%an <%ae>", "--date-order").await?;
+    let author = authors
+        .lines()
+        .next()
+        .ok_or_else(|| CoreError::Invalid("the branch has no commits of its own".into()))?;
+    git(dir, &["reset", "--quiet", "--soft", onto]).await?;
+    let author = format!("--author={author}");
+    git(
+        dir,
+        &["commit", "--quiet", "--no-verify", &author, "-m", &message],
+    )
+    .await?;
+    Ok(())
+}
+
 async fn rebase_and_run(
     t: &PipelineTarget,
     change: &Change,
@@ -358,11 +456,16 @@ async fn rebase_and_run(
     }
     if let Err(e) = git(dir, &["rebase", "--quiet", &onto]).await {
         let _ = git(dir, &["rebase", "--abort"]).await;
-        return Ok(Verdict {
-            head: change.head.clone(),
-            stages: Vec::new(),
-            conflict: Some(format!("could not rebase onto {onto}: {e}")),
-        });
+        // A commit that conflicts on its own can still belong to a branch
+        // that merges cleanly: a later commit, or a merge of the base into
+        // the branch, already settled it. The forge calls that mergeable.
+        if !settle(t, change, dir, &onto).await {
+            return Ok(Verdict {
+                head: change.head.clone(),
+                stages: Vec::new(),
+                conflict: Some(format!("{REPLAY_CONFLICT} {onto}: {e}")),
+            });
+        }
     }
     let head = git(dir, &["rev-parse", "HEAD"]).await?;
     if t.push_rebased && head != change.head {

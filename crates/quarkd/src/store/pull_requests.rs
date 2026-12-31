@@ -1713,7 +1713,11 @@ impl Store {
 
     /// Open pull requests of Projects with standing approval that are ready
     /// to merge: not a draft, mergeable, every check passed and no review
-    /// holding them. A cancelled task's pull request waits for a person:
+    /// holding them. Also any the user asked to merge
+    /// ([`Self::request_merge`]) on the head they asked for: like a person's
+    /// own merge click, those need no standing approval and no review. A
+    /// repository without checks has none to pass; but none yet on a head
+    /// Quark just brought up to date means they have not started. A cancelled task's pull request waits for a person:
     /// the cancel said stop, so only someone choosing to merge lands it.
     pub fn standing_approval_ready(&self) -> Result<Vec<PrOwner>> {
         self.standing_approval_list(false)
@@ -1736,13 +1740,21 @@ impl Store {
         let ids: Vec<String> = self.read(|c| {
             let mut stmt = c.prepare(&format!(
                 "SELECT pr.id FROM pull_requests pr JOIN projects p ON p.id = pr.project_id
-                 WHERE p.standing_approval = 1 AND pr.state = 'open'
-                   AND pr.mergeable = 'mergeable' AND pr.checks_state = 'passing'
-                   AND pr.review_decision IN ('approved', 'none')
-                   AND pr.task_id IS NOT NULL {sync_error}
-                   AND (pr.default_branch IS NULL OR pr.base_ref IS NULL OR {})
-                   AND NOT EXISTS (SELECT 1 FROM tasks t
-                       WHERE t.id = pr.task_id AND t.state = 'cancelled')
+                 LEFT JOIN pr_merge_requests mr ON mr.pull_request_id = pr.id
+                      AND mr.active = 1 AND mr.head_sha = pr.head_sha
+                 WHERE pr.state = 'open' AND pr.mergeable = 'mergeable' {sync_error}
+                   AND ((mr.pull_request_id IS NOT NULL
+                         AND (pr.checks_state = 'passing'
+                              OR (pr.checks_state = 'none' AND NOT EXISTS (
+                                  SELECT 1 FROM pr_merge_waits w
+                                  WHERE w.pull_request_id = pr.id
+                                    AND w.kind = 'brought_up_to_date'))))
+                     OR (p.standing_approval = 1 AND pr.checks_state = 'passing'
+                         AND pr.review_decision IN ('approved', 'none')
+                         AND pr.task_id IS NOT NULL
+                         AND (pr.default_branch IS NULL OR pr.base_ref IS NULL OR {})
+                         AND NOT EXISTS (SELECT 1 FROM tasks t
+                             WHERE t.id = pr.task_id AND t.state = 'cancelled')))
                  ORDER BY pr.created_at, pr.id",
                 is_target!("pr")
             ))?;

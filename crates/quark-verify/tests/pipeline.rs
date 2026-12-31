@@ -5,7 +5,9 @@ use std::process::Command;
 
 use quark_core::verify::{Change, GateStage, VerifyPipeline};
 use quark_core::ProjectId;
-use quark_verify::{CheckGate, HoldoutGate, NativePipeline, PipelineTarget, RepoGates};
+use quark_verify::{
+    CheckGate, HoldoutGate, NativePipeline, PipelineTarget, ReplayConflict, RepoGates,
+};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -104,6 +106,7 @@ fn target(f: &Fixture, gates: RepoGates) -> PipelineTarget {
         tip: None,
         gates,
         push_rebased: false,
+        on_replay_conflict: ReplayConflict::Report,
         on_rebased: None,
     }
 }
@@ -274,6 +277,118 @@ async fn a_conflicting_rebase_is_reported() {
         .unwrap()
         .contains("could not rebase onto origin/main"));
     assert_eq!(git(&f.checkout, &["worktree", "list"]).lines().count(), 1);
+}
+
+/// The branch changed a line main also changed, then merged main in and
+/// settled it: the forge calls it mergeable, but its first commit conflicts
+/// when replayed onto main's newest commit.
+fn settled_by_a_merge(f: &Fixture) -> Change {
+    git(&f.work, &["checkout", "-q", "main"]);
+    commit(&f.work, "feature.txt", "main's version\n", "conflict");
+    git(&f.work, &["push", "-q", "origin", "main"]);
+    git(&f.work, &["checkout", "-q", "feature"]);
+    git(
+        &f.work,
+        &["merge", "-q", "-s", "ours", "-m", "settle", "main"],
+    );
+    git(&f.work, &["push", "-q", "origin", "feature"]);
+    let head = git(&f.work, &["rev-parse", "HEAD"]);
+    git(&f.work, &["checkout", "-q", "main"]);
+    commit(&f.work, "later.txt", "later\n", "main moves again");
+    git(&f.work, &["push", "-q", "origin", "main"]);
+    git(&f.checkout, &["fetch", "-q", "origin"]);
+    Change { head, ..change(f) }
+}
+
+#[tokio::test]
+async fn a_branch_that_merges_but_does_not_replay_is_brought_up_to_date_by_a_merge() {
+    let f = fixture();
+    let c = settled_by_a_merge(&f);
+    let p = NativePipeline::new(&f.scratch);
+    let mut t = target(&f, RepoGates::default());
+    p.set_target(ProjectId::from("p"), t.clone());
+    let v = p.rebase_and_reverify(&c).await.unwrap();
+    assert!(v
+        .conflict
+        .unwrap()
+        .starts_with(quark_verify::REPLAY_CONFLICT));
+
+    t.on_replay_conflict = ReplayConflict::Merge;
+    t.push_rebased = true;
+    p.set_target(ProjectId::from("p"), t);
+    let v = p.rebase_and_reverify(&c).await.unwrap();
+    assert!(v.passed(), "{:?}", v.conflict);
+    assert_ne!(v.head, c.head);
+    git(&f.checkout, &["fetch", "-q", "origin"]);
+    assert_eq!(
+        git(&f.checkout, &["rev-parse", "origin/feature"]),
+        v.head,
+        "pushed"
+    );
+    // It holds main's tip and the branch's own commits, unrewritten.
+    for inside in ["origin/main", c.head.as_str()] {
+        git(
+            &f.checkout,
+            &["merge-base", "--is-ancestor", inside, &v.head],
+        );
+    }
+    assert_eq!(
+        git(&f.checkout, &["show", "origin/feature:feature.txt"]),
+        "feature"
+    );
+}
+
+#[tokio::test]
+async fn for_a_rebase_merge_a_settled_branch_becomes_one_commit() {
+    let f = fixture();
+    let c = settled_by_a_merge(&f);
+    let p = NativePipeline::new(&f.scratch);
+    let mut t = target(&f, RepoGates::default());
+    t.on_replay_conflict = ReplayConflict::Squash;
+    t.push_rebased = true;
+    p.set_target(ProjectId::from("p"), t);
+    let v = p.rebase_and_reverify(&c).await.unwrap();
+    assert!(v.passed(), "{:?}", v.conflict);
+    git(&f.checkout, &["fetch", "-q", "origin"]);
+    let show = |what: &str| git(&f.checkout, &["show", "-s", what, "origin/feature"]);
+    assert_eq!(show("--format=%H"), v.head);
+    // One commit on main's tip, with the branch's content and message.
+    assert_eq!(
+        show("--format=%P"),
+        git(&f.checkout, &["rev-parse", "origin/main"])
+    );
+    assert_eq!(show("--format=%B"), "feature");
+    assert_eq!(
+        show("--format=%an"),
+        git(&f.work, &["show", "-s", "--format=%an", "feature"])
+    );
+    for (file, holds) in [("feature.txt", "feature"), ("later.txt", "later")] {
+        let at = format!("origin/feature:{file}");
+        assert_eq!(git(&f.checkout, &["show", &at]), holds);
+    }
+}
+
+#[tokio::test]
+async fn a_real_conflict_is_still_reported_when_merging_is_allowed() {
+    let f = fixture();
+    git(&f.work, &["checkout", "-q", "main"]);
+    commit(&f.work, "feature.txt", "main's version\n", "conflict");
+    git(&f.work, &["push", "-q", "origin", "main"]);
+    let p = NativePipeline::new(&f.scratch);
+    let mut t = target(&f, RepoGates::default());
+    t.push_rebased = true;
+    let c = change(&f);
+    for way in [ReplayConflict::Merge, ReplayConflict::Squash] {
+        t.on_replay_conflict = way;
+        p.set_target(ProjectId::from("p"), t.clone());
+        let v = p.rebase_and_reverify(&c).await.unwrap();
+        assert!(v.conflict.is_some());
+        assert_eq!(v.head, c.head);
+    }
+    assert_eq!(
+        git(&f.work, &["ls-remote", "origin", "feature"])[..40],
+        c.head
+    );
 }
 
 #[tokio::test]

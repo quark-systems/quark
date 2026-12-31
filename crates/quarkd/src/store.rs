@@ -41,6 +41,7 @@ mod issue_tracking;
 mod memory;
 mod memory_book;
 mod memory_curator;
+mod merge_requests;
 mod migrations;
 mod outbox;
 mod owners;

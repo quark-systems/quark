@@ -372,6 +372,7 @@ impl NativeVerify {
                 tip: None,
                 gates: gates.clone(),
                 push_rebased: false,
+                on_replay_conflict: quark_verify::ReplayConflict::Report,
                 on_rebased: None,
             },
         );
@@ -479,13 +480,13 @@ impl NativeVerify {
     pub async fn merge_held(
         &self,
         ws: &WorkspaceRef,
-        task: &TaskId,
+        task: Option<&TaskId>,
         url: &str,
         reason: &str,
     ) -> Result<(), EngineError> {
         let project = ProjectId::new(ws.project_id.clone());
         self.merge
-            .record_merge_held(&project, Some(task), url, reason)
+            .record_merge_held(&project, task, url, reason)
             .await
             .map_err(core)
     }
