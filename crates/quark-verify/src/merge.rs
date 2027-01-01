@@ -11,6 +11,10 @@
 //!    it is marked `retry` (see [`Outcome::Refused`]), as is any other
 //!    refusal that ends with no one acting: checks still running, main
 //!    moving under the gates, or a forge read that failed.
+//!    When the commits do not replay onto the tip but the branch's content
+//!    merges cleanly, the tip is merged into the branch instead; for a pull
+//!    request that lands by a rebase merge, the merged content becomes one
+//!    commit on the tip.
 //!    A pull request with no checks at all (a repo without CI) has none to
 //!    wait for, so once the forge reports the rebased head it merges that.
 //!    With [`MergeRecheck::SameFiles`], a head behind its base is first
@@ -50,7 +54,7 @@ use crate::forge::{parse_pull_url, Forge, MergeMethod, PullHead, PullState};
 use crate::guard::{NativeGuard, Target};
 use crate::health::{classify, HealthState};
 use crate::kinds;
-use crate::pipeline::{forge_remote, NativePipeline, PipelineTarget, RepoGates};
+use crate::pipeline::{forge_remote, NativePipeline, PipelineTarget, ReplayConflict, RepoGates};
 use crate::rules::Reason;
 
 /// When a merge re-checks a finished pull request whose base has moved on.
@@ -513,6 +517,10 @@ impl GuardedMerge {
                 tip: Some(tip),
                 gates: req.gates.clone(),
                 push_rebased: true,
+                on_replay_conflict: match method {
+                    MergeMethod::Rebase => ReplayConflict::Squash,
+                    _ => ReplayConflict::Merge,
+                },
                 on_rebased: self.rebased_recorder.clone(),
             },
         );
@@ -754,6 +762,12 @@ impl GuardedMerge {
                 tip: Some(tip.clone()),
                 gates: req.gates.clone(),
                 push_rebased: false,
+                // A rebase merge replays the head's own commits, so a head
+                // that needs settling cannot merge as it is.
+                on_replay_conflict: match method {
+                    MergeMethod::Rebase => ReplayConflict::Report,
+                    _ => ReplayConflict::Merge,
+                },
                 on_rebased: None,
             },
         );

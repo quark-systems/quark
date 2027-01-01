@@ -147,6 +147,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0099_agent_generations", additive),
     migration!("0100_task_process_only", additive),
     migration!("0101_memory_curation_edits", additive),
+    migration!("0102_merge_requests", additive),
 ];
 
 /// The schema version a fully migrated database has.

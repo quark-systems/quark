@@ -1661,6 +1661,35 @@ impl Hands for EngineHands {
                     "Removed {at} from the Project's pull requests and its tasks. A task in review whose other pull requests all landed is done within a minute."
                 ))
             }
+            ToolCall::MergePullRequest {
+                url,
+                said,
+                head,
+                cancel,
+            } => {
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let at = url.trim().to_string();
+                let pr = blocking_refused(format!("this Project tracks no pull request {at}"), {
+                    let (store, at) = (store.clone(), at.clone());
+                    move || store.pull_request_by_url(&pid, &at)
+                })
+                .await?;
+                if *cancel {
+                    let ended = blocking(move || store.cancel_merge_request(&pr.id)).await?;
+                    return Ok(if ended {
+                        format!("Cancelled: Quark no longer merges {at} on the user's ask. A merge already under way may still finish.")
+                    } else {
+                        format!("Nothing to cancel: no merge of {at} is waiting on the user's ask.")
+                    });
+                }
+                let said = said.trim().to_string();
+                let head = head.as_deref().map(str::trim).map(str::to_string);
+                blocking(move || {
+                    crate::pr_center::request_merge(&store, &pr, &said, head.as_deref())
+                })
+                    .await?
+                    .map_err(CoreError::Refused)
+            }
             ToolCall::ReleaseMerge { url, head } => {
                 let (store, pid) = (self.store.clone(), ws.project_id.clone());
                 let at = url.trim().to_string();

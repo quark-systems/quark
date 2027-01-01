@@ -819,11 +819,12 @@ pub trait EngineAdapter: Send + Sync {
 
     /// Standing approval held an automatic merge of `url`: tell the
     /// coordinator `reason` once. A person's own Merge click never calls
-    /// this. Called once per hold, by the PR center.
+    /// this. Called once per hold, by the PR center. `None` for a pull
+    /// request no task owns.
     async fn merge_held(
         &self,
         _ws: &WorkspaceRef,
-        _task_id: &str,
+        _task_id: Option<&str>,
         _url: &str,
         _reason: &str,
     ) -> Result<(), EngineError> {
@@ -2313,7 +2314,7 @@ impl EngineAdapter for StubEngine {
     async fn merge_held(
         &self,
         _ws: &WorkspaceRef,
-        task_id: &str,
+        task_id: Option<&str>,
         url: &str,
         reason: &str,
     ) -> Result<(), EngineError> {
@@ -2322,7 +2323,7 @@ impl EngineAdapter for StubEngine {
             return Err(EngineError::Command("coordinator not reached".into()));
         }
         self.accept(StubWrite::MergeHeld {
-            task_id: task_id.into(),
+            task_id: task_id.unwrap_or_default().into(),
             url: url.into(),
             reason: reason.into(),
         })

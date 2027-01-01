@@ -28,8 +28,8 @@ pub use merge::{
 };
 pub use pipeline::{
     check_log, forge_remote, journeys_log_prefix, logs_dir, CheckGate, GatesConfig, HoldoutGate,
-    JourneysGate, NativePipeline, PipelineTarget, RebasedRecorder, RepoGates, GATES_SCHEMA,
-    LEGACY_GATES_SCHEMA,
+    JourneysGate, NativePipeline, PipelineTarget, RebasedRecorder, ReplayConflict, RepoGates,
+    GATES_SCHEMA, LEGACY_GATES_SCHEMA, REPLAY_CONFLICT,
 };
 pub use rules::CheckFailure;
 

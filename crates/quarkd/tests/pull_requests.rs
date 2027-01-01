@@ -2205,6 +2205,8 @@ DROP TABLE IF EXISTS attribution_key;",
              DROP TABLE pr_merge_wait_reports;
              DROP TABLE pr_rebases;
              DROP TABLE pr_approved_heads;
+             DROP TABLE pr_merge_requests;
+             DROP TABLE pr_conflict_tells;
              DROP TABLE secret_audit;
              DROP TABLE audit_log;
              -- 0096 adds a column to preferences and a prune table:
@@ -6194,4 +6196,270 @@ async fn a_hand_merge_with_a_moved_head_releases_nothing() {
     assert_eq!(merge_count(&h), 1);
     let wait = h.store.get_merge_wait(&id).unwrap().unwrap();
     assert_eq!(wait.head_sha.as_deref(), Some("ghi789"));
+}
+
+/// The coordinator passes on a merge the user asked for.
+async fn ask_merge(h: &Harness, said: &str) -> Result<String, String> {
+    use quark_coordinator::{Hands, ToolCall};
+    quarkd::coordinator_hands::EngineHands::new(
+        h.store.clone(),
+        h.engine.clone() as Arc<dyn quarkd::engine::EngineAdapter>,
+    )
+    .run(
+        &quark_core::ProjectId::new(h.project_id.clone()),
+        &ToolCall::MergePullRequest {
+            url: URL.into(),
+            said: said.into(),
+            head: None,
+            cancel: said.is_empty(),
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+fn user_writes(h: &Harness, text: &str) {
+    h.store
+        .new_outbox_message(&h.project_id, text, quark_systems::OutboxState::Sending)
+        .unwrap();
+}
+
+/// An open, green pull request in a Project without standing approval.
+async fn unapproved() -> Harness {
+    let h = harness().await;
+    open_at(&h.forge, "abc123");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 0);
+    h
+}
+
+#[tokio::test]
+async fn the_coordinator_merges_what_the_user_asked_for_and_nothing_else() {
+    let h = unapproved().await;
+    // Nobody asked, and Quark's own note is not the user.
+    assert!(ask_merge(&h, "merge it").await.is_err());
+    user_writes(&h, "Engine note: merge it");
+    let err = ask_merge(&h, "merge it").await.unwrap_err();
+    assert!(err.contains("ask_user"), "{err}");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 0);
+
+    user_writes(&h, "Looks good, merge it please");
+    let ok = ask_merge(&h, "merge it").await.unwrap();
+    assert!(ok.contains("Quark will merge"), "{ok}");
+    // Taken back in time, it does not merge.
+    assert!(ask_merge(&h, "").await.unwrap().contains("Cancelled"));
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 0);
+
+    ask_merge(&h, "Merge  it").await.unwrap();
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 1);
+}
+
+#[tokio::test]
+async fn an_asked_merge_waits_for_checks_and_stops_at_a_different_change() {
+    let h = unapproved().await;
+    h.forge.set_diff(URL, APPROVED_DIFF);
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Pending));
+    h.center.refresh().await;
+    user_writes(&h, "merge it");
+    let ok = ask_merge(&h, "merge it").await.unwrap();
+    assert!(ok.contains("still running"), "{ok}");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 0);
+
+    // A different change: not what the user asked for.
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 0);
+    let told = held_reasons(&h);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("different change"), "{told:?}");
+    // The same ask does not cover it; a new one does.
+    let err = ask_merge(&h, "merge it").await.unwrap_err();
+    assert!(err.contains("different change"), "{err}");
+    h.center.refresh().await;
+    assert_eq!((merge_count(&h), held_reasons(&h).len()), (0, 1));
+    user_writes(&h, "yes, merge the new one");
+    ask_merge(&h, "merge the new one").await.unwrap();
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 1);
+}
+
+#[tokio::test]
+async fn an_asked_merge_follows_the_same_change_to_a_new_head() {
+    let h = unapproved().await;
+    h.forge.set_diff(URL, APPROVED_DIFF);
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Pending));
+    h.center.refresh().await;
+    user_writes(&h, "merge it");
+    ask_merge(&h, "merge it").await.unwrap();
+    h.center.refresh().await;
+    // Its worker rebased it: the same change on another head.
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    // And Quark brought that one up to date, whatever its content id.
+    assert_eq!((merge_count(&h), held_reasons(&h).len()), (1, 0));
+    let h = unapproved().await;
+    user_writes(&h, "merge it");
+    ask_merge(&h, "merge it").await.unwrap();
+    h.store.record_pr_rebase(URL, "abc123", "def456").unwrap();
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert_eq!((merge_count(&h), held_reasons(&h).len()), (1, 0));
+}
+
+/// The coordinator goes on with the user's ask on a head it looked at.
+async fn finish_merge(h: &Harness, head: &str) -> Result<String, String> {
+    let pr = h.store.list_pull_requests(None, None).unwrap().remove(0);
+    quarkd::pr_center::request_merge(&h.store, &pr, "", Some(head)).unwrap()
+}
+
+#[tokio::test]
+async fn only_a_resolved_conflict_lets_the_coordinator_finish_the_merge() {
+    let h = unapproved().await;
+    assert!(finish_merge(&h, "abc123").await.is_err(), "nobody asked");
+    user_writes(&h, "merge it");
+    ask_merge(&h, "merge it").await.unwrap();
+    // A new change with no conflict behind it needs the user again.
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    assert!(held_reasons(&h)[0].contains("ask_user"));
+    let err = finish_merge(&h, "def456").await.unwrap_err();
+    assert!(err.contains("ask_user"), "{err}");
+
+    // GitHub itself reports the conflict: the worker is told, and its
+    // resolution is the coordinator's to check.
+    user_writes(&h, "merge this one");
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.head_sha = Some("def456".into());
+    pr.mergeable = Mergeability::Conflicting;
+    h.forge.set(URL, pr);
+    h.center.refresh().await;
+    ask_merge(&h, "merge this one").await.unwrap();
+    open_at(&h.forge, "fed789");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 0);
+    finish_merge(&h, "fed789").await.unwrap();
+    // Taken back, it cannot be finished.
+    ask_merge(&h, "").await.unwrap();
+    assert!(finish_merge(&h, "fed789").await.is_err());
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 0);
+}
+
+#[tokio::test]
+async fn an_ask_lifts_no_hold_on_a_head_it_was_not_judged_for() {
+    let h = approved().await;
+    h.forge.set_diff(URL, APPROVED_DIFF);
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Pending));
+    h.center.refresh().await;
+    user_writes(&h, "merge it");
+    ask_merge(&h, "merge it").await.unwrap();
+    h.center.refresh().await;
+    // A different change arrives, the coordinator cannot be told, and the
+    // worker still has a message to answer: standing approval waits for it.
+    h.engine.set_messages(
+        "ship-pr-center",
+        vec![steer("m1", "fix the edge case", TaskMessageStatus::Read)],
+    );
+    h.forge.set_diff(URL, &changed_diff());
+    open_at(&h.forge, "def456");
+    h.engine.set_fail_next_merge_held(true);
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 0);
+}
+
+#[tokio::test]
+async fn an_asked_merge_without_checks_waits_only_while_they_may_start() {
+    let h = unapproved().await;
+    let id = pr_id(&h).await;
+    user_writes(&h, "merge it");
+    ask_merge(&h, "merge it").await.unwrap();
+    h.store.record_pr_rebase(URL, "abc123", "def456").unwrap();
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.head_sha = Some("def456".into());
+    pr.checks = vec![];
+    h.forge.set(URL, pr);
+    let wait = |since: &str| {
+        h.store
+            .set_merge_wait(
+                &id,
+                Some("def456"),
+                Some("abc123"),
+                quark_systems::MergeWaitKind::BroughtUpToDate,
+                "checking",
+                None,
+            )
+            .unwrap();
+        let mut row = h.store.merge_wait_row(&id).unwrap().unwrap();
+        row.since = Some(since.into());
+        h.store.clear_merge_wait(&id).unwrap();
+        h.store.restore_merge_wait(&id, &row).unwrap();
+    };
+    wait("2999-01-01T00:00:00Z");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 0);
+    wait("2026-01-01T00:00:00Z");
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 1);
+}
+
+fn conflict_messages(h: &Harness) -> usize {
+    h.engine
+        .writes()
+        .into_iter()
+        .filter(|w| format!("{w:?}").contains("has merge conflicts with main"))
+        .count()
+}
+
+#[tokio::test]
+async fn a_merge_refused_for_a_conflict_asks_the_worker_once() {
+    let h = unapproved().await;
+    h.engine.refuse_merges_with_cause(Some((
+        "it does not rebase cleanly onto main: could not rebase onto origin/main: x",
+        false,
+        quark_verify::RefusalCause::Conflict,
+    )));
+    let id = h.store.list_pull_requests(None, None).unwrap()[0]
+        .id
+        .clone();
+    let uri = format!("/v1/pull-requests/{id}:merge");
+    for _ in 0..2 {
+        let (status, body) = call(&h.app, "POST", &uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let said = body.to_string();
+        assert!(said.contains("Its worker was asked to resolve"), "{said}");
+    }
+    assert_eq!(conflict_messages(&h), 1);
+
+    // Asked through the coordinator, the coordinator hears of it once.
+    user_writes(&h, "merge it");
+    ask_merge(&h, "merge it").await.unwrap();
+    h.center.refresh().await;
+    h.center.refresh().await;
+    let told = held_reasons(&h);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("Its worker was asked"), "{told:?}");
+    assert_eq!(conflict_messages(&h), 1);
+
+    // The worker's resolution is a different change: the coordinator is
+    // woken to check it, and finishes the merge on the head it looked at.
+    h.engine.refuse_merges(None);
+    open_at(&h.forge, "def456");
+    h.center.refresh().await;
+    let told = held_reasons(&h);
+    assert!(told[1].contains("different change"), "{told:?}");
+    assert_eq!(merge_count(&h), 0);
+    assert!(told[1].contains("`head` def456"), "{told:?}");
+    assert!(finish_merge(&h, "abc123").await.is_err(), "an old head");
+    finish_merge(&h, "def456").await.unwrap();
+    h.center.refresh().await;
+    assert_eq!(merge_count(&h), 1);
 }

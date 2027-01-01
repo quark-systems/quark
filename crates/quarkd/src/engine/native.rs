@@ -979,13 +979,12 @@ impl EngineAdapter for NativeEngine {
     async fn merge_held(
         &self,
         ws: &WorkspaceRef,
-        task: &str,
+        task: Option<&str>,
         url: &str,
         reason: &str,
     ) -> Result<(), EngineError> {
-        self.verify
-            .merge_held(ws, &task_id(task)?, url, reason)
-            .await
+        let task = task.map(task_id).transpose()?;
+        self.verify.merge_held(ws, task.as_ref(), url, reason).await
     }
 
     async fn pull_request_base_closed(

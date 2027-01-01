@@ -11,9 +11,12 @@ page lists every merged pull request.
 ### Added
 
 - A charter the memory curator proposes can now be changed before you accept it: edit its text yourself, or say what to change and have an agent revise it. A charter you have worked on stays waiting when the curator runs again.
+- You can ask the coordinator to merge a pull request ("merge 436"). Quark checks that you really asked, brings the branch up to date, waits for its checks and merges it, and the coordinator is told if something stands in the way. If a worker has to rework the change to resolve a conflict, the coordinator checks the result and finishes the merge; for any other new change it asks you again.
 
 ### Fixed
 
+- Approve and merge no longer stops on a pull request that GitHub can merge but whose commits do not replay onto the base branch one by one: Quark merges the base branch into it instead. In a repository that allows only rebase merges, where that would not help, the branch becomes one commit with the same content. When the change really conflicts, its worker is asked to resolve it, and the message says so.
+- A worker asked to resolve a conflict, or to move a pull request onto the default branch, now merges that branch in and pushes normally. It was told to rebase and force-push, which Kiro on Quark Cloud is not allowed to do.
 - A worker's header keeps room for its title and no longer draws the pull request link over the agent's name, in a narrow panel and in an expanded worker in a narrow window; there the work pane gives way so that the terminal stays usable.
 - A worker's terminal that printed a large burst of output now keeps starting from a full screen instead of about 2 MB of raw output, so reopening it replays from the screen and opens more quickly, even when the burst ends while the terminal is quiet.
 - A worker that exits by itself while its task waits in review is now started again by the next message. Before, the message was kept but nothing started the worker.
