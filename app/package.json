@@ -27,9 +27,9 @@
     "@xterm/xterm": "6.1.0-beta.340",
     "cmdk": "^1.1.1",
     "highlight.js": "^11.13.0",
-    "marked": "^18.4.2",
+    "marked": "^18.4.4",
     "mermaid": "^13.0.0",
-    "posthog-js": "^1.467.3",
+    "posthog-js": "^1.467.13",
     "radix-ui": "^1.9.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
@@ -41,9 +41,9 @@
     "@types/node": "^22.20.8",
     "@types/react": "^18.3.31",
     "@types/react-dom": "^18.3.7",
-    "@vitejs/plugin-react": "^6.3.1",
+    "@vitejs/plugin-react": "^6.4.0",
     "typescript": "^7.1.2",
-    "vite": "^8.4.4",
+    "vite": "^8.4.6",
     "vitest": "^5.1.2",
     "ws": "^8.23.4"
   }
